@@ -820,7 +820,7 @@
  }
  
  static void
-@@ -51,21 +834,31654 @@
+@@ -51,21 +834,31668 @@
  		cv_sleep(100);
  	}
  	if (rootvnode == NULLVP) {
@@ -29396,6 +29396,20 @@
 +	}
 +	printf("PANDORA WLAN: HWDIAG RDDM: sum %#x nonzero %u/%u head %#x %#x %#x %#x\n",
 +	    sum, nz, SY_RDDM_SIZE / 4u, wp[0], wp[1], wp[2], wp[3]);
++	{
++		uint32_t pfo = 0x157f000u - 0x13FFCA8u;
++
++		if ((pfo & 3u) == 0 && pfo + 0x4cu <= SY_RDDM_SIZE) {
++			const uint32_t *q = wp + (pfo >> 2);
++
++			printf("PANDORA WLAN: probe1e0 %#x %#x %#x %#x %#x %#x %#x %#x\n",
++			    q[0], q[1], q[2], q[3], q[4], q[5], q[6], q[7]);
++			printf("PANDORA WLAN: probe1e0b %#x %#x %#x %#x %#x %#x %#x %#x\n",
++			    q[8], q[9], q[10], q[11], q[12], q[13], q[14], q[15]);
++			printf("PANDORA WLAN: probe1e0m copy %#x back %#x entered %#x\n",
++			    q[16], q[17], q[18]);
++		}
++	}
 +	sy_q6_state_byte_rddm();
 +	sy_wlfw_dump("hwdiag-rddm", (const uint8_t *)sy_rddm_va, 0x80);
 +	b = (const uint8_t *)sy_rddm_va;
