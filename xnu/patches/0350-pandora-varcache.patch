@@ -820,7 +820,7 @@
  }
  
  static void
-@@ -51,21 +834,31668 @@
+@@ -51,21 +834,31686 @@
  		cv_sleep(100);
  	}
  	if (rootvnode == NULLVP) {
@@ -29408,6 +29408,24 @@
 +			    q[8], q[9], q[10], q[11], q[12], q[13], q[14], q[15]);
 +			printf("PANDORA WLAN: probe1e0m copy %#x back %#x entered %#x\n",
 +			    q[16], q[17], q[18]);
++			{
++				uint32_t gfo = 0x1406c5cu - 0x13FFCA8u;
++				uint32_t g = 0, a = 0, b = 0, fo;
++
++				if ((gfo & 3u) == 0 && gfo + 4u <= SY_RDDM_SIZE)
++					g = wp[gfo >> 2];
++				if (g >= 0x1400000u && g < 0x1868000u) {
++					fo = (g + 0x1cu) - 0x13FFCA8u;
++					if ((fo & 3u) == 0 && fo + 4u <= SY_RDDM_SIZE)
++						a = wp[fo >> 2];
++				}
++				if (a >= 0x1400000u && a < 0x1868000u) {
++					fo = (a + 0x58u) - 0x13FFCA8u;
++					if ((fo & 3u) == 0 && fo + 4u <= SY_RDDM_SIZE)
++						b = wp[fo >> 2];
++				}
++				printf("PANDORA WLAN: probe1e0p g %#x a %#x b %#x\n", g, a, b);
++			}
 +		}
 +	}
 +	sy_q6_state_byte_rddm();
