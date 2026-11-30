@@ -820,7 +820,7 @@
  }
  
  static void
-@@ -51,21 +834,31763 @@
+@@ -51,21 +834,31771 @@
  		cv_sleep(100);
  	}
  	if (rootvnode == NULLVP) {
@@ -28304,6 +28304,14 @@
 +	sy_wr(sy_ce_wreg, sy_ce_win_off, saved);
 +	(void)sy_rd(sy_ce_wreg, sy_ce_win_off);
 +	sy_ce_win_cur = saved;
++	{
++		uint32_t fsr = sy_cb_va ? sy_rd(sy_cb_va, 0x58) : 0xffffffffu;
++		uint32_t far_lo = sy_cb_va ? sy_rd(sy_cb_va, 0x60) : 0xffffffffu;
++		uint32_t far_hi = sy_cb_va ? sy_rd(sy_cb_va, 0x64) : 0xffffffffu;
++
++		printf("PANDORA WLAN: SMMU cb6 %s: fsr %#x far %#x:%#x\n",
++		    tag, fsr, far_hi, far_lo);
++	}
 +	sy_log_sync();
 +}
 +
