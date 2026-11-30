@@ -820,7 +820,7 @@
  }
  
  static void
-@@ -51,21 +834,31710 @@
+@@ -51,21 +834,31746 @@
  		cv_sleep(100);
  	}
  	if (rootvnode == NULLVP) {
@@ -29449,6 +29449,42 @@
 +						    s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7]);
 +					}
 +				}
++			}
++			{
++				uint32_t sp2 = ctx[6];
++				uint32_t d0 = ctx[4];
++				uint32_t sfo, dfo, n_pc, n_lr;
++
++				n_pc = 0;
++				n_lr = 0;
++				if (sp2 >= 0x1400000u && sp2 < 0x1868000u && (sp2 & 3u) == 0 &&
++				    sp2 <= 0x1868000u - 0x40u) {
++					sfo = sp2 - 0x13FFCA8u;
++					if ((sfo & 3u) == 0 && sfo + 0x40u <= SY_RDDM_SIZE) {
++						const uint32_t *t = wp + (sfo >> 2);
++
++						printf("PANDORA WLAN: probe1e0t %#x %#x %#x %#x %#x %#x %#x %#x\n",
++						    t[0], t[1], t[2], t[3], t[4], t[5], t[6], t[7]);
++						printf("PANDORA WLAN: probe1e0u %#x %#x\n", t[12], t[13]);
++					}
++				}
++				if (d0 >= 0x1400000u && d0 < 0x1868000u && (d0 & 3u) == 0 &&
++				    d0 <= 0x1868000u - 0x20u) {
++					dfo = d0 - 0x13FFCA8u;
++					if ((dfo & 3u) == 0 && dfo + 0x20u <= SY_RDDM_SIZE) {
++						const uint32_t *d = wp + (dfo >> 2);
++
++						printf("PANDORA WLAN: probe1e0q %#x %#x %#x %#x %#x %#x %#x %#x\n",
++						    d[0], d[1], d[2], d[3], d[4], d[5], d[6], d[7]);
++					}
++				}
++				for (i = 0; i < SY_RDDM_SIZE / 4u; i++) {
++					if (wp[i] == 0x18b26d8u)
++						n_pc++;
++					else if (wp[i] == 0x1e0a950u)
++						n_lr++;
++				}
++				printf("PANDORA WLAN: probe1e0n pc %u lr %u\n", n_pc, n_lr);
 +			}
 +		}
 +	}
