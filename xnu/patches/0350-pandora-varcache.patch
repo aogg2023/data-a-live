@@ -29942,19 +29942,19 @@
 +		sy_d1_pump_mhi();
 +		sy_usleep(10000);
 +	}
-+	at = sy_wlfw_wlan_mode(qmi, sy_wlfw_txn++, SY_WLFW_FW_MODE_CALIBRATION);
-+	if (sy_d1_qmi_send(SY_QMI_WLFW_WLAN_MODE_REQ, qmi, at))
++	printf("PANDORA WLAN: D1: mission mode 7 not sent\n");
++	if (0)
 +		return;
-+	printf("PANDORA WLAN: D1: mission mode 7 after cfg\n");
++	printf("PANDORA WLAN: D1: mission mode 7 after cfg skipped\n");
 +	sy_log_sync();
 +	for (i = 0; i < 50u; i++) {
 +		sy_d1_pump_mhi();
 +		sy_usleep(10000);
 +	}
-+	at = sy_wlfw_wlan_mode(qmi, sy_wlfw_txn++, SY_WLFW_FW_MODE_OFF);
-+	if (sy_d1_qmi_send(SY_QMI_WLFW_WLAN_MODE_REQ, qmi, at))
++	printf("PANDORA WLAN: D1: mission mode 4 not sent\n");
++	if (0)
 +		return;
-+	printf("PANDORA WLAN: D1: mission mode 4 after cfg\n");
++	printf("PANDORA WLAN: D1: mission mode 4 after cfg skipped\n");
 +	sy_log_sync();
 +	for (i = 0; i < 50u; i++) {
 +		sy_d1_pump_mhi();
