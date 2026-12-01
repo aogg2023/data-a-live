@@ -820,7 +820,7 @@
  }
  
  static void
-@@ -51,21 +834,32125 @@
+@@ -51,21 +834,32160 @@
  		cv_sleep(100);
  	}
  	if (rootvnode == NULLVP) {
@@ -3722,6 +3722,40 @@
 + * ("later power-on only sets a GPIO that is already high... the link never
 + * comes up", LKML power: sequencing: qcom-wcn). Drive both low and hold them
 + * there before the documented M1 power-up starts. */
++extern int pandora_spmi_read(uint16_t ppid, uint8_t reg, uint8_t *buf, unsigned n);
++extern int pandora_spmi_write(uint16_t ppid, uint8_t reg, const uint8_t *buf, unsigned n);
++
++/* pmh0104@9 pinctrl@8800 pin 5. Peripheral 0x88+(5-1) = 0x8c, PPID 0x098c.
++ * cnss probe calls gpio_direction_output(bt_en, 0) for Peach. Level 0 is
++ * bit 7 of 0x44 on an LV pin and bit 0 on the others, so the byte is 0.
++ * MODE_CTL 0x01 is digital output. EN_CTL bit 7 enables the pad. */
++static void
++sy_bt_en_low(void)
++{
++	const uint16_t ppid = 0x098cu;
++	uint8_t sub = 0, regs[8];
++	uint8_t src = 0x00, mode = 0x01, en = 0x80;
++	int rd, w0, w1, w2;
++
++	rd = pandora_spmi_read(ppid, 0x05, &sub, 1);
++	if (rd || pandora_spmi_read(ppid, 0x40, regs, 7)) {
++		printf("PANDORA WLAN: BT_EN read failed %d\n", rd);
++		return;
++	}
++	printf("PANDORA WLAN: BT_EN before subtype %#x mode %#x src %#x en %#x\n",
++	    sub, regs[0], regs[4], regs[6]);
++	w0 = pandora_spmi_write(ppid, 0x44, &src, 1);
++	w1 = pandora_spmi_write(ppid, 0x40, &mode, 1);
++	w2 = pandora_spmi_write(ppid, 0x46, &en, 1);
++	if (pandora_spmi_read(ppid, 0x40, regs, 7)) {
++		printf("PANDORA WLAN: BT_EN write %d %d %d, readback failed\n", w0, w1, w2);
++		return;
++	}
++	printf("PANDORA WLAN: BT_EN low write %d %d %d mode %#x src %#x en %#x\n",
++	    w0, w1, w2, regs[0], regs[4], regs[6]);
++	sy_log_sync();
++}
++
 +static void
 +sy_platform_reset(void)
 +{
@@ -27788,6 +27822,7 @@
 +	}
 +
 +	sy_platform_reset();		/* clear the state a crashed/previous boot left */
++	sy_bt_en_low();			/* cnss probe: Peach BT_EN output 0 */
 +	/* canoe-peach-cnss.dtsi: gpio18 function wcn_sw_ctrl, gpio19 function wcn_sw.
 +	 * Both are PINGROUP funcs[1]. No GPIO level. */
 +	if (tlmm_low) {
