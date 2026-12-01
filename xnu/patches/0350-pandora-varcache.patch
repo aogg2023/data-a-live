@@ -820,7 +820,7 @@
  }
  
  static void
-@@ -51,21 +834,32797 @@
+@@ -51,21 +834,32801 @@
  		cv_sleep(100);
  	}
  	if (rootvnode == NULLVP) {
@@ -31117,6 +31117,11 @@
 +		sy_log_sync();
 +	}
 +
++	/* Android writes the time-sync shadow regs after mode 0 and before
++	 * the HTC ready log. ipc line 540 is 15.190 s, dmesg HTC is 15.246 s.
++	 * 0x8fc + 38*4 = 0x994, and the next word is 0x998. */
++	sy_host_time_sync();
++
 +	/* 4. HTC READY (htc.c:485-549): the firmware writes it into a CE2 buffer */
 +	for (i = 0; i < 200u && !sy_htc_ready; i++) {
 +		sy_d1_pump_mhi();
@@ -31225,7 +31230,6 @@
 +	    sy_ce_rd(SY_REO3_HP));
 +	sy_log_sync();
 +
-+		printf("PANDORA WLAN: host time sync not called\n");
 +		sy_htc_lpass_connect();
 +		sy_qdss_pull();
 +	}
