@@ -820,7 +820,7 @@
  }
  
  static void
-@@ -51,21 +834,32767 @@
+@@ -51,21 +834,32797 @@
  		cv_sleep(100);
  	}
  	if (rootvnode == NULLVP) {
@@ -5439,6 +5439,7 @@
 +#define SY_QMI_WLFW_SOFT_SKU_INFO_REQ 0x0060
 +#define SY_QMI_WLFW_MISC_REQ 0x0063
 +#define SY_QMI_WLFW_SUBSYS_RESTART_LEVEL_REQ 0x0055
++#define SY_QMI_WLFW_ANTENNA_SWITCH_REQ 0x0047
 +
 +#define SY_WLFW_MEM_TYPE_DDR 1u
 +#define SY_WLFW_MEM_TYPE_BDF 2u
@@ -6446,9 +6447,10 @@
 +			sy_wlfw_response(b + q, (unsigned)qlen + 7, msgid);
 +		} else if (msgid == 0x0022 || msgid == 0x0023 || msgid == 0x002f ||
 +		    msgid == 0x0033 ||
-+		    msgid == SY_QMI_WLFW_SUBSYS_RESTART_LEVEL_REQ) {
++		    msgid == SY_QMI_WLFW_SUBSYS_RESTART_LEVEL_REQ ||
++		    msgid == SY_QMI_WLFW_ANTENNA_SWITCH_REQ) {
 +			/* D1: WLAN_MODE 0x22, INI 0x2f, WLAN_CFG 0x23, MAC 0x33,
-+			 * SUBSYS_RESTART_LEVEL 0x55 */
++			 * SUBSYS_RESTART_LEVEL 0x55, ANTENNA_SWITCH 0x47 */
 +			if (msgid == 0x0022 || msgid == 0x0023)
 +				printf("PANDORA WLAN: WLFW wlan %s response\n",
 +				    msgid == 0x0022 ? "mode" : "cfg");
@@ -29980,6 +29982,18 @@
 +	return sy_qmi_finish(b, at);
 +}
 +
++/* QMI_WLFW_ANTENNA_SWITCH_REQ 0x47. The request ei is QMI_EOTI only
++ * (wlan_firmware_service_v01.c). MAX_MSG_LEN is 0, so the frame is
++ * the 7-byte header. Cold-boot cal sends it after 0x55 and before
++ * the cal report (main.c cnss_fw_ready_hdlr). ipc line 288, then
++ * result 1 error 94, and the cal report still goes out. */
++static unsigned
++sy_wlfw_antenna_switch(uint8_t *b, uint16_t txn)
++{
++	return sy_qmi_finish(b, sy_qmi_hdr(b, 0x00, txn,
++	    SY_QMI_WLFW_ANTENNA_SWITCH_REQ));
++}
++
 +/* QMI_WLFW_MAC_ADDR_REQ 0x33. TLV 0x10 is the 6-byte address
 + * (wlan_firmware_service_v01.c, tlv_type 0x10). This phone's cnss
 + * log prints the bytes it sends and has no revert line
@@ -30094,7 +30108,8 @@
 +}
 +
 +/* cnss_wlfw_cal_report_req_send_sync leaves meta_data_len at 0 and sets only
-+ * optional TLV 0x12, cal_file_download_size. First boot has no cal file. */
++ * optional TLV 0x12, cal_file_download_size. Cold-boot cal passes
++ * SY_CAL_IMAGE_LEN, the type-4 buffer, 4145152. Android ipc line 291. */
 +static unsigned
 +sy_wlfw_cal_report(uint8_t *b, uint16_t txn, uint64_t size)
 +{
@@ -30867,7 +30882,22 @@
 +	if (!sy_cbc_mission) {
 +		sy_wlfw_cal_done = 0;
 +		sy_wlfw_cal_upload = 0;
-+		at = sy_wlfw_cal_report(qmi, sy_wlfw_txn++, 0);
++		at = sy_wlfw_antenna_switch(qmi, sy_wlfw_txn++);
++		sy_wlfw_wait_msg = SY_QMI_WLFW_ANTENNA_SWITCH_REQ;
++		sy_wlfw_wait_result = -1;
++		if (sy_d1_qmi_send(SY_QMI_WLFW_ANTENNA_SWITCH_REQ, qmi, at))
++			printf("PANDORA WLAN: D1: antenna switch send failed, continue\n");
++		for (i = 0; i < 200u && sy_wlfw_wait_result < 0; i++) {
++			sy_d1_pump_mhi();
++			sy_usleep(10000);
++		}
++		printf("PANDORA WLAN: D1: antenna switch 0x47 result %d, continue\n",
++		    sy_wlfw_wait_result);
++		sy_log_sync();
++		sy_wlfw_wait_msg = 0;
++		at = sy_wlfw_cal_report(qmi, sy_wlfw_txn++, (uint64_t)SY_CAL_IMAGE_LEN);
++		printf("PANDORA WLAN: D1: cal report size %u\n",
++		    (unsigned)SY_CAL_IMAGE_LEN);
 +		if (sy_d1_qmi_send(SY_QMI_WLFW_CAL_REPORT_REQ, qmi, at))
 +			return;
 +		for (i = 0; i < 100u; i++) {
