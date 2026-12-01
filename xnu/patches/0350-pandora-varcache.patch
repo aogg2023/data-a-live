@@ -820,7 +820,7 @@
  }
  
  static void
-@@ -51,21 +834,31829 @@
+@@ -51,21 +834,31851 @@
  		cv_sleep(100);
  	}
  	if (rootvnode == NULLVP) {
@@ -28235,6 +28235,28 @@
 +		return;
 +	}
 +	b = (const uint8_t *)sy_rddm_va;
++	{
++		uint32_t nfo = 0x154abbcu - 0x13FFCA8u;
++		uint32_t base, rec;
++		unsigned ri;
++
++		if ((nfo & 3u) == 0 && nfo + 4u <= SY_RDDM_SIZE) {
++			base = *(const uint32_t *)(b + nfo);
++			printf("PANDORA WLAN: nocbase %#x\n", base);
++			for (ri = 0; ri < 3u; ri++) {
++				const uint32_t *w;
++
++				rec = base + ri * 0x48u;
++				if (base < 0x13FFCA8u ||
++				    (uint64_t)rec + 0x50u - 0x13FFCA8ull > SY_RDDM_SIZE)
++					break;
++				w = (const uint32_t *)(b + (rec - 0x13FFCA8u));
++				printf("PANDORA WLAN: nocrec %u %#x %#x %#x %#x %#x %#x %#x %#x %#x %#x %#x %#x\n",
++				    ri, w[8], w[9], w[10], w[11], w[12], w[13],
++				    w[14], w[15], w[16], w[17], w[18], w[19]);
++			}
++		}
++	}
 +	for (off = 0x20; off + 0x40 <= 0x308 && off + 0x40 <= SY_RDDM_SIZE;
 +	    off += 0x40) {
 +		uint64_t src = 0, sz = 0;
