@@ -820,7 +820,7 @@
  }
  
  static void
-@@ -51,21 +834,32160 @@
+@@ -51,21 +834,32249 @@
  		cv_sleep(100);
  	}
  	if (rootvnode == NULLVP) {
@@ -3722,37 +3722,126 @@
 + * ("later power-on only sets a GPIO that is already high... the link never
 + * comes up", LKML power: sequencing: qcom-wcn). Drive both low and hold them
 + * there before the documented M1 power-up starts. */
-+extern int pandora_spmi_read(uint16_t ppid, uint8_t reg, uint8_t *buf, unsigned n);
-+extern int pandora_spmi_write(uint16_t ppid, uint8_t reg, const uint8_t *buf, unsigned n);
-+
 +/* pmh0104@9 pinctrl@8800 pin 5. Peripheral 0x88+(5-1) = 0x8c, PPID 0x098c.
-+ * cnss probe calls gpio_direction_output(bt_en, 0) for Peach. Level 0 is
-+ * bit 7 of 0x44 on an LV pin and bit 0 on the others, so the byte is 0.
-+ * MODE_CTL 0x01 is digital output. EN_CTL bit 7 enables the pad. */
++ * Canoe SPMI v8, the same windows as the keys path: map 0x0c403000, owner
++ * 0x0c42a000, observer 0x0c4c0000 + 0x20*APID, write channel
++ * 0x0c900000 + 0x200*APID. cnss probe calls gpio_direction_output(bt_en, 0).
++ * Level 0 is bit 7 of 0x44 on an LV pin and bit 0 on the others. */
++static vm_offset_t sy_bt_core, sy_bt_map, sy_bt_own, sy_bt_obs, sy_bt_wr;
++
++static uint32_t
++sy_bt_rd(vm_offset_t base, uint32_t off)
++{
++	return *(volatile uint32_t *)(base + off);
++}
++
++static int
++sy_bt_read(uint16_t apid, uint8_t reg, uint8_t *out)
++{
++	uint32_t off = 0x20u * apid;
++	unsigned i;
++
++	*(volatile uint32_t *)(sy_bt_obs + off) = (1u << 27) | ((uint32_t)reg << 4);
++	for (i = 0; i < 1000u; i++) {
++		uint32_t st = sy_bt_rd(sy_bt_obs, off + 0x08u);
++
++		if (st & 1u) {
++			if (st & 0x0eu)
++				return -4;
++			*out = (uint8_t)sy_bt_rd(sy_bt_obs, off + 0x18u);
++			return 0;
++		}
++		sy_usleep(1);
++	}
++	return -5;
++}
++
++static int
++sy_bt_write(uint16_t apid, uint8_t reg, uint8_t val)
++{
++	uint32_t pa = 0x0c900000u + 0x200u * apid;
++	unsigned i;
++
++	if (!sy_bt_wr)
++		sy_bt_wr = ml_io_map(pa & ~0xfffu, 0x1000);
++	if (!sy_bt_wr)
++		return -2;
++	*(volatile uint32_t *)(sy_bt_wr + (pa & 0xfffu) + 0x10u) = val;
++	*(volatile uint32_t *)(sy_bt_wr + (pa & 0xfffu)) = (uint32_t)reg << 4;
++	for (i = 0; i < 1000u; i++) {
++		uint32_t st = sy_bt_rd(sy_bt_wr + (pa & 0xfffu), 0x08u);
++
++		if (st & 1u)
++			return (st & 0x7eu) ? -4 : 0;
++		sy_usleep(1);
++	}
++	return -5;
++}
++
 +static void
 +sy_bt_en_low(void)
 +{
 +	const uint16_t ppid = 0x098cu;
-+	uint8_t sub = 0, regs[8];
-+	uint8_t src = 0x00, mode = 0x01, en = 0x80;
-+	int rd, w0, w1, w2;
++	uint32_t ver, count, i;
++	uint16_t apid = 0xffffu;
++	unsigned owner = 7;
++	uint8_t sub = 0, mode = 0, src = 0, en = 0;
++	int w0, w1, w2;
 +
-+	rd = pandora_spmi_read(ppid, 0x05, &sub, 1);
-+	if (rd || pandora_spmi_read(ppid, 0x40, regs, 7)) {
-+		printf("PANDORA WLAN: BT_EN read failed %d\n", rd);
++	if (!sy_bt_core) {
++		sy_bt_core = ml_io_map(0x0c400000u, 0x1000);
++		sy_bt_map = ml_io_map(0x0c403000u, 0x8000);
++		sy_bt_own = ml_io_map(0x0c42a000u, 0x8000);
++		sy_bt_obs = ml_io_map(0x0c4c0000u, 0x40000);
++	}
++	if (!sy_bt_core || !sy_bt_map || !sy_bt_own || !sy_bt_obs) {
++		printf("PANDORA WLAN: BT_EN arbiter map failed\n");
 +		return;
 +	}
-+	printf("PANDORA WLAN: BT_EN before subtype %#x mode %#x src %#x en %#x\n",
-+	    sub, regs[0], regs[4], regs[6]);
-+	w0 = pandora_spmi_write(ppid, 0x44, &src, 1);
-+	w1 = pandora_spmi_write(ppid, 0x40, &mode, 1);
-+	w2 = pandora_spmi_write(ppid, 0x46, &en, 1);
-+	if (pandora_spmi_read(ppid, 0x40, regs, 7)) {
++	ver = sy_bt_rd(sy_bt_core, 0);
++	count = sy_bt_rd(sy_bt_core, 4) & 0x1fffu;
++	if (ver < 0x80000000u || count == 0 || count > 8192u) {
++		printf("PANDORA WLAN: BT_EN arbiter ver %#x count %u\n", ver, count);
++		return;
++	}
++	for (i = 0; i < count; i++) {
++		uint32_t map = sy_bt_rd(sy_bt_map, 4u * i);
++		unsigned ow;
++
++		if (map == 0 || (map & 0x1fffu) != ppid)
++			continue;
++		ow = sy_bt_rd(sy_bt_own, 4u * i) & 7u;
++		if (apid == 0xffffu || ow == 0) {
++			apid = (uint16_t)i;
++			owner = ow;
++		}
++	}
++	if (apid == 0xffffu) {
++		printf("PANDORA WLAN: BT_EN PPID %#x has no APID\n", ppid);
++		return;
++	}
++	if (sy_bt_read(apid, 0x05, &sub) || sy_bt_read(apid, 0x40, &mode) ||
++	    sy_bt_read(apid, 0x44, &src) || sy_bt_read(apid, 0x46, &en)) {
++		printf("PANDORA WLAN: BT_EN read failed apid %u owner %u\n", apid, owner);
++		return;
++	}
++	printf("PANDORA WLAN: BT_EN before apid %u owner %u subtype %#x mode %#x src %#x en %#x\n",
++	    apid, owner, sub, mode, src, en);
++	if (owner != 0) {
++		printf("PANDORA WLAN: BT_EN write owner is ee%u\n", owner);
++		sy_log_sync();
++		return;
++	}
++	w0 = sy_bt_write(apid, 0x44, 0x00);
++	w1 = sy_bt_write(apid, 0x40, 0x01);
++	w2 = sy_bt_write(apid, 0x46, 0x80);
++	if (sy_bt_read(apid, 0x40, &mode) || sy_bt_read(apid, 0x44, &src) ||
++	    sy_bt_read(apid, 0x46, &en)) {
 +		printf("PANDORA WLAN: BT_EN write %d %d %d, readback failed\n", w0, w1, w2);
 +		return;
 +	}
 +	printf("PANDORA WLAN: BT_EN low write %d %d %d mode %#x src %#x en %#x\n",
-+	    w0, w1, w2, regs[0], regs[4], regs[6]);
++	    w0, w1, w2, mode, src, en);
 +	sy_log_sync();
 +}
 +
