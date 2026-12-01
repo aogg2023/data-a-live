@@ -820,7 +820,7 @@
  }
  
  static void
-@@ -51,21 +834,32746 @@
+@@ -51,21 +834,32767 @@
  		cv_sleep(100);
  	}
  	if (rootvnode == NULLVP) {
@@ -11587,11 +11587,32 @@
 +static int
 +sy_wlfw_tme_send(void)
 +{
-+	/* k43: 0x5b came back result 1 error 83 in 38 ms. k42 then lost the
-+	 * last regdb fragment, which k41 finished in 2 ms without this
-+	 * request. The bytes stay in the image; they are not sent. */
-+	(void)sizeof(sy_tme_peach20);
-+	printf("PANDORA WLAN: WLFW tme: not sent\n");
++	const uint64_t iova = 0x18b05000ull;
++	uint32_t sz = (uint32_t)sizeof(sy_tme_peach20);
++	vm_offset_t va;
++	uint32_t n;
++	unsigned qlen;
++	int rc;
++	if (!sy_mem_va || !sy_wlfw_node) {
++		printf("PANDORA WLAN: WLFW tme: no window\n");
++		return 0;
++	}
++	if (iova < SY_MEM_IOVA || iova + sz > SY_MEM_IOVA + SY_MEM_SIZE) {
++		printf("PANDORA WLAN: WLFW tme: %u B does not fit\n", sz);
++		return 0;
++	}
++	va = sy_mem_va + (vm_offset_t)(iova - SY_MEM_IOVA);
++	memcpy((void *)va, sy_tme_peach20, sz);
++	for (n = 0; n < sz; n += (uint32_t)PAGE_SIZE)
++		flush_dcache64(sy_pa(va + n), (unsigned)PAGE_SIZE, TRUE);
++	__asm__ volatile("dsb sy" ::: "memory");
++	qlen = sy_wlfw_tme_info(sy_wlfw_txbuf, sy_wlfw_txn++, iova, sz);
++	printf("PANDORA WLAN: WLFW tme: %u B at %#llx\n", sz,
++	    (unsigned long long)iova);
++	rc = sy_wlfw_qmi_send(SY_QMI_WLFW_TME_LITE_INFO_REQ, sy_wlfw_txbuf, qlen);
++	/* cnss_fw_mem_ready_hdlr does not look at this return. k43 stopped
++	 * before regdb when the answer was result 1 error 83. */
++	printf("PANDORA WLAN: WLFW tme: result %d, continue\n", rc);
 +	return 0;
 +}
 +
