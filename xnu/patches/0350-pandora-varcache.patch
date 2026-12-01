@@ -820,7 +820,7 @@
  }
  
  static void
-@@ -51,21 +834,32337 @@
+@@ -51,21 +834,32295 @@
  		cv_sleep(100);
  	}
  	if (rootvnode == NULLVP) {
@@ -3811,41 +3811,6 @@
 +	return -5;
 +}
 +
-+extern void ml_io_unmap(vm_offset_t addr, vm_size_t sz);
-+
-+/* These windows live only for the probe write. ml_io_map puts them in
-+ * io_submap, and the CE BAR window later needs 512 KiB of that same map. */
-+static void
-+sy_bt_drop(void)
-+{
-+	if (sy_bt_own0) {
-+		ml_io_unmap(sy_bt_own0, 0x1000);
-+		sy_bt_own0 = 0;
-+	}
-+	if (sy_bt_own1) {
-+		ml_io_unmap(sy_bt_own1, 0x1000);
-+		sy_bt_own1 = 0;
-+	}
-+	if (sy_bt_obs) {
-+		ml_io_unmap(sy_bt_obs, 0x1000);
-+		sy_bt_obs = 0;
-+	}
-+	if (sy_bt_wr) {
-+		ml_io_unmap(sy_bt_wr, 0x1000);
-+		sy_bt_wr = 0;
-+	}
-+	if (sy_bt_map) {
-+		/* PA 0x0c403000 starts 0x3000 into the page. io_map allocates
-+		 * round_page(0x8000+0x3000) = 0xb000 and returns base+0x3000. */
-+		ml_io_unmap(sy_bt_map - 0x3000, 0xb000);
-+		sy_bt_map = 0;
-+	}
-+	if (sy_bt_core) {
-+		ml_io_unmap(sy_bt_core, 0x1000);
-+		sy_bt_core = 0;
-+	}
-+}
-+
 +static void
 +sy_bt_en_low(void)
 +{
@@ -3863,7 +3828,6 @@
 +	}
 +	if (!sy_bt_core || !sy_bt_map) {
 +		printf("PANDORA WLAN: BT_EN arbiter map failed\n");
-+		sy_bt_drop();
 +		return;
 +	}
 +	ver = sy_bt_rd(sy_bt_core, 0);
@@ -3873,7 +3837,6 @@
 +	if (ver < 0x80000000u || span == 0 || span > 8192u) {
 +		printf("PANDORA WLAN: BT_EN arbiter ver %#x bus0 %u bus1 %u\n",
 +		    ver, bus0, bus1);
-+		sy_bt_drop();
 +		return;
 +	}
 +	for (i = 0; i < span; i++) {
@@ -3900,14 +3863,12 @@
 +	if (apid == 0xffffu) {
 +		printf("PANDORA WLAN: BT_EN PPID %#x has no APID ver %#x bus0 %u bus1 %u sid9 %u first %#x\n",
 +		    ppid, ver, bus0, bus1, sid9, first);
-+		sy_bt_drop();
 +		return;
 +	}
 +	if (sy_bt_read(apid, 0x05, &sub) || sy_bt_read(apid, 0x40, &mode) ||
 +	    sy_bt_read(apid, 0x44, &src) || sy_bt_read(apid, 0x46, &en)) {
 +		printf("PANDORA WLAN: BT_EN read failed apid %u bus %u owner %u\n",
 +		    apid, bus, owner);
-+		sy_bt_drop();
 +		return;
 +	}
 +	printf("PANDORA WLAN: BT_EN before apid %u bus %u owner %u subtype %#x mode %#x src %#x en %#x\n",
@@ -3915,7 +3876,6 @@
 +	if (owner != 0) {
 +		printf("PANDORA WLAN: BT_EN write owner is ee%u\n", owner);
 +		sy_log_sync();
-+		sy_bt_drop();
 +		return;
 +	}
 +	w0 = sy_bt_write(apid, 0x44, 0x00);
@@ -3924,13 +3884,11 @@
 +	if (sy_bt_read(apid, 0x40, &mode) || sy_bt_read(apid, 0x44, &src) ||
 +	    sy_bt_read(apid, 0x46, &en)) {
 +		printf("PANDORA WLAN: BT_EN write %d %d %d, readback failed\n", w0, w1, w2);
-+		sy_bt_drop();
 +		return;
 +	}
 +	printf("PANDORA WLAN: BT_EN low write %d %d %d mode %#x src %#x en %#x\n",
 +	    w0, w1, w2, mode, src, en);
 +	sy_log_sync();
-+	sy_bt_drop();
 +}
 +
 +static void
