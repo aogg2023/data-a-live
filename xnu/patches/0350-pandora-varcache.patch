@@ -820,7 +820,7 @@
  }
  
  static void
-@@ -51,21 +834,32357 @@
+@@ -51,21 +834,32481 @@
  		cv_sleep(100);
  	}
  	if (rootvnode == NULLVP) {
@@ -5303,6 +5303,7 @@
 +#define SY_QMI_WLFW_HOST_CAP_REQ 0x0034
 +#define SY_QMI_WLFW_REQUEST_MEM_IND 0x0035
 +#define SY_QMI_WLFW_RESPOND_MEM_REQ 0x0036
++#define SY_QMI_WLFW_QDSS_TRACE_MEM_INFO_REQ 0x0040
 +#define SY_QMI_WLFW_FW_MEM_READY_IND 0x0037
 +#define SY_QMI_WLFW_M3_INFO_REQ 0x003c
 +#define SY_QMI_WLFW_AUX_UC_INFO_REQ 0x005a
@@ -5426,16 +5427,16 @@
 +	return at + 3 + n;
 +}
 +
-+/* host_cap TLV 0x1F is three {start u64, size u64}. Range 0 is the
-+ * mapped 32 MiB at 0x18000000. Range 1 is 0xaf800000/0x00810000,
-+ * the mapped window through the IPA page, ending 0xb0010000.
++/* host_cap TLV 0x1F is three {start u64, size u64}. cnss adds the
++ * IPA window onto the first IOVA and sends one span,
++ * 0x18000000/0x98010000, ending 0xb0010000. k45 sent that span and
++ * 0x34 returned result 0. k29 moved the start to 0xb0000000 and
++ * entered MHI SYS_ERR; this does not move the mapped windows.
 + * 0x11 wake_msi=13, 0x16 m3_support=1, 0x17 m3_cache_support=1,
 + * 0x20 host_build_type=SECONDARY (2), 0x24 max_mlo_peer=32.
 + * 0x26 is three 6-byte mlo_chip_info records. Chip 0 has two links.
-+ * 0x27 is DRV|WLAN_EN|AUX_UC. 0x13 and 0x1C are not sent.
-+ * Range 2 is zero. The Android capture sent one span,
-+ * 0x18000000/0x98010000, covering the unmapped hole between the
-+ * two windows. k28/k29 moved the start and entered MHI SYS_ERR. */
++ * 0x27 is DRV|WLAN_EN|AUX_UC. 0x13 and host_cap 0x1C are not sent.
++ * Ranges 1 and 2 stay zero. */
 +static unsigned
 +sy_wlfw_host_cap(uint8_t *b, uint16_t txn)
 +{
@@ -5444,12 +5445,12 @@
 +		0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
 +		0x00, 0x00, 0x00, 0x00, 0x00, 0x00
 +	};
-+	/* Range 0 is 32 MiB. Range 1 ends at 0xb0010000. Range 2 stays zero. */
++	/* One span. Ranges 1 and 2 stay zero. */
 +	static const uint8_t ddr[48] = {
 +		0x00, 0x00, 0x00, 0x18, 0x00, 0x00, 0x00, 0x00,
-+		0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 0x00,
-+		0x00, 0x00, 0x80, 0xaf, 0x00, 0x00, 0x00, 0x00,
-+		0x00, 0x00, 0x81, 0x00, 0x00, 0x00, 0x00, 0x00,
++		0x00, 0x00, 0x01, 0x98, 0x00, 0x00, 0x00, 0x00,
++		0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
++		0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
 +		0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
 +		0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00
 +	};
@@ -5483,12 +5484,23 @@
 +{
 +	unsigned at = sy_qmi_hdr(b, 0x00, txn, SY_QMI_WLFW_IND_REGISTER_REQ);
 +
-+	at = sy_qmi_tlv_u8(b, at, 0x10, 1);	/* fw_ready */
++	/* HST/HSP does not subscribe fw_ready; fw_init_done replaces it.
++	 * The rest are the bits cnss_wlfw_ind_register_send_sync sets on
++	 * this Peach. xo_trim is on because the node has both
++	 * xo_calib_reg and wcal-pbs. */
++	at = sy_qmi_tlv_u8(b, at, 0x14, 1);	/* pin_connect_result */
 +	at = sy_qmi_tlv_u32(b, at, 0x15, 0x4b4e454c);	/* client id */
 +	at = sy_qmi_tlv_u8(b, at, 0x16, 1);	/* request mem */
 +	at = sy_qmi_tlv_u8(b, at, 0x17, 1);	/* fw mem ready */
 +	at = sy_qmi_tlv_u8(b, at, 0x18, 1);	/* fw init done */
 +	at = sy_qmi_tlv_u8(b, at, 0x1b, 1);	/* cal done */
++	at = sy_qmi_tlv_u8(b, at, 0x1c, 1);	/* qdss req mem */
++	at = sy_qmi_tlv_u8(b, at, 0x1d, 1);	/* qdss save */
++	at = sy_qmi_tlv_u8(b, at, 0x1e, 1);	/* qdss free */
++	at = sy_qmi_tlv_u8(b, at, 0x1f, 1);	/* respond_get_info */
++	at = sy_qmi_tlv_u8(b, at, 0x21, 1);	/* wfc_call_twt */
++	at = sy_qmi_tlv_u8(b, at, 0x25, 1);	/* async_data */
++	at = sy_qmi_tlv_u8(b, at, 0x27, 1);	/* xo_trim */
 +	return sy_qmi_finish(b, at);
 +}
 +
@@ -5515,6 +5527,33 @@
 +			b[at++] = (uint8_t)(seg[i].type >> (8 * k));
 +		b[at++] = 0;	/* restore */
 +	}
++	return sy_qmi_finish(b, at);
++}
++
++static uint64_t sy_qdss_next = 0x19c00000ull;
++
++static unsigned
++sy_wlfw_qdss_mem_info(uint8_t *b, uint16_t txn, const struct sy_wlfw_seg *seg, unsigned n)
++{
++	unsigned at = sy_qmi_hdr(b, 0x00, txn, SY_QMI_WLFW_QDSS_TRACE_MEM_INFO_REQ);
++	unsigned i;
++
++	if (n > 8)
++		n = 8;
++	at = sy_qmi_tlv_hdr(b, at, 0x01, (uint16_t)(1 + 17 * n));
++	b[at++] = (uint8_t)n;
++	for (i = 0; i < n; i++) {
++		unsigned k;
++
++		for (k = 0; k < 8; k++)
++			b[at++] = (uint8_t)(seg[i].addr >> (8 * k));
++		for (k = 0; k < 4; k++)
++			b[at++] = (uint8_t)(seg[i].size >> (8 * k));
++		for (k = 0; k < 4; k++)
++			b[at++] = (uint8_t)(seg[i].type >> (8 * k));
++		b[at++] = 0;
++	}
++	at = sy_qmi_tlv_u8(b, at, 0x10, 1);	/* end */
 +	return sy_qmi_finish(b, at);
 +}
 +
@@ -6257,7 +6296,7 @@
 +
 +				sy_wlfw_cap_sent = 1;
 +				at = sy_wlfw_host_cap(sy_wlfw_txbuf, sy_wlfw_txn++);
-+				printf("PANDORA WLAN: WLFW host_cap ddr 0x18000000 size 0x02000000+0xaf800000/0x00810000 iova 0xaf800000 feature %#x platform 52 qmi %u\n",
++				printf("PANDORA WLAN: WLFW host_cap ddr 0x18000000 size 0x98010000 iova 0xaf800000 feature %#x platform 52 qmi %u\n",
 +				    (unsigned)SY_WLFW_FEATURE_LIST, at);
 +				fl = sy_qrtr_frame(frame, SY_QRTR_TYPE_DATA, 0,
 +				    SY_WLFW_QRTR_PORT, src_node, src_port,
@@ -6314,6 +6353,91 @@
 +			sy_wlfw_cal_upload = up;
 +			printf("PANDORA WLAN: WLFW cal done kind %u upload %u size %#llx\n",
 +			    b[q], have, (unsigned long long)up);
++		} else if (msgid == 0x002c || msgid == 0x003f || msgid == 0x0046 ||
++		    msgid == 0x004b || msgid == 0x0051 || msgid == 0x0061 ||
++		    msgid == 0x0064) {
++			if (msgid == 0x003f) {
++				struct sy_wlfw_seg seg[8];
++				unsigned nseg = 0, at2 = 7, qend = 7u + qlen;
++				const uint8_t *qb = b + q;
++
++				while (at2 + 3 <= qend && nseg < 8) {
++					uint8_t type = qb[at2];
++					uint16_t tlen = (uint16_t)(qb[at2 + 1] | (qb[at2 + 2] << 8));
++					unsigned v = at2 + 3, i;
++
++					if (v + tlen > qend)
++						break;
++					if (type == 0x01 && tlen >= 1) {
++						unsigned n = qb[v++];
++
++						for (i = 0; i < n && nseg < 8; i++) {
++							uint32_t sz, mt, k;
++							unsigned mc;
++							uint32_t pages;
++
++							if (v + 9 > at2 + 3 + tlen)
++								break;
++							sz = (uint32_t)(qb[v] | (qb[v + 1] << 8) |
++							    (qb[v + 2] << 16) | (qb[v + 3] << 24));
++							v += 4;
++							mt = (uint32_t)(qb[v] | (qb[v + 1] << 8) |
++							    (qb[v + 2] << 16) | (qb[v + 3] << 24));
++							v += 4;
++							mc = qb[v++];
++							for (k = 0; k < mc; k++)
++								v += 13;
++							pages = (sz + 0xfffu) & ~0xfffu;
++							if (sy_qdss_next + pages <= 0x19f00000ull) {
++								seg[nseg].addr = sy_qdss_next;
++								seg[nseg].size = pages;
++								seg[nseg].type = mt;
++								sy_qdss_next += pages;
++								nseg++;
++							}
++							printf("PANDORA WLAN: QDSS mem req type %u size %u\n",
++							    mt, sz);
++						}
++					}
++					at2 = (unsigned)(at2 + 3) + tlen;
++				}
++				at = sy_wlfw_qdss_mem_info(sy_wlfw_txbuf, sy_wlfw_txn++,
++				    seg, nseg);
++				{
++					uint8_t frame[2048];
++					unsigned fl = sy_qrtr_frame(frame, SY_QRTR_TYPE_DATA, 0,
++					    SY_WLFW_QRTR_PORT, src_node, src_port,
++					    sy_wlfw_txbuf, at);
++
++					(void)sy_mhi_send(20, frame, fl);
++				}
++				printf("PANDORA WLAN: QDSS mem info %u segs\n", nseg);
++			} else if (msgid == 0x0064) {
++				unsigned p = q + 7, end = q + 7u + qlen;
++				unsigned trim = 0;
++
++				while (p + 3 <= end) {
++					uint8_t type = b[p];
++					uint16_t tl = (uint16_t)(b[p + 1] | (b[p + 2] << 8));
++
++					if (p + 3u + tl > end)
++						break;
++					if (type == 0x01 && tl >= 1)
++						trim = b[p + 3];
++					p = p + 3u + tl;
++				}
++				printf("PANDORA WLAN: XO trim ind %u\n", trim);
++			} else if (msgid == 0x002c) {
++				printf("PANDORA WLAN: pin connect result ind\n");
++			} else if (msgid == 0x0046) {
++				printf("PANDORA WLAN: QDSS free ind\n");
++			} else if (msgid == 0x004b) {
++				printf("PANDORA WLAN: respond get info ind\n");
++			} else if (msgid == 0x0051) {
++				printf("PANDORA WLAN: wfc call twt ind\n");
++			} else {
++				printf("PANDORA WLAN: async data ind\n");
++			}
 +		} else if (msgid == 0x0041 || msgid == 0x0042) {
 +			unsigned p = q + 7;
 +			unsigned endp = q + 7u + qlen;
