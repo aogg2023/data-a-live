@@ -820,7 +820,7 @@
  }
  
  static void
-@@ -51,21 +834,32095 @@
+@@ -51,21 +834,32116 @@
  		cv_sleep(100);
  	}
  	if (rootvnode == NULLVP) {
@@ -945,8 +945,8 @@
 +#define SY_GCC_SIZE	0x0001d000UL
 +#define SY_TLMM_LOW_PA	0x0f110000UL	/* pins 16..19 */
 +#define SY_TLMM_LOW_SIZE 0x00004000UL
-+#define SY_TLMM_PA	0x0f166000UL	/* pins 102..104 */
-+#define SY_TLMM_SIZE	0x00003000UL
++#define SY_TLMM_PA	0x0f166000UL	/* pins 102..204 */
++#define SY_TLMM_SIZE	0x00067000UL	/* pin 204 is the last page */
 +#define SY_TCSR_PA	0x01fd5000UL	/* /soc/clock-controller@1fd5044 qcom,canoe-tcsrcc */
 +#define SY_TCSR_SIZE	0x00001000UL
 +#define SY_TCSR_CLKREF	0x00000044UL	/* node start 0x1fd5044, tcsr_pcie_0_clkref_en reg 0 */
@@ -1057,6 +1057,9 @@
 +#define CTL_CLKREQ_FUNC	0x007UL
 +#define CTL_IN_PULL_UP	0x003UL
 +#define IO_HIGH		0x2UL
++#define PIN_HOST_SOL	204UL
++#define CTL_WLAN_EN_ACTIVE 0x3c3UL	/* gpio, 16 mA, pull-up, OE */
++#define CTL_SOL_DEFAULT	0x041UL	/* gpio, 4 mA, pull-down, input */
 +
 +
 +
@@ -2024,6 +2027,20 @@
 +	if (old & (1u << 11)) {
 +		value |= (1u << 12);
 +	}
++	*(volatile uint32_t *)ctl = value;
++}
++
++/* canoe PINGROUP: mux_bit 2, nfuncs 12. wcn_sw_ctrl and wcn_sw are funcs[1].
++ * msm_pinmux_set_mux writes ctl[5:2] only. OE is cleared so GPIO stops driving. */
++static void
++sy_pin_alt1(uint32_t pin)
++{
++	vm_offset_t ctl = sy_pin_reg(pin, 0);
++	uint32_t old = *(volatile uint32_t *)ctl;
++	uint32_t value = (old & ~((0xfu << 2) | (1u << 9))) | (1u << 2);
++
++	if (old & (1u << 11))
++		value |= (1u << 12);
 +	*(volatile uint32_t *)ctl = value;
 +}
 +
@@ -3706,7 +3723,7 @@
 +	if (!tlmm_low || !tlmm) {
 +		return;
 +	}
-+	sy_pin_out(PIN_WLAN_EN, CTL_OUT_LOW_8MA);
++	sy_pin_out(PIN_WLAN_EN, CTL_OUT_LOW_2MA);	/* cnss_wlan_en_sleep: 2 mA, pull-down */
 +	sy_pin_out(PIN_PERST, CTL_OUT_LOW_2MA);
 +	sy_pin_level(PIN_WLAN_EN, 0);
 +	sy_pin_level(PIN_PERST, 0);
@@ -3747,6 +3764,7 @@
 +	if (sy_true_ssr())
 +		sy_aop_pdc_off();
 +	sy_pin_level(PIN_WLAN_EN, 0);
++	sy_pin_ctl(PIN_WLAN_EN, CTL_OUT_LOW_2MA);
 +	sy_pin_level(PIN_PERST, 0);
 +	printf("PANDORA WLAN: platform poweroff: WLAN_EN/PERST low\n");
 +	if (!sy_true_ssr())
@@ -27763,21 +27781,18 @@
 +	}
 +
 +	sy_platform_reset();		/* clear the state a crashed/previous boot left */
-+	/* Vendor cnss-peach drives SW_CTRL (GPIO 18) and WLAN_SW_CTRL (GPIO 19) to
-+	 * select the module PMU's active mode; this driver never did. Levels only, before
-+	 * the frozen M1 block, so the hash of M1 is unchanged. */
++	/* canoe-peach-cnss.dtsi: gpio18 function wcn_sw_ctrl, gpio19 function wcn_sw.
++	 * Both are PINGROUP funcs[1]. No GPIO level. */
 +	if (tlmm_low) {
-+		sy_pin_out(PIN_SW_CTRL, CTL_OUT_LOW_8MA);
-+		sy_pin_out(PIN_WLAN_SW_CTRL, CTL_OUT_LOW_8MA);
-+		sy_pin_level(PIN_SW_CTRL, 1);
-+		sy_pin_level(PIN_WLAN_SW_CTRL, 1);
-+		printf("PANDORA WLAN: SW_CTRL(GPIO18)/WLAN_SW_CTRL(GPIO19) high: module PMU active\n");
++		sy_pin_alt1(PIN_SW_CTRL);
++		sy_pin_alt1(PIN_WLAN_SW_CTRL);
++		printf("PANDORA WLAN: SW_CTRL func wcn_sw_ctrl, WLAN_SW_CTRL func wcn_sw\n");
 +		sy_log_sync();
 +	}
 +	printf("PANDORA WLAN: step %u: PERST and WLAN_EN low, supplies\n", sy_step);
 +	sy_pin_out(PIN_PERST, CTL_OUT_LOW_2MA);
 +	sy_pin_level(PIN_PERST, 0);			/* vendor msm_pcie_config_perst: assert = raw 0 (low) */
-+	sy_pin_out(PIN_WLAN_EN, CTL_OUT_LOW_8MA);
++	sy_pin_out(PIN_WLAN_EN, CTL_OUT_LOW_2MA);	/* cnss_wlan_en_sleep: 2 mA, pull-down */
 +	if (!sy_supplies_on()) {
 +		return;
 +	}
@@ -27820,7 +27835,10 @@
 +	}
 +
 +	printf("PANDORA WLAN: step %u: the card's enable, root port, PERST release\n", sy_step);
++	sy_pin_ctl(PIN_HOST_SOL, CTL_SOL_DEFAULT);
 +	sy_pin_level(PIN_WLAN_EN, IO_HIGH);
++	sy_pin_ctl(PIN_WLAN_EN, CTL_WLAN_EN_ACTIVE);
++	printf("PANDORA WLAN: host-sol pull-down 4mA, wlan-en 16mA pull-up\n");
 +	delay_for_interval(1, NSEC_PER_MSEC);		/* cnss_power_on_device(): udelay(1000) */
 +	sy_pin_ctl(PIN_CLKREQ, CTL_CLKREQ_FUNC);
 +	sy_pin_ctl(PIN_WAKE, CTL_IN_PULL_UP);
@@ -27846,7 +27864,7 @@
 +		sy_wr(parf, 0x2C4u, sy_rd(parf, 0x2C4u) | 0x100UL);	/* width upscaling support */
 +		sy_wr(dbi, 0x714u, sy_rd(dbi, 0x714u) & ~0x20UL);	/* LANE_SKEW_OFF bit5 */
 +	}
-+	delay_for_interval(100, NSEC_PER_MSEC);
++	delay_for_interval(16, NSEC_PER_MSEC);	/* same 15.751 ms window as the CBC link */
 +	sy_pin_level(PIN_PERST, IO_HIGH);		/* vendor msm_pcie_config_perst: deassert = 1 - on (high) */
 +	delay_for_interval(1, NSEC_PER_MSEC);	/* vendor perst_delay_us 1000-1005, enabled after */
 +	/* Vendor msm_pcie_enable_link.c (L673-792): after PERST release it programs the
@@ -29897,7 +29915,10 @@
 +			printf("PANDORA WLAN: true SSR: re-enable did not complete\n");
 +	}
 +	printf("PANDORA WLAN: step %u: the card's enable, root port, PERST release\n", sy_step);
++	sy_pin_ctl(PIN_HOST_SOL, CTL_SOL_DEFAULT);
 +	sy_pin_level(PIN_WLAN_EN, IO_HIGH);
++	sy_pin_ctl(PIN_WLAN_EN, CTL_WLAN_EN_ACTIVE);
++	printf("PANDORA WLAN: host-sol pull-down 4mA, wlan-en 16mA pull-up\n");
 +	delay_for_interval(1, NSEC_PER_MSEC);		/* cnss_power_on_device(): udelay(1000) */
 +	sy_pin_ctl(PIN_CLKREQ, CTL_CLKREQ_FUNC);
 +	sy_pin_ctl(PIN_WAKE, CTL_IN_PULL_UP);
