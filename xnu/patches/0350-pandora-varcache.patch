@@ -820,7 +820,7 @@
  }
  
  static void
-@@ -51,21 +834,31851 @@
+@@ -51,21 +834,31864 @@
  		cv_sleep(100);
  	}
  	if (rootvnode == NULLVP) {
@@ -28243,6 +28243,16 @@
 +		if ((nfo & 3u) == 0 && nfo + 4u <= SY_RDDM_SIZE) {
 +			base = *(const uint32_t *)(b + nfo);
 +			printf("PANDORA WLAN: nocbase %#x\n", base);
++			if ((uint64_t)base + 0x4a0u - 0x13FFCA8ull < SY_RDDM_SIZE)
++				printf("PANDORA WLAN: nocidx %#x\n",
++				    b[(base - 0x13FFCA8u) + 0x4a0u]);
++			if (base >= 0x13FFCA8u &&
++			    (uint64_t)base + 0x20u - 0x13FFCA8ull <= SY_RDDM_SIZE) {
++				const uint32_t *h = (const uint32_t *)(b + (base - 0x13FFCA8u));
++
++				printf("PANDORA WLAN: nochead %#x %#x %#x %#x %#x %#x %#x %#x\n",
++				    h[0], h[1], h[2], h[3], h[4], h[5], h[6], h[7]);
++			}
 +			for (ri = 0; ri < 3u; ri++) {
 +				const uint32_t *w;
 +
@@ -28303,6 +28313,9 @@
 +	printf("PANDORA WLAN: SNOC sample %s:"
 +	    " %#x %#x %#x %#x %#x %#x %#x %#x %#x\n",
 +	    tag, s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7], s[8]);
++	printf("PANDORA WLAN: SNOC errhead %s: %#x %#x %#x\n", tag,
++	    sy_ce_rd(0x01e80000u), sy_ce_rd(0x01e80004u),
++	    sy_ce_rd(0x01e80058u));
 +	printf("PANDORA WLAN: SNOC errlog %s:"
 +	    " %#x %#x %#x %#x %#x %#x %#x %#x %#x %#x %#x %#x\n",
 +	    tag,
