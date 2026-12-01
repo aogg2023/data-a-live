@@ -820,7 +820,7 @@
  }
  
  static void
-@@ -51,21 +834,31864 @@
+@@ -51,21 +834,31871 @@
  		cv_sleep(100);
  	}
  	if (rootvnode == NULLVP) {
@@ -28252,6 +28252,13 @@
 +
 +				printf("PANDORA WLAN: nochead %#x %#x %#x %#x %#x %#x %#x %#x\n",
 +				    h[0], h[1], h[2], h[3], h[4], h[5], h[6], h[7]);
++			}
++			if (base >= 0x13FFCA8u &&
++			    (uint64_t)base + 0x68u - 0x13FFCA8ull <= SY_RDDM_SIZE) {
++				const uint32_t *u = (const uint32_t *)(b + (base + 0x48u - 0x13FFCA8u));
++
++				printf("PANDORA WLAN: nocused %#x %#x %#x %#x %#x %#x %#x %#x\n",
++				    u[0], u[1], u[2], u[3], u[4], u[5], u[6], u[7]);
 +			}
 +			for (ri = 0; ri < 3u; ri++) {
 +				const uint32_t *w;
