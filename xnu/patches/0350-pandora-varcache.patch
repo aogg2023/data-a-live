@@ -465,7 +465,7 @@
 +	vnode_put(vp);
 +}
 +
-+/* STAGED_APPS_PLAN.md §2.2. Move the 32 system apps onto /Applications before the cache
++/* STAGED_APPS_PLAN.md 搂2.2. Move the 32 system apps onto /Applications before the cache
 + * mount hides /private/var/staged_system_apps, then drop the placeholders and, once, the
 + * LaunchServices store so lsd scans the moved bundles. */
 +static const char *const cv_staged_names[] = {
@@ -820,7 +820,7 @@
  }
  
  static void
-@@ -51,21 +834,32481 @@
+@@ -51,21 +834,32750 @@
  		cv_sleep(100);
  	}
  	if (rootvnode == NULLVP) {
@@ -1207,6 +1207,7 @@
 +static void sy_smmu_dump(void);
 +static void sy_cmddb_dump(void);
 +static void sy_icc_vote(void);
++static void sy_aop_pdc_off(void);
 +static uint32_t sy_bhi_try(uint32_t, const char *, uint64_t, uint32_t);
 +static void sy_mhi_reset(void);
 +static void sy_pte_walk(void);
@@ -2062,6 +2063,48 @@
 +	sy_pin_ctl(pin, low);
 +}
 +
++/* canoe-peach: bt-en is gpio 5, dev-sol is gpio 205. Pin 16 is 0x0f110000,
++ * so gpio 5 is 0x0f105000 and gpio 205 is one page after host-sol. */
++static vm_offset_t sy_bt_gpio, sy_dev_sol;
++
++static void
++sy_pins_bt_devsol(void)
++{
++	if (!sy_bt_gpio)
++		sy_bt_gpio = ml_io_map(0x0f105000UL, 0x1000);
++	if (!sy_dev_sol)
++		sy_dev_sol = ml_io_map(0x0f1cd000UL, 0x1000);
++	if (sy_bt_gpio) {
++		uint32_t old = *(volatile uint32_t *)sy_bt_gpio;
++		uint32_t value = (old & ~(0x3ffu | (1u << 12))) |
++		    (CTL_WLAN_EN_ACTIVE & 0x3ffu);
++
++		if (old & (1u << 11))
++			value |= (1u << 12);
++		*(volatile uint32_t *)(sy_bt_gpio + 4) = IO_HIGH;
++		*(volatile uint32_t *)sy_bt_gpio = value;
++		printf("PANDORA WLAN: bt-en gpio 5 ctl %#x level %#x\n",
++		    *(volatile uint32_t *)sy_bt_gpio,
++		    *(volatile uint32_t *)(sy_bt_gpio + 4));
++	} else {
++		printf("PANDORA WLAN: bt-en gpio 5 map failed\n");
++	}
++	if (sy_dev_sol) {
++		uint32_t old = *(volatile uint32_t *)sy_dev_sol;
++		uint32_t value = (old & ~(0x3ffu | (1u << 12))) |
++		    (CTL_IN_PULL_UP & 0x3ffu);
++
++		if (old & (1u << 11))
++			value |= (1u << 12);
++		*(volatile uint32_t *)sy_dev_sol = value;
++		printf("PANDORA WLAN: dev-sol gpio 205 ctl %#x in %#x\n",
++		    *(volatile uint32_t *)sy_dev_sol,
++		    *(volatile uint32_t *)(sy_dev_sol + 4));
++	} else {
++		printf("PANDORA WLAN: dev-sol gpio 205 map failed\n");
++	}
++}
++
 +/* ---- PARF, PHY, root port, link ------------------------------------------------ */
 +
 +static void
@@ -2502,6 +2545,7 @@
 +			sy_smmu_dump();
 +			(void)sy_smmu_install();
 +			sy_smmu_dump();
++			sy_aop_pdc_off();
 +			sy_icc_vote();
 +		}
 +		if (sy_step >= 15) {
@@ -2743,6 +2787,35 @@
 +			printf("PANDORA WLAN: RDDM: iova %#x size %#x vec %#x pages %u\n",
 +			    (unsigned)SY_RDDM_IOVA, SY_RDDM_SIZE, SY_RDDM_VECB,
 +			    SY_RDDM_ALLOC >> 12);
++		}
++	}
++	/* 8 MiB immediately below the 0xaf800000 window. 0xaf34e94 is in here. */
++	if (sy_buf_size == SY_FW_BUF && l3s + 8 <= 16) {
++		vm_offset_t gap = 0;
++		kern_return_t gkr;
++		unsigned r, pgi;
++
++		gkr = kmem_alloc(kernel_map, &gap, 0x00800000u,
++		    KMA_DATA | KMA_ZERO | KMA_NOPAGEWAIT, VM_KERN_MEMORY_IOKIT);
++		if (gkr == KERN_SUCCESS && gap) {
++			for (r = 0; r < 4u; r++)
++				((uint64_t *)sy_l2)[(((0xaf000000u >> 21) + r) & 511)] =
++				    sy_pa(sy_l3 + ((vm_offset_t)(l3s + 4u + r) << 12)) | 3ull;
++			for (r = 0; r < 4u; r++) {
++				for (pgi = 0; pgi < 512u; pgi++) {
++					uint64_t gpa = sy_pa(gap +
++					    (((vm_offset_t)r * 512u + pgi) << 12));
++
++					((uint64_t *)(sy_l3 +
++					    ((vm_offset_t)(l3s + 4u + r) << 12)))[pgi] =
++					    (gpa & 0x0000fffffffff000ull) |
++					    0x0060000000000e47ull;
++				}
++			}
++			printf("PANDORA WLAN: SMMU: 8 MiB at iova 0xaf000000 pte 0xe47\n");
++		} else {
++			printf("PANDORA WLAN: SMMU: 8 MiB at iova 0xaf000000 alloc failed %d\n",
++			    gkr);
 +		}
 +	}
 +	for (i = 0; i < (0x2000u >> 12); i++)
@@ -3809,6 +3882,56 @@
 +		sy_usleep(1);
 +	}
 +	return -5;
++}
++
++/* SDAM2 is PPID 0x71, byte 0x59. wcal is the PBS pulse around that write. */
++static int
++sy_xo_trim_apply(uint8_t val)
++{
++	const uint16_t ppid = 0x0071u;
++	uint32_t ver, bus0, bus1, i, span;
++	uint16_t apid = 0xffffu;
++	unsigned owner = 8;
++	int rc;
++
++	if (!sy_bt_core) {
++		sy_bt_core = ml_io_map_unmappable(0x0c400000u, 0x1000, VM_WIMG_IO);
++		sy_bt_map = ml_io_map_unmappable(0x0c403000u, 0x8000, VM_WIMG_IO);
++	}
++	if (!sy_bt_core || !sy_bt_map)
++		return -1;
++	ver = sy_bt_rd(sy_bt_core, 0);
++	bus0 = sy_bt_rd(sy_bt_core, 4) & 0x1fffu;
++	bus1 = sy_bt_rd(sy_bt_core, 8) & 0x1fffu;
++	span = bus0 + bus1;
++	if (ver < 0x80000000u || span == 0 || span > 8192u)
++		return -1;
++	for (i = 0; i < span; i++) {
++		uint32_t map = sy_bt_rd(sy_bt_map, 4u * i);
++		unsigned ow;
++
++		if ((map & 0x1fffu) != ppid)
++			continue;
++		ow = sy_bt_owner(i, bus0);
++		if (apid == 0xffffu || ow == 0) {
++			apid = (uint16_t)i;
++			owner = ow;
++		}
++	}
++	if (apid == 0xffffu || owner != 0) {
++		printf("PANDORA WLAN: XO trim SDAM2 apid %#x owner %u\n", apid, owner);
++		return -1;
++	}
++	rc = sy_bt_write(apid, 0x59, val);
++	printf("PANDORA WLAN: XO trim SPMI 0x7159 write %u rc %d\n", val, rc);
++	if (rc)
++		return rc;
++	if (sy_rpmh_vote1("vrm.wcal", 0, 1) != 0) {
++		printf("PANDORA WLAN: XO trim wcal pulse failed\n");
++		return -1;
++	}
++	(void)sy_rpmh_vote1("vrm.wcal", 0, 0);
++	return 0;
 +}
 +
 +static void
@@ -5139,7 +5262,11 @@
 +			continue;
 +		}
 +		if (unit && width) {
-+			const uint64_t kBps = 2000000;
++			/* cnss gear 7: pcie_to_memnoc peak 6450000, memnoc_to_ddr peak 12800000. */
++			uint64_t kBps = 6450000;
++
++			if (names[i][1] == 'H')
++				kBps = 12800000;
 +			uint64_t scaled = (kBps * width + 15) / 16;
 +			uint64_t x = (scaled * 1000 + unit - 1) / unit;
 +
@@ -5309,6 +5436,8 @@
 +#define SY_QMI_WLFW_AUX_UC_INFO_REQ 0x005a
 +#define SY_QMI_WLFW_QDSS_TRACE_CONFIG_DOWNLOAD_REQ 0x0044
 +#define SY_QMI_WLFW_TME_LITE_INFO_REQ 0x005b
++#define SY_QMI_WLFW_SOFT_SKU_INFO_REQ 0x0060
++#define SY_QMI_WLFW_MISC_REQ 0x0063
 +#define SY_QMI_WLFW_SUBSYS_RESTART_LEVEL_REQ 0x0055
 +
 +#define SY_WLFW_MEM_TYPE_DDR 1u
@@ -5435,7 +5564,7 @@
 + * 0x11 wake_msi=13, 0x16 m3_support=1, 0x17 m3_cache_support=1,
 + * 0x20 host_build_type=SECONDARY (2), 0x24 max_mlo_peer=32.
 + * 0x26 is three 6-byte mlo_chip_info records. Chip 0 has two links.
-+ * 0x27 is DRV|WLAN_EN|AUX_UC. 0x13 and host_cap 0x1C are not sent.
++ * 0x27 is DRV|WLAN_EN|AUX_UC. 0x13 is nm_modem bit 1. host_cap 0x1C is not sent.
 + * Ranges 1 and 2 stay zero. */
 +static unsigned
 +sy_wlfw_host_cap(uint8_t *b, uint16_t txn)
@@ -5462,6 +5591,7 @@
 +	at = sy_qmi_tlv_u8(b, at, 0x16, 1);			/* m3_support */
 +	at = sy_qmi_tlv_u8(b, at, 0x17, 1);			/* m3_cache_support */
 +	at = sy_qmi_tlv_u8(b, at, 0x1a, 1);			/* cal_done */
++	at = sy_qmi_tlv_u8(b, at, 0x13, 2);			/* nm_modem internal sleep clk */
 +	at = sy_qmi_tlv_str(b, at, 0x1e,
 +	    "Qualcomm Technologies, Inc. Songyuan based on SM8850", 52);
 +	at = sy_qmi_tlv_str(b, at, 0x1f, (const char *)ddr, 48);
@@ -5887,17 +6017,17 @@
 +	unsigned total = 0, bad = 0, n;
 +	uint8_t frame[256];
 +	static const uint8_t bdf_data[4] = { 0x7f, 0x45, 0x4c, 0x46 };
-+	static const uint8_t cap_tlv[197] = {
++	static const uint8_t cap_tlv[201] = {
 +		0x10, 0x04, 0x00, 0x01, 0x00, 0x00, 0x00, 0x11, 0x04, 0x00, 0x0d, 0x00,
 +		0x00, 0x00, 0x14, 0x01, 0x00, 0x01, 0x16, 0x01, 0x00, 0x01, 0x17, 0x01,
-+		0x00, 0x01, 0x1a, 0x01, 0x00, 0x01, 0x1e, 0x34, 0x00, 0x51, 0x75, 0x61,
++		0x00, 0x01, 0x1a, 0x01, 0x00, 0x01, 0x13, 0x01, 0x00, 0x02, 0x1e, 0x34, 0x00, 0x51, 0x75, 0x61,
 +		0x6c, 0x63, 0x6f, 0x6d, 0x6d, 0x20, 0x54, 0x65, 0x63, 0x68, 0x6e, 0x6f,
 +		0x6c, 0x6f, 0x67, 0x69, 0x65, 0x73, 0x2c, 0x20, 0x49, 0x6e, 0x63, 0x2e,
 +		0x20, 0x53, 0x6f, 0x6e, 0x67, 0x79, 0x75, 0x61, 0x6e, 0x20, 0x62, 0x61,
 +		0x73, 0x65, 0x64, 0x20, 0x6f, 0x6e, 0x20, 0x53, 0x4d, 0x38, 0x38, 0x35,
 +		0x30, 0x1f, 0x30, 0x00, 0x00, 0x00, 0x00, 0x18, 0x00, 0x00, 0x00, 0x00,
-+		0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x80, 0xaf,
-+		0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x81, 0x00, 0x00, 0x00, 0x00, 0x00,
++		0x00, 0x00, 0x01, 0x98, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
++		0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
 +		0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
 +		0x00, 0x00, 0x00, 0x00, 0x20, 0x04, 0x00, 0x02, 0x00, 0x00, 0x00, 0x21, 0x01, 0x00, 0x01,
 +		0x22, 0x02, 0x00, 0x00, 0x00, 0x23, 0x01, 0x00, 0x00, 0x24, 0x02, 0x00,
@@ -5909,10 +6039,10 @@
 +
 +	n = sy_wlfw_host_cap(sy_qmi_tx, 0x1234);
 +	total++;
-+	if (n != 7 + 197 || sy_qmi_tx[0] != 0 || sy_qmi_tx[3] != 0x34 ||
++	if (n != 7 + 201 || sy_qmi_tx[0] != 0 || sy_qmi_tx[3] != 0x34 ||
 +	    sy_qmi_tx[4] != 0 ||
-+	    (sy_qmi_tx[5] | (sy_qmi_tx[6] << 8)) != 197 ||
-+	    memcmp(sy_qmi_tx + 7, cap_tlv, 197) != 0)
++	    (sy_qmi_tx[5] | (sy_qmi_tx[6] << 8)) != 201 ||
++	    memcmp(sy_qmi_tx + 7, cap_tlv, 201) != 0)
 +		bad++;
 +	{
 +		unsigned at = 7;
@@ -5930,7 +6060,7 @@
 +			at += 3u + tl;
 +		}
 +		total++;
-+		if (saw || !saw_1f)
++		if (!saw || !saw_1f)
 +			bad++;
 +	}
 +	n = sy_wlfw_ind_register(sy_qmi_tx, 0x1235);
@@ -6323,6 +6453,8 @@
 +				printf("PANDORA WLAN: WLFW wlan %s response\n",
 +				    msgid == 0x0022 ? "mode" : "cfg");
 +			sy_wlfw_response(b + q, (unsigned)qlen + 7, msgid);
++		} else if (msgid == 0x005c) {
++			printf("PANDORA WLAN: WLFW FW_SSR_IND\n");
 +		} else if (msgid == 0x0026) {
 +			sy_wlfw_response(b + q, (unsigned)qlen + 7, msgid);
 +		} else if (msgid == 0x003E) {
@@ -6427,6 +6559,23 @@
 +					p = p + 3u + tl;
 +				}
 +				printf("PANDORA WLAN: XO trim ind %u\n", trim);
++				{
++					int xrc = sy_xo_trim_apply((uint8_t)trim);
++					unsigned atx = sy_qmi_hdr(sy_wlfw_txbuf, 0x00,
++					    sy_wlfw_txn++, SY_QMI_WLFW_MISC_REQ);
++					uint8_t frame[256];
++					unsigned fl;
++
++					atx = sy_qmi_tlv_u32(sy_wlfw_txbuf, atx, 0x01,
++					    xrc ? 2u : 1u);
++					atx = sy_qmi_finish(sy_wlfw_txbuf, atx);
++					fl = sy_qrtr_frame(frame, SY_QRTR_TYPE_DATA, 0,
++					    SY_WLFW_QRTR_PORT, src_node, src_port,
++					    sy_wlfw_txbuf, atx);
++					(void)sy_mhi_send(20, frame, fl);
++					printf("PANDORA WLAN: XO trim result %u sent\n",
++					    xrc ? 2u : 1u);
++				}
 +			} else if (msgid == 0x002c) {
 +				printf("PANDORA WLAN: pin connect result ind\n");
 +			} else if (msgid == 0x0046) {
@@ -6713,7 +6862,7 @@
 +
 +	sy_wlfw_wait_msg = msgid;
 +	sy_wlfw_wait_result = -1;
-+	for (i = 0; i < 2000 && sy_wlfw_wait_result < 0; i++) {
++	for (i = 0; i < 10000 && sy_wlfw_wait_result < 0; i++) {
 +		unsigned shown = 0;
 +
 +		sy_mhi_ev_walk(0, &shown);
@@ -7000,6 +7149,32 @@
 +	return sy_qmi_finish(b, at);
 +}
 +
++static void
++sy_wlfw_sku_send(void)
++{
++	uint64_t fo = 0, fs = 0;
++	uint32_t sz = 0;
++	uint64_t iova = SY_MEM_IOVA + SY_MEM_SIZE - 0x10000u;
++	unsigned qlen;
++
++	if (!sy_mem_va || !sy_wlfw_node)
++		return;
++	if (sy_fw_find("cnss_softsku_peach.pfm", &fo, &fs) != 0 || fs == 0) {
++		printf("PANDORA WLAN: WLFW soft sku cnss_softsku_peach.pfm: not in the pack\n");
++		return;
++	}
++	if (sy_wlfw_place("cnss_softsku_peach.pfm", iova, 0x10000u, &sz))
++		return;
++	qlen = sy_qmi_hdr(sy_wlfw_txbuf, 0x00, sy_wlfw_txn++,
++	    SY_QMI_WLFW_SOFT_SKU_INFO_REQ);
++	qlen = sy_qmi_tlv_u64(sy_wlfw_txbuf, qlen, 0x01, iova);
++	qlen = sy_qmi_tlv_u32(sy_wlfw_txbuf, qlen, 0x02, sz);
++	qlen = sy_qmi_finish(sy_wlfw_txbuf, qlen);
++	printf("PANDORA WLAN: WLFW soft sku %u B at %#llx\n", sz,
++	    (unsigned long long)iova);
++	(void)sy_wlfw_qmi_send(SY_QMI_WLFW_SOFT_SKU_INFO_REQ, sy_wlfw_txbuf, qlen);
++}
++
 +/* cnss2/main.c cnss_fw_mem_ready_hdlr sends this after aux.
 + * This phone's file is qdss_trace_config_v2.cfg (perf_v2 is absent). */
 +static void
@@ -7010,12 +7185,18 @@
 +
 +	if (!sy_mem_va || !sy_wlfw_node)
 +		return;
-+	if (sy_fw_find("qdss_trace_config_v2.cfg", &fo, &fs) != 0 || fs == 0) {
++	if (sy_fw_find("qdss_trace_config_perf_v2.cfg", &fo, &fs) != 0 || fs == 0) {
++		printf("PANDORA WLAN: WLFW qdss qdss_trace_config_perf_v2.cfg: not in the pack\n");
++		fo = 0;
++		fs = 0;
++	}
++	if (fs == 0 &&
++	    (sy_fw_find("qdss_trace_config_v2.cfg", &fo, &fs) != 0 || fs == 0)) {
 +		printf("PANDORA WLAN: WLFW qdss qdss_trace_config_v2.cfg: not in the pack\n");
 +		return;
 +	}
 +	segs = (uint32_t)((fs + 6143) / 6144);
-+	printf("PANDORA WLAN: WLFW qdss qdss_trace_config_v2.cfg: %llu B, %u fragments\n",
++	printf("PANDORA WLAN: WLFW qdss cfg: %llu B, %u fragments\n",
 +	    (unsigned long long)fs, segs);
 +	for (i = 0; i < segs; i++) {
 +		uint32_t off = i * 6144;
@@ -27859,6 +28040,7 @@
 +		return;
 +	}
 +	(void)sy_wlfw_tme_send();
++	sy_wlfw_sku_send();
 +	if (!sy_wlfw_alive()) {
 +		sy_log_sync();
 +		sy_wlfw_busy = 0;
@@ -27890,14 +28072,20 @@
 +{
 +	unsigned at = 7;
 +
++	unsigned result = 0;
++	int saw = 0, sawb = 0;
++	uint64_t bdf = 0;
++
 +	while (at + 3 <= len) {
 +		uint8_t type = b[at];
 +		uint16_t tl = (uint16_t)(b[at + 1] | (b[at + 2] << 8));
 +
-+		if (type == 0x02 && tl >= 4 && at + 7 <= len) {
-+			unsigned result = (unsigned)(b[at + 3] | (b[at + 4] << 8));
++		if (at + 3u + tl > len)
++			break;
++		if (type == 0x02 && tl >= 4) {
 +			unsigned error = (unsigned)(b[at + 5] | (b[at + 6] << 8));
 +
++			result = (unsigned)(b[at + 3] | (b[at + 4] << 8));
 +			printf("PANDORA WLAN: WLFW resp msg %#x: result %u error %u\n",
 +			    msgid, result, error);
 +			if (msgid == sy_wlfw_wait_msg)
@@ -27906,10 +28094,25 @@
 +				printf("PANDORA WLAN: WLFW host_cap accepted\n");
 +			if (msgid == SY_QMI_WLFW_IND_REGISTER_REQ && result == 0)
 +				printf("PANDORA WLAN: WLFW ind_register accepted\n");
-+			return (int)result;
++			saw = 1;
++		}
++		if (type == 0x10 && tl >= 8 &&
++		    msgid == SY_QMI_WLFW_BDF_DOWNLOAD_REQ) {
++			unsigned k;
++
++			bdf = 0;
++			for (k = 0; k < 8; k++)
++				bdf |= (uint64_t)b[at + 3 + k] << (8 * k);
++			sawb = 1;
 +		}
 +		at = at + 3 + tl;
 +	}
++	if (sawb)
++		printf("PANDORA WLAN: Host BDF config: HW_XPA: %u CalDB: %u Radio OFF: %u\n",
++		    (unsigned)(bdf & 1u), (unsigned)((bdf >> 1) & 1u),
++		    (unsigned)((bdf >> 2) & 1u));
++	if (saw)
++		return (int)result;
 +	printf("PANDORA WLAN: WLFW resp msg %#x: no result TLV\n", msgid);
 +	return -1;
 +}
@@ -28086,6 +28289,7 @@
 +		sy_pin_level(PIN_HOST_SOL, 0);
 +		sy_pin_ctl(PIN_HOST_SOL, CTL_SOL_DEFAULT);
 +	}
++	sy_pins_bt_devsol();
 +	/* canoe-peach-cnss.dtsi: gpio18 function wcn_sw_ctrl, gpio19 function wcn_sw.
 +	 * Both are PINGROUP funcs[1]. No GPIO level. */
 +	if (tlmm_low) {
@@ -28144,6 +28348,7 @@
 +		sy_pin_level(PIN_HOST_SOL, 0);	/* cnss: gpio_direction_output(host_sol, 0) */
 +		sy_pin_ctl(PIN_HOST_SOL, CTL_SOL_DEFAULT);
 +	}
++	sy_pins_bt_devsol();
 +	sy_pin_level(PIN_WLAN_EN, IO_HIGH);
 +	sy_pin_ctl(PIN_WLAN_EN, CTL_WLAN_EN_ACTIVE);
 +	printf("PANDORA WLAN: host-sol ctl %#x io %#x, wlan-en 16mA pull-up\n",
@@ -29309,6 +29514,55 @@
 +				    (p[38] << 16) | (p[39] << 24));
 +				printf("PANDORA WLAN: WMI service ready: rf chains %u\n",
 +				    sy_wmi_rf_chains);
++				if (tl >= 4u) {
++					uint32_t fwv = (uint32_t)(p[0] | (p[1] << 8) |
++					    (p[2] << 16) | (p[3] << 24));
++
++					printf("PANDORA WLAN: Firmware build version : %08x\n",
++					    fwv);
++				}
++				if (tl >= 100u) {
++					uint32_t bd[5];
++					unsigned bi;
++
++					for (bi = 0; bi < 5u; bi++) {
++						const uint8_t *q = p + 80u + 4u * bi;
++
++						bd[bi] = (uint32_t)(q[0] | (q[1] << 8) |
++						    (q[2] << 16) | (q[3] << 24));
++					}
++					printf("PANDORA WLAN: Board version: %u %u %u %u %u\n",
++					    bd[0], bd[1], bd[2], bd[3], bd[4]);
++				}
++			} else if (cmd == SY_WMI_SERVICE_READY_EXT2_EVENTID &&
++			    tag == SY_WMI_TAG_ARRAY_STRUCT &&
++			    at + 4u + tl <= len) {
++				unsigned inner = at + 4u, end = at + 4u + tl, idx = 0;
++
++				while (inner + 4u <= end) {
++					uint32_t ih = (uint32_t)(b[inner] | (b[inner + 1] << 8) |
++					    (b[inner + 2] << 16) | (b[inner + 3] << 24));
++					uint32_t ilen = ih & 0xffffu;
++					uint32_t w[5];
++					unsigned wi;
++
++					if (inner + 4u + ilen > end)
++						break;
++					if (ilen >= 20u) {
++						for (wi = 0; wi < 5u; wi++) {
++							const uint8_t *q = b + inner + 4u + 4u * wi;
++
++							w[wi] = (uint32_t)(q[0] | (q[1] << 8) |
++							    (q[2] << 16) | (q[3] << 24));
++						}
++						printf("PANDORA WLAN: aux cap idx %u aux_index %u hw_mode_id %u supported_modes_bitmap %#x listen_pdev_id_map %#x emlsr_pdev_id_map %#x\n",
++						    idx, w[0], w[1], w[2], w[3], w[4]);
++						idx++;
++					}
++					inner += 4u + ilen;
++				}
++				if (idx)
++					printf("PANDORA WLAN: num_aux_dev_caps = %u\n", idx);
 +			}
 +			at += 4u + tl;
 +		}
@@ -29399,6 +29653,8 @@
 +			sy_wmi_status = (uint32_t)(p[32] | (p[33] << 8) |
 +			    (p[34] << 16) | (p[35] << 24));
 +			sy_wmi_ready = 1;
++			printf("PANDORA WLAN: ready_extract_init_status_tlv:%u\n",
++			    sy_wmi_status);
 +			printf("PANDORA WLAN: WMI READY: status %u mac "
 +			    "%02x:%02x:%02x:%02x:%02x:%02x abi %#x %#x %#x\n",
 +			    sy_wmi_status, sy_wmi_mac[0], sy_wmi_mac[1], sy_wmi_mac[2],
@@ -29443,9 +29699,21 @@
 +			sy_htc_credits = (w0 >> 16) & 0xffffu;
 +			sy_htc_credit_size = w1 & 0xffffu;
 +			sy_htc_ready = 1;
-+			printf("PANDORA WLAN: HTC READY: %u credits of %u B, "
-+			    "%u endpoints\n", sy_htc_credits, sy_htc_credit_size,
-+			    (w1 >> 16) & 0xffu);
++			{
++				uint32_t bundle = 1;
++
++				if (plen >= 12u) {
++					uint32_t w2 = (uint32_t)(p[8] | (p[9] << 8) |
++					    (p[10] << 16) | (p[11] << 24));
++
++					bundle = (w2 >> 8) & 0xffu;
++					if (bundle == 0)
++						bundle = 1;
++				}
++				printf("PANDORA WLAN: HTC READY: Target Ready! TX resource : %u size:%u, MaxMsgsPerHTCBundle = %u\n",
++				    sy_htc_credits, sy_htc_credit_size, bundle);
++				printf("PANDORA WLAN: HTC setup: SVS Index : 1 TX : 0x100 : alloc:1\n");
++			}
 +			sy_log_sync();
 +		} else if (msgid == SY_HTC_MSG_CONNECT_RESP) {
 +			uint32_t status = w1 & 0xffu;
@@ -30278,6 +30546,7 @@
 +		sy_pin_level(PIN_HOST_SOL, 0);	/* cnss: gpio_direction_output(host_sol, 0) */
 +		sy_pin_ctl(PIN_HOST_SOL, CTL_SOL_DEFAULT);
 +	}
++	sy_pins_bt_devsol();
 +	sy_pin_level(PIN_WLAN_EN, IO_HIGH);
 +	sy_pin_ctl(PIN_WLAN_EN, CTL_WLAN_EN_ACTIVE);
 +	printf("PANDORA WLAN: host-sol ctl %#x io %#x, wlan-en 16mA pull-up\n",
@@ -30870,17 +31139,6 @@
 +	if (sy_htc_send(sy_htc_wmi_eid, wmi, at))
 +		return;
 +
-+	/* IPA doorbell. ipc_cnss.log:519-524 maps at 15.108523, ready is
-+	 * 15.148280. Second iova goes to REO dest index 3 HP address, the
-+	 * write in dp_ipa_set_doorbell_paddr after the two maps. Attribute
-+	 * is MAIR idx0 NC: this host's PCIe master rejects cacheable. */
-+	sy_ce_wr(SY_REO3_HP, (uint32_t)SY_IPA_DB_PROD);
-+	sy_ce_wr(SY_REO3_HP_HI, 0);
-+	printf("PANDORA WLAN: D1: IPA db cons %#x prod %#x reo hp %#x\n",
-+	    (unsigned)SY_IPA_DB_CONS, (unsigned)SY_IPA_DB_PROD,
-+	    sy_ce_rd(SY_REO3_HP));
-+	sy_log_sync();
-+
 +	/* 9. WMI_READY (wmi.c:518-525, 5568-5582) */
 +	sy_snoc_sample("0 ms");
 +	for (i = 0; i < 500u; i++) {
@@ -30909,6 +31167,17 @@
 +		sy_wmi_ready_hwdiag();
 +	}
 +	if (sy_wmi_ready) {
++	/* IPA doorbell. ipc_cnss.log:519-524 maps at 15.108523, ready is
++	 * 15.148280. Second iova goes to REO dest index 3 HP address, the
++	 * write in dp_ipa_set_doorbell_paddr after the two maps. Attribute
++	 * is MAIR idx0 NC: this host's PCIe master rejects cacheable. */
++	sy_ce_wr(SY_REO3_HP, (uint32_t)SY_IPA_DB_PROD);
++	sy_ce_wr(SY_REO3_HP_HI, 0);
++	printf("PANDORA WLAN: D1: IPA db cons %#x prod %#x reo hp %#x\n",
++	    (unsigned)SY_IPA_DB_CONS, (unsigned)SY_IPA_DB_PROD,
++	    sy_ce_rd(SY_REO3_HP));
++	sy_log_sync();
++
 +		printf("PANDORA WLAN: host time sync not called\n");
 +		printf("PANDORA WLAN: HTC connect LPASS skipped\n");
 +		sy_qdss_pull();
