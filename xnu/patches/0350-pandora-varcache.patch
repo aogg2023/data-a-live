@@ -820,7 +820,7 @@
  }
  
  static void
-@@ -51,21 +834,31892 @@
+@@ -51,21 +834,32059 @@
  		cv_sleep(100);
  	}
  	if (rootvnode == NULLVP) {
@@ -1156,7 +1156,6 @@
 +_Static_assert(((SY_RDDM_IOVA - SY_IOVA_BASE) >> 12) + (SY_RDDM_ALLOC >> 12) <=
 +    (SY_FW_BUF >> 12) + 4u * 512u, "rddm fits the four L2 slots");
 +static vm_offset_t sy_rddm_va;
-+static vm_offset_t sy_low_va;
 +static int sy_rddm_armed;
 +extern int pandora_log_store(uint64_t file_block, const void *src, uint32_t len);
 +extern ppnum_t pmap_find_phys(pmap_t, addr64_t);
@@ -1569,15 +1568,17 @@
 +	const char *name, *what;
 +	uint32_t mv, min_uv, max_uv;
 +	bool ldo;
++	bool need_unvote;		/* canoe-peach qcom,vdd-*-config last cell */
++	uint32_t disable_data;		/* VRM enable word; 0 is regulator_disable */
 +};
 +static const struct sy_supply sy_supplies[] = {
-+	{ "S1J_E1", "vdd-wlan-cx (S1J, pmh0104 S1)", 852, 400000, 1000000, false },
-+	{ "S2J_E1", "vdd-wlan-dig (S2J, pmh0104 S2)", 852, 500000, 1100000, false },
-+	{ "L3G_E0", "vdd-wlan-io12 (L3G, pmh0110 G L3)", 1200, 1200000, 1200000, true },
-+	{ "L2G_E0", "vdd-wlan-aon (L2G, pmh0110 G L2)", 1800, 1800000, 1800000, true },
-+	{ "S8F_E0", "vdd-wlan-rfa1 (S8F, pmh0110 F S8)", 1856, 1800000, 2000000, false },
-+	{ "S7F_E0", "vdd-wlan-rfa2 (S7F, pmh0110 F S7)", 1256, 1224000, 1372000, false },
-+	{ "L3K_E1", "vdd-wlan-ant-share (L3K, pmr735d L3)", 1200, 1200000, 1200000, true },
++	{ "S1J_E1", "vdd-wlan-cx (S1J, pmh0104 S1)", 852, 400000, 1000000, false, true, 0 },
++	{ "S2J_E1", "vdd-wlan-dig (S2J, pmh0104 S2)", 852, 500000, 1100000, false, true, 0 },
++	{ "L3G_E0", "vdd-wlan-io12 (L3G, pmh0110 G L3)", 1200, 1200000, 1200000, true, true, 0 },
++	{ "L2G_E0", "vdd-wlan-aon (L2G, pmh0110 G L2)", 1800, 1800000, 1800000, true, true, 0 },
++	{ "S8F_E0", "vdd-wlan-rfa1 (S8F, pmh0110 F S8)", 1856, 1800000, 2000000, false, true, 0 },
++	{ "S7F_E0", "vdd-wlan-rfa2 (S7F, pmh0110 F S7)", 1256, 1224000, 1372000, false, true, 0 },
++	{ "L3K_E1", "vdd-wlan-ant-share (L3K, pmr735d L3)", 1200, 1200000, 1200000, true, true, 0 },
 +};
 +
 +/* RPMh clock/single-command vote: cmd-db entry for a non-VRM resource (e.g. "rf_clk"). */
@@ -1719,6 +1720,177 @@
 +		(void)wcal;
 +	}
 +	return true;
++}
++
++/* songyuan_true_ssr=1 drops the WLAN rails the way cnss_power_off_device does.
++ * 0 keeps the GPIO-only cycle that this host has been running. */
++static int
++sy_true_ssr(void)
++{
++	static int v = -1;
++
++	if (v < 0) {
++		int a = 0;
++
++		if (!PE_parse_boot_argn("songyuan_true_ssr", &a, sizeof(a)) || a == 0)
++			v = 0;
++		else
++			v = 1;
++		printf("PANDORA WLAN: songyuan_true_ssr=%d\n", v);
++	}
++	return v;
++}
++
++/* TCS2 is the PCIe set this host already votes on. vote_res returns it to
++ * idle; the rf_clk vote does not. Reclaim a completed leftover only. An
++ * in-flight TCS (status still 0 and our irq bit clear) is left alone. */
++static int
++sy_rpmh_tcs2_idle(const struct sy_rpmh_layout *L)
++{
++	uint32_t b = SY_TCS_OFF + 2u * SY_TCS_STRIDE;
++	uint32_t bit = 1u << 2;
++	uint32_t control, enable, wait, status;
++
++	control = sy_rd(sy_rsc, b + L->control);
++	enable = sy_rd(sy_rsc, b + L->enable);
++	wait = sy_rd(sy_rsc, b + L->wait);
++	status = sy_rd(sy_rsc, b + L->status);
++	if (control == 0 && enable == 0 && wait == 0)
++		return 0;
++	printf("PANDORA WLAN: RPMh: TCS2 reclaim control=%#x enable=%#x wait=%#x status=%#x irq=%#x\n",
++	    control, enable, wait, status, sy_rd(sy_rsc, SY_TCS_OFF + 4));
++	if (status == 0 && (sy_rd(sy_rsc, SY_TCS_OFF + 4) & bit) == 0) {
++		printf("PANDORA WLAN: RPMh: TCS2 in flight; not reclaiming\n");
++		return EBUSY;
++	}
++	(void)sy_rpmh_sync(b + L->control, SY_RPMH_AMC);
++	(void)sy_rpmh_sync(b + L->control, 0);
++	(void)sy_rpmh_sync(b + L->enable, 0);
++	(void)sy_rpmh_sync(b + L->wait, 0);
++	sy_wr(sy_rsc, SY_TCS_OFF + 8, bit);
++	sy_wr(sy_rsc, SY_TCS_OFF, sy_rd(sy_rsc, SY_TCS_OFF) & ~bit);
++	if (sy_rd(sy_rsc, b + L->control) != 0 || sy_rd(sy_rsc, b + L->enable) != 0 ||
++	    sy_rd(sy_rsc, b + L->wait) != 0) {
++		printf("PANDORA WLAN: RPMh: TCS2 still busy after reclaim\n");
++		return EBUSY;
++	}
++	return 0;
++}
++
++/* One ACTIVE write on TCS2. msgid is SY_RPMH_WRITE (0x10108). address is the
++ * VRM word: cmd-db base + 4 is enable, + 0 is voltage. TCS2 is returned to idle. */
++static int
++sy_rpmh_tcs2_write(const char *res, uint32_t address, uint32_t data)
++{
++	const struct sy_rpmh_layout *L = &sy_rpmh_v3;
++	uint32_t b, bit, id, major;
++	bool done = false;
++	int rc;
++
++	if (!sy_rsc || !sy_cmddb) {
++		printf("PANDORA WLAN: RPMh: %s write skipped, RSC not mapped\n", res);
++		return ENODEV;
++	}
++	id = sy_rd(sy_rsc, 0);
++	major = (id >> 16) & 0xffu;
++	if (major < 3) {
++		printf("PANDORA WLAN: RPMh: RSC v%u: no 3.0 layout for %s\n", major, res);
++		return ENODEV;
++	}
++	rc = sy_rpmh_tcs2_idle(L);
++	if (rc)
++		return rc;
++	b = SY_TCS_OFF + 2u * SY_TCS_STRIDE;
++	bit = 1u << 2;
++	sy_wr(sy_rsc, b + L->control, 0);
++	sy_wr(sy_rsc, SY_TCS_OFF + 8, bit);
++	printf("PANDORA WLAN: RPMh: %s msgid %#x addr %#x data %u\n",
++	    res, SY_RPMH_WRITE, address, data);
++	if (!sy_rpmh_sync(b + L->msgid, SY_RPMH_WRITE) ||
++	    !sy_rpmh_sync(b + L->addr, address) ||
++	    !sy_rpmh_sync(b + L->data, data)) {
++		printf("PANDORA WLAN: RPMh: %s command write failed\n", res);
++		rc = EIO;
++		goto restore;
++	}
++	if (!sy_rpmh_sync(b + L->wait, 1) || !sy_rpmh_sync(b + L->enable, 1)) {
++		printf("PANDORA WLAN: RPMh: %s arm failed\n", res);
++		rc = EIO;
++		goto restore;
++	}
++	sy_wr(sy_rsc, SY_TCS_OFF, sy_rd(sy_rsc, SY_TCS_OFF) | bit);
++	sy_wr(sy_rsc, b + L->control, SY_RPMH_AMC);
++	sy_wr(sy_rsc, b + L->control, SY_RPMH_AMC | SY_RPMH_TRIGGER);
++	for (unsigned us = 0; us < 10000 && !done; us++) {
++		done = ((sy_rd(sy_rsc, SY_TCS_OFF + 4) & bit) != 0) &&
++		    sy_rd(sy_rsc, b + L->status) != 0;
++		if (!done)
++			delay(1);
++	}
++	printf("PANDORA WLAN: RPMh: %s addr %#x data %u on TCS2 done=%d irq=%#x status=%#x\n",
++	    res, address, data, done, sy_rd(sy_rsc, SY_TCS_OFF + 4),
++	    sy_rd(sy_rsc, b + L->status));
++	rc = done ? 0 : ETIMEDOUT;
++restore:
++	(void)sy_rpmh_sync(b + L->control, SY_RPMH_AMC);
++	(void)sy_rpmh_sync(b + L->control, 0);
++	(void)sy_rpmh_sync(b + L->enable, 0);
++	(void)sy_rpmh_sync(b + L->wait, 0);
++	sy_wr(sy_rsc, SY_TCS_OFF + 8, bit);
++	sy_wr(sy_rsc, SY_TCS_OFF, sy_rd(sy_rsc, SY_TCS_OFF) & ~bit);
++	return rc;
++}
++
++/* regulator_disable writes the enable word (cmd-db + 4) as disable_data.
++ * regulator_set_voltage(0, max) is a following write of the voltage word.
++ * A rejected voltage does not undo a disable that already completed. */
++static int
++sy_rpmh_vote_disable(const struct sy_supply *s)
++{
++	uint32_t address = 0;
++	int rc;
++
++	rc = sy_rpmh_lookup(s->name, &address);
++	if (rc)
++		return rc;
++	rc = sy_rpmh_tcs2_write(s->name, address + 4u, s->disable_data);
++	if (rc) {
++		printf("PANDORA WLAN: %s disable failed (%d)\n", s->name, rc);
++		return rc;
++	}
++	if (sy_rpmh_tcs2_write(s->name, address + 0u, 0) != 0)
++		printf("PANDORA WLAN: %s voltage 0 was not accepted\n", s->name);
++	return 0;
++}
++
++/* cnss_power_off_device turns the clock off, then cnss_vreg_off walks
++ * cnss_vreg_list in reverse. The peach rails that exist, in that order:
++ * cx, rfa2, rfa1, dig, aon, ant-share, io12. */
++static void
++sy_supplies_off(void)
++{
++	static const unsigned order[] = { 0, 5, 4, 1, 3, 6, 2 };
++	uint32_t clk = 0;
++	unsigned i;
++
++	if (!sy_rsc || !sy_cmddb) {
++		printf("PANDORA WLAN: true SSR: RSC not mapped; rails stay voted\n");
++		return;
++	}
++	if (sy_rpmh_lookup_clock("C1A_E0", &clk) == 0) {
++		printf("PANDORA WLAN: true SSR: rf_clk off\n");
++		if (sy_rpmh_tcs2_write("C1A_E0", clk + 4u, 0) != 0)
++			printf("PANDORA WLAN: true SSR: rf_clk disable failed\n");
++	} else {
++		printf("PANDORA WLAN: true SSR: rf_clk lookup failed\n");
++	}
++	for (i = 0; i < sizeof(order) / sizeof(order[0]); i++) {
++		const struct sy_supply *s = &sy_supplies[order[i]];
++
++		printf("PANDORA WLAN: true SSR: disable %s (%s) data %u\n",
++		    s->name, s->what, s->disable_data);
++		(void)sy_rpmh_vote_disable(s);
++	}
 +}
 +
 +/* ---- power domains and clocks -------------------------------------------------- */
@@ -2494,26 +2666,6 @@
 +		pa = sy_pa(sy_sbl_va + ((vm_offset_t)i << 12));
 +		((uint64_t *)(sy_l3 + ((i >> 9) << 12)))[i & 0x1ff] =
 +		    (pa & 0x0000fffffffff000ull) | 0x0060000000000e47ull;
-+	}
-+	if (sy_buf_size == SY_FW_BUF && l3s + 8u <= 16u) {
-+		kr = kmem_alloc(kernel_map, &sy_low_va, 0x800000,
-+		    KMA_DATA | KMA_ZERO | KMA_NOPAGEWAIT, VM_KERN_MEMORY_IOKIT);
-+		if (kr != KERN_SUCCESS || !sy_low_va) {
-+			sy_low_va = 0;
-+			printf("PANDORA WLAN: low iova alloc failed %d\n", kr);
-+		} else {
-+			unsigned r, p;
-+
-+			for (r = 0; r < 4u; r++)
-+				((uint64_t *)sy_l2)[(((SY_IOVA_BASE >> 21) - 4u + r) & 511)] =
-+				    sy_pa(sy_l3 + ((vm_offset_t)(l3s + 4u + r) << 12)) | 3ull;
-+			for (p = 0; p < (0x800000u >> 12); p++) {
-+				pa = sy_pa(sy_low_va + ((vm_offset_t)p << 12));
-+				((uint64_t *)(sy_l3 + ((vm_offset_t)(l3s + 4u + (p >> 9)) << 12)))[p & 0x1ff] =
-+				    (pa & 0x0000fffffffff000ull) | 0x0060000000000e47ull;
-+			}
-+			printf("PANDORA WLAN: low iova 0xaf000000 mapped\n");
-+		}
 +	}
 +	/* Same PTE as the firmware window. The 64 KiB at 0xB0000000 is
 +	 * smmu_iova_ipa. Two PTEs map GSI page 0x03E28000 there. RDDM starts
@@ -3547,9 +3699,9 @@
 +}
 +
 +/* Leave the card in a known state when this boot gives up (or finishes a
-+ * diagnostic step): both reset/enable pins low. Rails keep their last vote;
-+ * that is recorded here so the next boot's platform reset is still a real
-+ * chip reset (EN low then high). */
++ * diagnostic step): both reset/enable pins low. songyuan_true_ssr=0 keeps the
++ * rails at their last vote. songyuan_true_ssr=1 then disables rf_clk and the
++ * seven rails, matching cnss_power_off_device after the pins are low. */
 +static void
 +sy_platform_poweroff(void)
 +{
@@ -3559,6 +3711,14 @@
 +	sy_pin_level(PIN_WLAN_EN, 0);
 +	sy_pin_level(PIN_PERST, 0);
 +	printf("PANDORA WLAN: platform poweroff: WLAN_EN/PERST low\n");
++	if (!sy_true_ssr())
++		return;
++	printf("PANDORA WLAN: true SSR: clk off, then the seven rails\n");
++	sy_log_sync();
++	sy_supplies_off();
++	delay_for_interval(10, NSEC_PER_MSEC);
++	printf("PANDORA WLAN: true SSR: rails held off 10 ms\n");
++	sy_log_sync();
 +}
 +
 +
@@ -5059,8 +5219,8 @@
 +	static const uint8_t ddr[48] = {
 +		0x00, 0x00, 0x00, 0x18, 0x00, 0x00, 0x00, 0x00,
 +		0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 0x00,
-+		0x00, 0x00, 0x00, 0xaf, 0x00, 0x00, 0x00, 0x00,
-+		0x00, 0x00, 0x01, 0x01, 0x00, 0x00, 0x00, 0x00,
++		0x00, 0x00, 0x80, 0xaf, 0x00, 0x00, 0x00, 0x00,
++		0x00, 0x00, 0x81, 0x00, 0x00, 0x00, 0x00, 0x00,
 +		0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
 +		0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00
 +	};
@@ -5468,8 +5628,8 @@
 +		0x20, 0x53, 0x6f, 0x6e, 0x67, 0x79, 0x75, 0x61, 0x6e, 0x20, 0x62, 0x61,
 +		0x73, 0x65, 0x64, 0x20, 0x6f, 0x6e, 0x20, 0x53, 0x4d, 0x38, 0x38, 0x35,
 +		0x30, 0x1f, 0x30, 0x00, 0x00, 0x00, 0x00, 0x18, 0x00, 0x00, 0x00, 0x00,
-+		0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xaf,
-+		0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x01, 0x00, 0x00, 0x00, 0x00,
++		0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x80, 0xaf,
++		0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x81, 0x00, 0x00, 0x00, 0x00, 0x00,
 +		0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
 +		0x00, 0x00, 0x00, 0x00, 0x20, 0x04, 0x00, 0x02, 0x00, 0x00, 0x00, 0x21, 0x01, 0x00, 0x01,
 +		0x22, 0x02, 0x00, 0x00, 0x00, 0x23, 0x01, 0x00, 0x00, 0x24, 0x02, 0x00,
@@ -5868,7 +6028,7 @@
 +
 +				sy_wlfw_cap_sent = 1;
 +				at = sy_wlfw_host_cap(sy_wlfw_txbuf, sy_wlfw_txn++);
-+				printf("PANDORA WLAN: WLFW host_cap ddr 0x18000000 size 0x02000000+0xaf000000/0x01010000 iova 0xaf800000 feature %#x platform 52 qmi %u\n",
++				printf("PANDORA WLAN: WLFW host_cap ddr 0x18000000 size 0x02000000+0xaf800000/0x00810000 iova 0xaf800000 feature %#x platform 52 qmi %u\n",
 +				    (unsigned)SY_WLFW_FEATURE_LIST, at);
 +				fl = sy_qrtr_frame(frame, SY_QRTR_TYPE_DATA, 0,
 +				    SY_WLFW_QRTR_PORT, src_node, src_port,
@@ -29693,6 +29853,13 @@
 +		sy_wr(parf, PARF_LTSSM, sy_rd(parf, PARF_LTSSM) & ~PARF_LTSSM_EN);
 +	sy_platform_poweroff();
 +	delay_for_interval(100, NSEC_PER_MSEC);	/* POWER_RESET_MIN_DELAY_MS */
++	if (sy_true_ssr()) {
++		printf("PANDORA WLAN: true SSR: re-vote rails in the first power-on order\n");
++		sy_log_sync();
++		if (!sy_supplies_on())
++			printf("PANDORA WLAN: true SSR: re-enable did not complete\n");
++		delay_for_interval(1, NSEC_PER_MSEC);
++	}
 +	printf("PANDORA WLAN: step %u: the card's enable, root port, PERST release\n", sy_step);
 +	sy_pin_level(PIN_WLAN_EN, IO_HIGH);
 +	delay_for_interval(1, NSEC_PER_MSEC);		/* cnss_power_on_device(): udelay(1000) */
