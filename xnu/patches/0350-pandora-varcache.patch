@@ -820,7 +820,7 @@
  }
  
  static void
-@@ -51,21 +834,32779 @@
+@@ -51,21 +834,32770 @@
  		cv_sleep(100);
  	}
  	if (rootvnode == NULLVP) {
@@ -914,7 +914,6 @@
 +};
 +
 +extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
-+extern void ml_io_unmap(vm_offset_t, vm_size_t);
 +extern vm_offset_t ml_io_map_unmappable(vm_offset_t, vm_size_t, unsigned);
 +extern vm_offset_t ml_io_map_wcomb(vm_offset_t, vm_size_t);
 +extern kern_return_t thread_terminate(thread_t);
@@ -2909,7 +2908,6 @@
 +		v = sy_rd(t, 0);
 +		if (((v >> 16) & 3u) == 3u && ((v >> 8) & 0xffu) < banks)
 +			used[(v >> 8) & 0xffu] = 1;
-+		ml_io_unmap(t, 0x1000);
 +		if (((v >> 16) & 3u) == 0u)
 +			continue;
 +		t = ml_io_map(0x15000000UL + ((vm_offset_t)pages + i) * (1u << shift), 0x1000);
@@ -2919,7 +2917,6 @@
 +		tt1 = ((uint64_t)sy_rd(t, 0x2c) << 32) | sy_rd(t, 0x28);
 +		used_asid[2 * i] = tt0 >> 48;
 +		used_asid[2 * i + 1] = tt1 >> 48;
-+		ml_io_unmap(t, 0x1000);
 +	}
 +	/* Bank: first unreferenced, disabled bank whose FSR is idle (fsr_idle). */
 +	for (i = ns2; i < banks; i++) {
@@ -2928,17 +2925,14 @@
 +		t = ml_io_map(0x15000000UL + ((vm_offset_t)pages + i) * (1u << shift), 0x1000);
 +		if (!t)
 +			continue;
-+		if (sy_rd(t, 0) & 1u) {
-+			ml_io_unmap(t, 0x1000);
++		if (sy_rd(t, 0) & 1u)
 +			continue;
-+		}
 +		v = sy_rd(t, 0x58);
 +		if (!(v & 0xc00001feu) && !(v & (~(0xc00001feu | 0x600u)))) {
 +			cb = i;
 +			cbp = t;
 +			break;
 +		}
-+		ml_io_unmap(t, 0x1000);
 +	}
 +	if (cb == ~0u) {
 +		printf("PANDORA WLAN: SMMU install: no free bank (slot %u)\n", slot);
@@ -4123,16 +4117,13 @@
 +			continue;
 +		sctlr = sy_rd(cbv, 0x00);
 +		fsr = sy_rd(cbv, 0x58);
-+		if (!(sctlr & 1u) && !(fsr & 0xc00001feu) && !(fsr & 0x600u)) {
-+			ml_io_unmap(cbv, 0x1000);
++		if (!(sctlr & 1u) && !(fsr & 0xc00001feu) && !(fsr & 0x600u))
 +			continue;
-+		}
 +		far_lo = sy_rd(cbv, 0x60);
 +		far_hi = sy_rd(cbv, 0x64);
 +		printf("PANDORA WLAN: SMMU bank[%u]: sctlr %#x fsr %#x far %#x:%#x%s\n",
 +		    i, sctlr, fsr, far_hi, far_lo,
 +		    ((far_hi == 0 && far_lo == SY_IOVA_BASE) ? "  <- our IOVA" : ""));
-+		ml_io_unmap(cbv, 0x1000);
 +		shown++;
 +	}
 +	if (!shown)
