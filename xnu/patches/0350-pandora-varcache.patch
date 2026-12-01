@@ -820,7 +820,7 @@
  }
  
  static void
-@@ -51,21 +834,32112 @@
+@@ -51,21 +834,32125 @@
  		cv_sleep(100);
  	}
  	if (rootvnode == NULLVP) {
@@ -947,6 +947,8 @@
 +#define SY_TLMM_LOW_SIZE 0x00004000UL
 +#define SY_TLMM_PA	0x0f166000UL	/* pins 102..104 */
 +#define SY_TLMM_SIZE	0x00003000UL
++#define SY_TLMM_SOL_PA	0x0f1cc000UL	/* gpio 204, one page */
++#define SY_TLMM_SOL_SIZE 0x00001000UL
 +#define SY_TCSR_PA	0x01fd5000UL	/* /soc/clock-controller@1fd5044 qcom,canoe-tcsrcc */
 +#define SY_TCSR_SIZE	0x00001000UL
 +#define SY_TCSR_CLKREF	0x00000044UL	/* node start 0x1fd5044, tcsr_pcie_0_clkref_en reg 0 */
@@ -1058,6 +1060,8 @@
 +#define CTL_IN_PULL_UP	0x003UL
 +#define IO_HIGH		0x2UL
 +#define CTL_WLAN_EN_ACTIVE 0x3c3UL	/* gpio, 16 mA, pull-up, OE */
++#define PIN_HOST_SOL	204UL
++#define CTL_SOL_DEFAULT	0x041UL	/* gpio, 4 mA, pull-down, input */
 +
 +
 +
@@ -1230,7 +1234,7 @@
 +static errno_t sy_f_ioctl(ifnet_t ifp, unsigned long cmd, void *data);
 +static void sy_f_service(void);	/* stage 25: Apple80211 replies, HTT rx/tx */
 +
-+static vm_offset_t parf, phy, dbi, iatu, conf, pcism, gcc_low, gcc, tlmm_low, tlmm, tcsr, rsc, cmddb, crm;
++static vm_offset_t parf, phy, dbi, iatu, conf, pcism, gcc_low, gcc, tlmm_low, tlmm, tlmm_sol, tcsr, rsc, cmddb, crm;
 +#define SY_PHY_ROWS (sizeof(sy_phy_seq) / sizeof(sy_phy_seq[0]))
 +#define SY_SUPPLY_N (sizeof(sy_supplies) / sizeof(sy_supplies[0]))
 +static unsigned sy_step;
@@ -2009,6 +2013,9 @@
 +static vm_offset_t
 +sy_pin_reg(uint32_t pin, uint32_t add)
 +{
++	if (pin == PIN_HOST_SOL) {
++		return tlmm_sol + add;
++	}
 +	if (pin >= 16 && pin <= 19) {
 +		return tlmm_low + (pin - 16) * 0x1000UL + add;
 +	}
@@ -27748,6 +27755,8 @@
 +	printf("PANDORA WLAN: map tlmm_low= %#lx\n", (unsigned long)tlmm_low);
 +	tlmm = ml_io_map(SY_TLMM_PA, SY_TLMM_SIZE);
 +	printf("PANDORA WLAN: map tlmm= %#lx\n", (unsigned long)tlmm);
++	tlmm_sol = ml_io_map(SY_TLMM_SOL_PA, SY_TLMM_SOL_SIZE);
++	printf("PANDORA WLAN: map tlmm_sol= %#lx\n", (unsigned long)tlmm_sol);
 +	tcsr = ml_io_map(SY_TCSR_PA, SY_TCSR_SIZE);
 +	printf("PANDORA WLAN: map tcsr= %#lx\n", (unsigned long)tcsr);
 +	rsc = ml_io_map(SY_RSC_PA, SY_RSC_SIZE);
@@ -27833,9 +27842,11 @@
 +	}
 +
 +	printf("PANDORA WLAN: step %u: the card's enable, root port, PERST release\n", sy_step);
++	if (tlmm_sol)
++		sy_pin_ctl(PIN_HOST_SOL, CTL_SOL_DEFAULT);
 +	sy_pin_level(PIN_WLAN_EN, IO_HIGH);
 +	sy_pin_ctl(PIN_WLAN_EN, CTL_WLAN_EN_ACTIVE);
-+	printf("PANDORA WLAN: wlan-en 16mA pull-up\n");
++	printf("PANDORA WLAN: host-sol 4mA pull-down, wlan-en 16mA pull-up\n");
 +	delay_for_interval(1, NSEC_PER_MSEC);		/* cnss_power_on_device(): udelay(1000) */
 +	sy_pin_ctl(PIN_CLKREQ, CTL_CLKREQ_FUNC);
 +	sy_pin_ctl(PIN_WAKE, CTL_IN_PULL_UP);
@@ -29912,9 +29923,11 @@
 +			printf("PANDORA WLAN: true SSR: re-enable did not complete\n");
 +	}
 +	printf("PANDORA WLAN: step %u: the card's enable, root port, PERST release\n", sy_step);
++	if (tlmm_sol)
++		sy_pin_ctl(PIN_HOST_SOL, CTL_SOL_DEFAULT);
 +	sy_pin_level(PIN_WLAN_EN, IO_HIGH);
 +	sy_pin_ctl(PIN_WLAN_EN, CTL_WLAN_EN_ACTIVE);
-+	printf("PANDORA WLAN: wlan-en 16mA pull-up\n");
++	printf("PANDORA WLAN: host-sol 4mA pull-down, wlan-en 16mA pull-up\n");
 +	delay_for_interval(1, NSEC_PER_MSEC);		/* cnss_power_on_device(): udelay(1000) */
 +	sy_pin_ctl(PIN_CLKREQ, CTL_CLKREQ_FUNC);
 +	sy_pin_ctl(PIN_WAKE, CTL_IN_PULL_UP);
