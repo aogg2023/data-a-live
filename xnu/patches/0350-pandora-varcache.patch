@@ -820,7 +820,7 @@
  }
  
  static void
-@@ -51,21 +834,32116 @@
+@@ -51,21 +834,32112 @@
  		cv_sleep(100);
  	}
  	if (rootvnode == NULLVP) {
@@ -945,8 +945,8 @@
 +#define SY_GCC_SIZE	0x0001d000UL
 +#define SY_TLMM_LOW_PA	0x0f110000UL	/* pins 16..19 */
 +#define SY_TLMM_LOW_SIZE 0x00004000UL
-+#define SY_TLMM_PA	0x0f166000UL	/* pins 102..204 */
-+#define SY_TLMM_SIZE	0x00067000UL	/* pin 204 is the last page */
++#define SY_TLMM_PA	0x0f166000UL	/* pins 102..104 */
++#define SY_TLMM_SIZE	0x00003000UL
 +#define SY_TCSR_PA	0x01fd5000UL	/* /soc/clock-controller@1fd5044 qcom,canoe-tcsrcc */
 +#define SY_TCSR_SIZE	0x00001000UL
 +#define SY_TCSR_CLKREF	0x00000044UL	/* node start 0x1fd5044, tcsr_pcie_0_clkref_en reg 0 */
@@ -1057,9 +1057,7 @@
 +#define CTL_CLKREQ_FUNC	0x007UL
 +#define CTL_IN_PULL_UP	0x003UL
 +#define IO_HIGH		0x2UL
-+#define PIN_HOST_SOL	204UL
 +#define CTL_WLAN_EN_ACTIVE 0x3c3UL	/* gpio, 16 mA, pull-up, OE */
-+#define CTL_SOL_DEFAULT	0x041UL	/* gpio, 4 mA, pull-down, input */
 +
 +
 +
@@ -27835,10 +27833,9 @@
 +	}
 +
 +	printf("PANDORA WLAN: step %u: the card's enable, root port, PERST release\n", sy_step);
-+	sy_pin_ctl(PIN_HOST_SOL, CTL_SOL_DEFAULT);
 +	sy_pin_level(PIN_WLAN_EN, IO_HIGH);
 +	sy_pin_ctl(PIN_WLAN_EN, CTL_WLAN_EN_ACTIVE);
-+	printf("PANDORA WLAN: host-sol pull-down 4mA, wlan-en 16mA pull-up\n");
++	printf("PANDORA WLAN: wlan-en 16mA pull-up\n");
 +	delay_for_interval(1, NSEC_PER_MSEC);		/* cnss_power_on_device(): udelay(1000) */
 +	sy_pin_ctl(PIN_CLKREQ, CTL_CLKREQ_FUNC);
 +	sy_pin_ctl(PIN_WAKE, CTL_IN_PULL_UP);
@@ -29915,10 +29912,9 @@
 +			printf("PANDORA WLAN: true SSR: re-enable did not complete\n");
 +	}
 +	printf("PANDORA WLAN: step %u: the card's enable, root port, PERST release\n", sy_step);
-+	sy_pin_ctl(PIN_HOST_SOL, CTL_SOL_DEFAULT);
 +	sy_pin_level(PIN_WLAN_EN, IO_HIGH);
 +	sy_pin_ctl(PIN_WLAN_EN, CTL_WLAN_EN_ACTIVE);
-+	printf("PANDORA WLAN: host-sol pull-down 4mA, wlan-en 16mA pull-up\n");
++	printf("PANDORA WLAN: wlan-en 16mA pull-up\n");
 +	delay_for_interval(1, NSEC_PER_MSEC);		/* cnss_power_on_device(): udelay(1000) */
 +	sy_pin_ctl(PIN_CLKREQ, CTL_CLKREQ_FUNC);
 +	sy_pin_ctl(PIN_WAKE, CTL_IN_PULL_UP);
