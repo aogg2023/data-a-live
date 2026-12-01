@@ -31196,7 +31196,7 @@
 +	sy_log_sync();
 +
 +		printf("PANDORA WLAN: host time sync not called\n");
-+		printf("PANDORA WLAN: HTC connect LPASS skipped\n");
++		sy_htc_lpass_connect();
 +		sy_qdss_pull();
 +	}
 +	sy_log_sync();
