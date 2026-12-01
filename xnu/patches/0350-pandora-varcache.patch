@@ -820,7 +820,7 @@
  }
  
  static void
-@@ -51,21 +834,32801 @@
+@@ -51,21 +834,32807 @@
  		cv_sleep(100);
  	}
  	if (rootvnode == NULLVP) {
@@ -30747,7 +30747,7 @@
 +{
 +	uint32_t freq = sy_wlfw_time_freq;
 +	uint32_t lo, hi, reg;
-+	uint64_t ticks, div, host_ns, host_us, dev_us, off;
++	uint64_t ticks, div, host_us, dev_us, off;
 +	unsigned n;
 +
 +	if (freq < 100000u) {
@@ -30760,9 +30760,15 @@
 +	div = (uint64_t)freq / 100000u;
 +	ticks /= div;
 +	dev_us = ticks * 10ull;
-+	host_ns = 0;
-+	absolutetime_to_nanoseconds(mach_absolute_time(), &host_ns);
-+	host_us = host_ns / 1000ull;
++	{
++		uint64_t cnt;
++
++		__asm__ volatile("isb" ::: "memory");
++		__asm__ volatile("mrs %0, cntvct_el0" : "=r"(cnt));
++		/* cnss2_612 main.h:853-859. TIME_CLOCK_FREQ_HZ is 19200000.
++		 * ticks / (19200000/100000) * 10. */
++		host_us = (cnt / 192ull) * 10ull;
++	}
 +	if (host_us < dev_us) {
 +		printf("PANDORA WLAN: time sync host %llu us < device %llu us\n",
 +		    (unsigned long long)host_us, (unsigned long long)dev_us);
@@ -31063,6 +31069,11 @@
 +	printf("PANDORA WLAN: D1: WLAN normal mode requested\n");
 +	sy_log_sync();
 +
++	/* cnss writes CNTVCT time-sync regs before the target can post HTC
++	 * ready. ipc line 540 is 15.190 s, HTC ready dmesg is 15.246 s.
++	 * 0x8fc + 38*4 = 0x994, next word 0x998. Rings are not up yet. */
++	sy_host_time_sync();
++
 +	/* 3. host-side CE rings */
 +	if (sy_ce_mem())
 +		return;
@@ -31116,11 +31127,6 @@
 +		    st, (st >> 8) & 0xffu, sh, hp, sy_ce_ce2_dst.idx, sh7, hp7, sy_ce_ce7_dst.idx);
 +		sy_log_sync();
 +	}
-+
-+	/* Android writes the time-sync shadow regs after mode 0 and before
-+	 * the HTC ready log. ipc line 540 is 15.190 s, dmesg HTC is 15.246 s.
-+	 * 0x8fc + 38*4 = 0x994, and the next word is 0x998. */
-+	sy_host_time_sync();
 +
 +	/* 4. HTC READY (htc.c:485-549): the firmware writes it into a CE2 buffer */
 +	for (i = 0; i < 200u && !sy_htc_ready; i++) {
