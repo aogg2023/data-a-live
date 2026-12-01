@@ -820,7 +820,7 @@
  }
  
  static void
-@@ -51,21 +834,32891 @@
+@@ -51,21 +834,32914 @@
  		cv_sleep(100);
  	}
  	if (rootvnode == NULLVP) {
@@ -2172,7 +2172,9 @@
 +	    (1u << 1) | (1u << 9) | (1u << 12) | (1u << 14) | (1u << 15) |
 +	    (1u << 23) | (1u << 24) | (1u << 25) | (1u << 26) |
 +	    (1u << 27) | (1u << 28) | (1u << 29) | (1u << 30));
-+	sy_wr(parf, 0x50c, sy_rd(parf, 0x50c) & ~((1u << 25) | (1u << 26)));
++	/* dmesg_wifi_cycle line 1476 read this back as 0x410 after the
++	 * clear of bits 25 and 26. Write that end value. */
++	sy_wr(parf, 0x50c, 0x410u);
 +	printf("PANDORA WLAN: PARF_INT_ALL_MASK %#x PARF_INT_ALL_2_TYPE %#x\n",
 +	    sy_rd(parf, 0x22c), sy_rd(parf, 0x50c));
 +	printf("PANDORA WLAN: PARF glue set (device type, DBI/ATU base, SLV window, L1 policy)\n");
@@ -3432,7 +3434,17 @@
 +static int
 +sy_fw_pack_fallback(const char *name, uint64_t *off, uint64_t *size)
 +{
-+	printf("PANDORA WLAN: fw direct peach/%s failed -2\n", name);
++	char key[80];
++	unsigned n = 0, i;
++	const char *pre = "peach/";
++
++	for (i = 0; pre[i] != 0 && n + 1 < sizeof(key); i++)
++		key[n++] = pre[i];
++	for (i = 0; name[i] && n + 1 < sizeof(key); i++)
++		key[n++] = name[i];
++	key[n] = 0;
++	if (sy_fw_find(key, off, size) != 0)
++		printf("PANDORA WLAN: fw direct %s failed -2\n", key);
 +	printf("PANDORA WLAN: fw sysfs fallback peach/%s\n", name);
 +	if (sy_fw_find(name, off, size) != 0 || *size == 0) {
 +		printf("PANDORA WLAN: fw peach/%s not in the pack\n", name);
@@ -7251,28 +7263,39 @@
 +	if (!sy_mem_va || !sy_wlfw_node)
 +		return;
 +	printf("PANDORA WLAN: fw loading peach/qdss_trace_config_perf_v2.cfg\n");
-+	printf("PANDORA WLAN: fw /apex/com.xiaomi.wifi/etc/peach/qdss_trace_config_perf_v2.cfg open failed\n");
-+	printf("PANDORA WLAN: fw /etc/firmware/peach/qdss_trace_config_perf_v2.cfg open failed\n");
-+	printf("PANDORA WLAN: fw /odm/firmware/peach/qdss_trace_config_perf_v2.cfg open failed\n");
-+	printf("PANDORA WLAN: fw /vendor/firmware/peach/qdss_trace_config_perf_v2.cfg open failed\n");
-+	printf("PANDORA WLAN: fw /firmware/image/peach/qdss_trace_config_perf_v2.cfg open failed\n");
-+	printf("PANDORA WLAN: fw /apex/com.xiaomi.wifi/etc/firmware/peach/qdss_trace_config_perf_v2.cfg open failed\n");
-+	printf("PANDORA WLAN: fw /data/vendor/bdf/peach/qdss_trace_config_perf_v2.cfg open failed\n");
-+	printf("PANDORA WLAN: fw /vendor/modem_firmware/image/peach/qdss_trace_config_perf_v2.cfg open failed\n");
-+	printf("PANDORA WLAN: fw /vendor/soccp_firmware/image/peach/qdss_trace_config_perf_v2.cfg open failed\n");
-+	printf("PANDORA WLAN: fw /vendor/dcp_firmware/image/peach/qdss_trace_config_perf_v2.cfg open failed\n");
-+	printf("PANDORA WLAN: fw /vendor/vm-system/peach/qdss_trace_config_perf_v2.cfg open failed\n");
++	if (sy_fw_find("/apex/com.xiaomi.wifi/etc/peach/qdss_trace_config_perf_v2.cfg", &fo, &fs) != 0)
++		printf("PANDORA WLAN: fw /apex/com.xiaomi.wifi/etc/peach/qdss_trace_config_perf_v2.cfg open failed\n");
++	if (sy_fw_find("/etc/firmware/peach/qdss_trace_config_perf_v2.cfg", &fo, &fs) != 0)
++		printf("PANDORA WLAN: fw /etc/firmware/peach/qdss_trace_config_perf_v2.cfg open failed\n");
++	if (sy_fw_find("/odm/firmware/peach/qdss_trace_config_perf_v2.cfg", &fo, &fs) != 0)
++		printf("PANDORA WLAN: fw /odm/firmware/peach/qdss_trace_config_perf_v2.cfg open failed\n");
++	if (sy_fw_find("/vendor/firmware/peach/qdss_trace_config_perf_v2.cfg", &fo, &fs) != 0)
++		printf("PANDORA WLAN: fw /vendor/firmware/peach/qdss_trace_config_perf_v2.cfg open failed\n");
++	if (sy_fw_find("/firmware/image/peach/qdss_trace_config_perf_v2.cfg", &fo, &fs) != 0)
++		printf("PANDORA WLAN: fw /firmware/image/peach/qdss_trace_config_perf_v2.cfg open failed\n");
++	if (sy_fw_find("/apex/com.xiaomi.wifi/etc/firmware/peach/qdss_trace_config_perf_v2.cfg", &fo, &fs) != 0)
++		printf("PANDORA WLAN: fw /apex/com.xiaomi.wifi/etc/firmware/peach/qdss_trace_config_perf_v2.cfg open failed\n");
++	if (sy_fw_find("/data/vendor/bdf/peach/qdss_trace_config_perf_v2.cfg", &fo, &fs) != 0)
++		printf("PANDORA WLAN: fw /data/vendor/bdf/peach/qdss_trace_config_perf_v2.cfg open failed\n");
 +	if (sy_fw_find("qdss_trace_config_perf_v2.cfg", &fo, &fs) != 0 || fs == 0) {
 +		printf("PANDORA WLAN: fw /vendor/firmware_mnt/image/peach/qdss_trace_config_perf_v2.cfg open failed\n");
 +		fo = 0;
 +		fs = 0;
 +	}
++	if (sy_fw_find("/vendor/modem_firmware/image/peach/qdss_trace_config_perf_v2.cfg", &fo, &fs) != 0)
++		printf("PANDORA WLAN: fw /vendor/modem_firmware/image/peach/qdss_trace_config_perf_v2.cfg open failed\n");
++	if (sy_fw_find("/vendor/soccp_firmware/image/peach/qdss_trace_config_perf_v2.cfg", &fo, &fs) != 0)
++		printf("PANDORA WLAN: fw /vendor/soccp_firmware/image/peach/qdss_trace_config_perf_v2.cfg open failed\n");
++	if (sy_fw_find("/vendor/dcp_firmware/image/peach/qdss_trace_config_perf_v2.cfg", &fo, &fs) != 0)
++		printf("PANDORA WLAN: fw /vendor/dcp_firmware/image/peach/qdss_trace_config_perf_v2.cfg open failed\n");
++	if (sy_fw_find("/vendor/vm-system/peach/qdss_trace_config_perf_v2.cfg", &fo, &fs) != 0)
++		printf("PANDORA WLAN: fw /vendor/vm-system/peach/qdss_trace_config_perf_v2.cfg open failed\n");
 +	if (fs == 0 &&
 +	    (sy_fw_find("qdss_trace_config_v2.cfg", &fo, &fs) != 0 || fs == 0)) {
 +		printf("PANDORA WLAN: WLFW qdss qdss_trace_config_v2.cfg: not in the pack\n");
 +		return;
 +	}
-+	printf("PANDORA WLAN: fw pack peach/qdss_trace_config_v2.cfg off %#llx size %#llx\n",
++	printf("PANDORA WLAN: fw found /vendor/firmware_mnt/image/peach/qdss_trace_config_v2.cfg off %#llx size %#llx\n",
 +	    (unsigned long long)fo, (unsigned long long)fs);
 +	segs = (uint32_t)((fs + 6143) / 6144);
 +	printf("PANDORA WLAN: WLFW qdss cfg: %llu B, %u fragments\n",
