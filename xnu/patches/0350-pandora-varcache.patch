@@ -820,7 +820,7 @@
  }
  
  static void
-@@ -51,21 +834,31832 @@
+@@ -51,21 +834,31830 @@
  		cv_sleep(100);
  	}
  	if (rootvnode == NULLVP) {
@@ -28313,36 +28313,34 @@
 +		    tag, fsr, far_hi, far_lo);
 +	}
 +	{
-+		static int sy_fault_banks_done;
-+		uint32_t nb, pages, shift, gfsr, bi, hits;
++		static int sy_dump_done;
++		uint32_t off, gfsr, i;
 +
-+		if (!sy_fault_banks_done && sy_smmu_va && (sy_id1 & 0xffu) &&
-+		    sy_ce_rd(0x01e80010u)) {
-+			sy_fault_banks_done = 1;
-+			nb = sy_id1 & 0xffu;
-+			pages = 2u << ((sy_id1 >> 28) & 7u);
-+			shift = (sy_id1 >> 31) ? 16u : 12u;
-+			hits = 0;
-+			gfsr = sy_rd(sy_smmu_va, 0x48);
-+			printf("PANDORA WLAN: SMMU gfsr at fault %#x syn %#x/%#x/%#x\n",
-+			    gfsr, sy_rd(sy_smmu_va, 0x50), sy_rd(sy_smmu_va, 0x54),
-+			    sy_rd(sy_smmu_va, 0x58));
-+			for (bi = 0; bi < nb; bi++) {
-+				vm_offset_t cbv = ml_io_map(0x15000000UL +
-+				    ((vm_offset_t)pages + bi) * (1u << shift), 0x1000);
-+				uint32_t fsr;
++		if (!sy_dump_done && sy_ce_rd(0x01e80010u)) {
++			sy_dump_done = 1;
++			gfsr = sy_smmu_va ? sy_rd(sy_smmu_va, 0x48) : 0xffffffffu;
++			printf("PANDORA WLAN: SMMU gfsr at fault %#x\n", gfsr);
++			off = 0x1957fb40u - (uint32_t)SY_MEM_IOVA;
++			if (sy_mem_va && off + 0x40u <= SY_MEM_SIZE) {
++				const uint8_t *p;
++				unsigned n;
 +
-+				if (!cbv)
-+					continue;
-+				fsr = sy_rd(cbv, 0x58);
-+				if (!(fsr & 0xc00001feu))
-+					continue;
-+				printf("PANDORA WLAN: SMMU fault bank[%u]: fsr %#x far %#x:%#x\n",
-+				    bi, fsr, sy_rd(cbv, 0x64), sy_rd(cbv, 0x60));
-+				hits++;
++				flush_dcache64(sy_pa(sy_mem_va + (off & ~0xfffu)),
++				    (unsigned)PAGE_SIZE, TRUE);
++				p = (const uint8_t *)(sy_mem_va + off);
++				for (n = 0; n < 0x40u; n += 16u)
++					printf("PANDORA WLAN: dumpbuf +%#x:"
++					    " %02x %02x %02x %02x %02x %02x %02x %02x"
++					    " %02x %02x %02x %02x %02x %02x %02x %02x\n",
++					    n,
++					    p[n], p[n+1], p[n+2], p[n+3],
++					    p[n+4], p[n+5], p[n+6], p[n+7],
++					    p[n+8], p[n+9], p[n+10], p[n+11],
++					    p[n+12], p[n+13], p[n+14], p[n+15]);
 +			}
-+			if (!hits)
-+				printf("PANDORA WLAN: SMMU fault banks: none\n");
++			for (i = 0; i < 8u; i++)
++				printf("PANDORA WLAN: snoc +%#x %#x\n",
++				    0x40u + 4u * i, sy_ce_rd(0x01e80040u + 4u * i));
 +		}
 +	}
 +	sy_log_sync();
