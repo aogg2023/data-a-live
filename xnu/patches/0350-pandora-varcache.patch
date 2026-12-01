@@ -820,7 +820,7 @@
  }
  
  static void
-@@ -51,21 +834,32770 @@
+@@ -51,21 +834,32746 @@
  		cv_sleep(100);
  	}
  	if (rootvnode == NULLVP) {
@@ -1222,7 +1222,6 @@
 +static void sy_buf_alloc(void);
 +static void sy_ce_run(void);	/* stage 21: D1 CE transport + HTC + WMI */
 +static int sy_ce_window_map(void);
-+static int sy_ce_window_hold(void);
 +static void sy_snoc_sample(const char *tag);
 +static void sy_q6_state_byte(const char *tag);
 +static void sy_q6_state_byte_rddm(void);
@@ -28269,7 +28268,6 @@
 +	sy_cmddb = cmddb;
 +	printf("PANDORA WLAN: windows mapped\n");
 +	sy_log_sync();
-+	(void)sy_ce_window_hold();
 +	{
 +		int sm_on = 0;
 +
@@ -28925,28 +28923,6 @@
 +}
 +
 +/* BAR0 window only. CE rings are not required. Called from BHI onward. */
-+/* Take the 512 KiB BAR0 window while the io submap is still one piece.
-+ * The register probe waits until the link is up; a cold read is 0xffffffff. */
-+static int
-+sy_ce_window_hold(void)
-+{
-+	if (sy_ce_wreg && sy_ce_win)
-+		return 0;
-+	if (!sy_ce_wreg)
-+		sy_ce_wreg = ml_io_map(SY_BAR0_PA + 0x3000UL, 0x1000);
-+	if (!sy_ce_win)
-+		sy_ce_win = ml_io_map(SY_BAR0_PA + 0x80000UL, 0x80000);
-+	if (!sy_ce_wreg || !sy_ce_win) {
-+		printf("PANDORA WLAN: CE: window hold failed %#lx %#lx\n",
-+		    (unsigned long)sy_ce_wreg, (unsigned long)sy_ce_win);
-+		sy_log_sync();
-+		return 1;
-+	}
-+	printf("PANDORA WLAN: CE: window held\n");
-+	sy_log_sync();
-+	return 0;
-+}
-+
 +static int
 +sy_ce_window_map(void)
 +{
@@ -28955,7 +28931,7 @@
 +	if (!sy_ce_wreg)
 +		sy_ce_wreg = ml_io_map(SY_BAR0_PA + 0x3000UL, 0x1000);
 +	if (!sy_ce_win)
-+		sy_ce_win = ml_io_map(SY_BAR0_PA + 0x80000UL, 0x80000);
++		sy_ce_win = ml_io_map_unmappable(SY_BAR0_PA + 0x80000UL, 0x80000, VM_WIMG_IO);
 +	if (!sy_ce_wreg || !sy_ce_win) {
 +		printf("PANDORA WLAN: CE: BAR0 window mapping failed %#lx %#lx\n",
 +		    (unsigned long)sy_ce_wreg, (unsigned long)sy_ce_win);
