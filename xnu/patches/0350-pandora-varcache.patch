@@ -820,7 +820,7 @@
  }
  
  static void
-@@ -51,21 +834,32295 @@
+@@ -51,21 +834,32307 @@
  		cv_sleep(100);
  	}
  	if (rootvnode == NULLVP) {
@@ -1061,7 +1061,7 @@
 +#define IO_HIGH		0x2UL
 +#define CTL_WLAN_EN_ACTIVE 0x3c3UL	/* gpio, 16 mA, pull-up, OE */
 +#define PIN_HOST_SOL	204UL
-+#define CTL_SOL_DEFAULT	0x041UL	/* gpio, 4 mA, pull-down, input */
++#define CTL_SOL_DEFAULT	0x241UL	/* gpio, 4 mA, pull-down, OE; level written 0 */
 +
 +
 +
@@ -27958,6 +27958,10 @@
 +
 +	sy_platform_reset();		/* clear the state a crashed/previous boot left */
 +	sy_bt_en_low();			/* cnss probe: Peach BT_EN output 0 */
++	if (tlmm_sol) {
++		sy_pin_level(PIN_HOST_SOL, 0);
++		sy_pin_ctl(PIN_HOST_SOL, CTL_SOL_DEFAULT);
++	}
 +	/* canoe-peach-cnss.dtsi: gpio18 function wcn_sw_ctrl, gpio19 function wcn_sw.
 +	 * Both are PINGROUP funcs[1]. No GPIO level. */
 +	if (tlmm_low) {
@@ -28012,11 +28016,15 @@
 +	}
 +
 +	printf("PANDORA WLAN: step %u: the card's enable, root port, PERST release\n", sy_step);
-+	if (tlmm_sol)
++	if (tlmm_sol) {
++		sy_pin_level(PIN_HOST_SOL, 0);	/* cnss: gpio_direction_output(host_sol, 0) */
 +		sy_pin_ctl(PIN_HOST_SOL, CTL_SOL_DEFAULT);
++	}
 +	sy_pin_level(PIN_WLAN_EN, IO_HIGH);
 +	sy_pin_ctl(PIN_WLAN_EN, CTL_WLAN_EN_ACTIVE);
-+	printf("PANDORA WLAN: host-sol 4mA pull-down, wlan-en 16mA pull-up\n");
++	printf("PANDORA WLAN: host-sol ctl %#x io %#x, wlan-en 16mA pull-up\n",
++	    tlmm_sol ? *(volatile uint32_t *)sy_pin_reg(PIN_HOST_SOL, 0) : 0,
++	    tlmm_sol ? *(volatile uint32_t *)sy_pin_reg(PIN_HOST_SOL, 4) : 0);
 +	delay_for_interval(1, NSEC_PER_MSEC);		/* cnss_power_on_device(): udelay(1000) */
 +	sy_pin_ctl(PIN_CLKREQ, CTL_CLKREQ_FUNC);
 +	sy_pin_ctl(PIN_WAKE, CTL_IN_PULL_UP);
@@ -30093,11 +30101,15 @@
 +			printf("PANDORA WLAN: true SSR: re-enable did not complete\n");
 +	}
 +	printf("PANDORA WLAN: step %u: the card's enable, root port, PERST release\n", sy_step);
-+	if (tlmm_sol)
++	if (tlmm_sol) {
++		sy_pin_level(PIN_HOST_SOL, 0);	/* cnss: gpio_direction_output(host_sol, 0) */
 +		sy_pin_ctl(PIN_HOST_SOL, CTL_SOL_DEFAULT);
++	}
 +	sy_pin_level(PIN_WLAN_EN, IO_HIGH);
 +	sy_pin_ctl(PIN_WLAN_EN, CTL_WLAN_EN_ACTIVE);
-+	printf("PANDORA WLAN: host-sol 4mA pull-down, wlan-en 16mA pull-up\n");
++	printf("PANDORA WLAN: host-sol ctl %#x io %#x, wlan-en 16mA pull-up\n",
++	    tlmm_sol ? *(volatile uint32_t *)sy_pin_reg(PIN_HOST_SOL, 0) : 0,
++	    tlmm_sol ? *(volatile uint32_t *)sy_pin_reg(PIN_HOST_SOL, 4) : 0);
 +	delay_for_interval(1, NSEC_PER_MSEC);		/* cnss_power_on_device(): udelay(1000) */
 +	sy_pin_ctl(PIN_CLKREQ, CTL_CLKREQ_FUNC);
 +	sy_pin_ctl(PIN_WAKE, CTL_IN_PULL_UP);
