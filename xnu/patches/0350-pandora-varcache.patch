@@ -820,7 +820,7 @@
  }
  
  static void
-@@ -51,21 +834,32807 @@
+@@ -51,21 +834,32860 @@
  		cv_sleep(100);
  	}
  	if (rootvnode == NULLVP) {
@@ -2164,6 +2164,17 @@
 +	sy_wr(parf, 0x020, sy_rd(parf, 0x020) & ~(1UL << 5));	/* PM_CTRL: no L1 entry */
 +	sy_wr(parf, 0x1a8, sy_rd(parf, 0x1a8) | (1UL << 31));	/* AXI_MSTR_WR_ADDR_HALT */
 +	sy_wr(parf, PARF_CLKREQ_SEL, sy_rd(parf, PARF_CLKREQ_SEL) & ~1UL);
++	/* pci-msm.c msm_pcie_enable_link 6064-6112, before pcie_phy_init.
++	 * INT_ALL_MASK readback on this phone is 0x7f80d202. INT_ALL_2_TYPE
++	 * clears bits 25 and 26; the readback is 0x410. */
++	sy_wr(parf, 0x22c, 0);
++	sy_wr(parf, 0x22c,
++	    (1u << 1) | (1u << 9) | (1u << 12) | (1u << 14) | (1u << 15) |
++	    (1u << 23) | (1u << 24) | (1u << 25) | (1u << 26) |
++	    (1u << 27) | (1u << 28) | (1u << 29) | (1u << 30));
++	sy_wr(parf, 0x50c, sy_rd(parf, 0x50c) & ~((1u << 25) | (1u << 26)));
++	printf("PANDORA WLAN: PARF_INT_ALL_MASK %#x PARF_INT_ALL_2_TYPE %#x\n",
++	    sy_rd(parf, 0x22c), sy_rd(parf, 0x50c));
 +	printf("PANDORA WLAN: PARF glue set (device type, DBI/ATU base, SLV window, L1 policy)\n");
 +	/* The DBI read is deferred to after the PHY: the vendor driver never accesses DBI
 +	 * before pcie_phy_init() and the pipe clock are up. */
@@ -2197,6 +2208,7 @@
 +	}
 +	printf("PANDORA WLAN: PHY started (%u writes), pipe branch %#x\n",
 +	    (unsigned)SY_PHY_ROWS, sy_gcc_rd(GCC_PIPE));
++	printf("PANDORA WLAN: PCIe RC0 PHY is ready\n");
 +	return true;
 +}
 +
@@ -5461,6 +5473,10 @@
 +static struct sy_wlfw_seg sy_wlfw_mem[52];
 +static unsigned sy_wlfw_mem_n;
 +static uint32_t sy_wlfw_board_id;
++static uint32_t sy_wlfw_serial_msb;
++static uint32_t sy_wlfw_serial_lsb;
++static uint8_t sy_wlfw_pin_mode;
++static unsigned sy_qrtr_announced;
 +static int sy_wlfw_board_valid;
 +static int sy_wlfw_cap_handled;
 +static uint32_t sy_wlfw_hang_off;
@@ -5946,6 +5962,7 @@
 +sy_wlfw_cap_take(const uint8_t *b, unsigned len, int log)
 +{
 +	unsigned at = 7;
++	int pin_seen = 0;
 +
 +	sy_wlfw_board_valid = 0;
 +	if (log) {
@@ -5991,6 +6008,22 @@
 +			printf("PANDORA WLAN: WLFW cap time_freq %u Hz\n",
 +			    sy_wlfw_time_freq);
 +		}
++		if (type == 0x28 && tl >= 8) {
++			sy_wlfw_serial_msb = (uint32_t)b[at + 3] |
++			    ((uint32_t)b[at + 4] << 8) |
++			    ((uint32_t)b[at + 5] << 16) |
++			    ((uint32_t)b[at + 6] << 24);
++			sy_wlfw_serial_lsb = (uint32_t)b[at + 7] |
++			    ((uint32_t)b[at + 8] << 8) |
++			    ((uint32_t)b[at + 9] << 16) |
++			    ((uint32_t)b[at + 10] << 24);
++			printf("PANDORA WLAN: serial id  0x%x 0x%x\n",
++			    sy_wlfw_serial_msb, sy_wlfw_serial_lsb);
++		}
++		if (type == 0x29 && tl >= 1) {
++			sy_wlfw_pin_mode = b[at + 3];
++			pin_seen = 1;
++		}
 +		if (type == 0x11 && tl >= 4) {
 +			sy_wlfw_board_id = (uint32_t)b[at + 3] |
 +			    ((uint32_t)b[at + 4] << 8) |
@@ -6000,6 +6033,10 @@
 +		}
 +		at += 3u + tl;
 +	}
++	if (!pin_seen)
++		sy_wlfw_pin_mode = 0;
++	printf("PANDORA WLAN: tgt cap response direct cx data pin mode status: %u\n",
++	    sy_wlfw_pin_mode);
 +	if (log && sy_wlfw_hang_off_ok && sy_wlfw_hang_len_ok)
 +		printf("PANDORA WLAN: WLFW cap hang off %#x len %u\n",
 +		    sy_wlfw_hang_off, sy_wlfw_hang_len);
@@ -6323,6 +6360,14 @@
 +			    src_node, src_port, fl);
 +			(void)sy_mhi_send(20, frame, fl);
 +		}
++	}
++	if (type == SY_QRTR_CMD_HELLO) {
++		printf("PANDORA WLAN: QRTR Received HELLO from node %u\n", src_node);
++		if (sy_qrtr_announced)
++			printf("PANDORA WLAN: QRTR announce_servers: avoiding duplicate announce for node %u\n",
++			    src_node);
++		sy_qrtr_announced = 1;
++		return;
 +	}
 +	if (type == SY_QRTR_CMD_NEW_SERVER && size >= 20 && len >= 52) {
 +		uint32_t service = (uint32_t)(b[36] | (b[37] << 8) | (b[38] << 16) | (b[39] << 24));
@@ -6658,6 +6703,7 @@
 +	fl = sy_qrtr_ctrl(frame, SY_QRTR_CMD_HELLO, 0, SY_QRTR_PORT_CTRL,
 +	    SY_QRTR_NODE_BCAST, SY_QRTR_PORT_CTRL, 0, 0, 0, 0);
 +	(void)sy_mhi_send(20, frame, fl);
++	sy_qrtr_announced = 1;
 +	fl = sy_qrtr_ctrl(frame, SY_QRTR_CMD_NEW_LOOKUP, 0, SY_QRTR_PORT_CTRL,
 +	    SY_QRTR_NODE_BCAST, SY_QRTR_PORT_CTRL, SY_WLFW_SERVICE_ID,
 +	    SY_WLFW_SERVICE_INS, 0, 0);
@@ -28083,8 +28129,15 @@
 +		sy_wlfw_t1_off();
 +	if (sy_wlfw_alive())
 +		sy_wlfw_m3_send();
-+	if (sy_wlfw_alive() && sy_wlfw_aux_send() == 0)
++	if (sy_wlfw_alive() && sy_wlfw_aux_send() == 0) {
 +		sy_wlfw_qdss_send();
++		/* canoe-peach-cnss.dtsi: cnss_pci0 and cnss-direct-link both
++		 * name cnss_audio_iommu_group0. dmesg_wifi_cycle line 1641: the
++		 * ipa-smmu-wlan-cb node has no iommu-group phandle. Sharing
++		 * means cnss_audio_smmu_map does not make a second map. */
++		printf("PANDORA WLAN: Unable to get ipa iommu group phandle\n");
++		printf("PANDORA WLAN: CNSS and direct link share IOMMU group\n");
++	}
 +	sy_log_sync();
 +	sy_wlfw_busy = 0;
 +}
