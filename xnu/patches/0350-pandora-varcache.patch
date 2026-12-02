@@ -820,7 +820,7 @@
  }
  
  static void
-@@ -51,21 +834,34019 @@
+@@ -51,21 +834,34018 @@
  		cv_sleep(100);
  	}
  	if (rootvnode == NULLVP) {
@@ -5000,7 +5000,7 @@
 +	sy_log_sync();
 +}
 +
-+/* Phone satellite rings: er3 and ADSP channels 50/51. 70/71 stay unwritten. */
++/* Phone doorbells for ch 50/51. No START: m3 ch50 code 16 then 0xff05. 70/71 unwritten. */
 +static void
 +sy_mhi_sat(void)
 +{
@@ -5015,7 +5015,6 @@
 +	chdb = sy_rd(sy_bar_va, 0x18) & 0xffffu;
 +	erdb = sy_rd(sy_bar_va, 0x20) & 0xffffu;
 +	for (i = 0; i < 2; i++) {
-+		(void)sy_mhi_cmd_send(ch[i]);
 +		rbase = pg + (ch[i] == 50 ? SY_MHI_CH50_R : SY_MHI_CH51_R);
 +		wp = rbase + 64u * 16u - 16u;
 +		c = sy_mhi_cpu() + SY_MHI_CH_CTX + ch[i] * 0x2cu;
