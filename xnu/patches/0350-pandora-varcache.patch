@@ -820,7 +820,7 @@
  }
  
  static void
-@@ -51,21 +834,34067 @@
+@@ -51,21 +834,34071 @@
  		cv_sleep(100);
  	}
  	if (rootvnode == NULLVP) {
@@ -31493,6 +31493,10 @@
 +			cmdb[13] = 0;
 +			cmdb[14] = 0;
 +			cmdb[15] = 0;
++			if (sy_htc_tx_credits == 0u) {
++				printf("PANDORA WLAN: WMI cmd 0x16005 credit was 0\n");
++				sy_htc_tx_credits = 1u;
++			}
 +			wrc = sy_htc_send(sy_htc_wmi_eid, cmdb, 16u);
 +			if (wrc == 0) {
 +				sy_wmi_16005_seen = 100u;
