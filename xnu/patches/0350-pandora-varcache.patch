@@ -820,7 +820,7 @@
  }
  
  static void
-@@ -51,21 +834,34095 @@
+@@ -51,21 +834,34090 @@
  		cv_sleep(100);
  	}
  	if (rootvnode == NULLVP) {
@@ -31420,8 +31420,10 @@
 +	}
 +	printf("PANDORA WLAN: D1: HTC setup complete sent\n");
 +	/* READY word0[31:16]. w16005b line 9720 was 2. One remains after WMI_INIT. */
-+	sy_htc_tx_credits = sy_htc_credits ? sy_htc_credits : 1u;
-+	printf("PANDORA WLAN: HTC tx credits %u\n", sy_htc_tx_credits);
++	/* Phone htc_setup prints alloc:1. Connect already sent RECV_ALLOC 1. */
++	sy_htc_tx_credits = 1u;
++	printf("PANDORA WLAN: HTC tx credits %u reported %u\n",
++	    sy_htc_tx_credits, sy_htc_credits);
 +	sy_host_after_htc();
 +
 +	/* 7. SERVICE_READY then EXT then EXT2.  WMI_INIT waits for EXT2. */
@@ -31449,16 +31451,8 @@
 +	    ((1u << sy_wmi_rf_chains) - 1u) : 3u);
 +	if (sy_htc_send(sy_htc_wmi_eid, wmi, at))
 +		return;
-+	/* wmi_ids_trace.txt line 14: 0xa005 is 0.179539 s after WMI_INIT.
-+	 * The M2 poll does not read CE, so the phone sequence runs first. */
-+	for (i = 0; i < 18u; i++) {
-+		sy_ce_pump();
-+		sy_d1_pump_mhi();
-+		if (sy_qdss_ind)
-+			sy_qdss_pull();
-+		sy_usleep(10000);
-+	}
-+	sy_d2_run();
++	/* wmi_ids_trace.txt lines 13-14: no WMI from INIT until event 0x2.
++	 * wseq CE3 tp stayed 0x4 after the early burst. */
 +	sy_mhi_set_m2("after WMI_INIT");
 +
 +	/* 9. WMI_READY (wmi.c:518-525, 5568-5582) */
@@ -33313,15 +33307,16 @@
 +
 +	if (sy_d2_ran)
 +		return;
++	if (!sy_wmi_ready) {
++		printf("PANDORA WLAN: D2: WMI_READY not reached, phone sequence\n");
++		sy_log_sync();
++		return;
++	}
 +	sy_d2_ran = 1;
 +	(void)PE_parse_boot_argn("songyuan_d2legacy", &legacy, sizeof(legacy));
 +	printf("PANDORA WLAN: step %u: D2 WMI (%s)\n", sy_step,
 +	    legacy ? "legacy" : "phone sequence");
 +	sy_log_sync();
-+	if (!sy_wmi_ready) {
-+		printf("PANDORA WLAN: D2: WMI_READY not reached, phone sequence\n");
-+		sy_log_sync();
-+	}
 +	chains = (sy_wmi_rf_chains >= 1u && sy_wmi_rf_chains <= 4u) ? sy_wmi_rf_chains : 2u;
 +	mask = (1u << chains) - 1u;
 +	for (i = 0; i < 6u; i++)
