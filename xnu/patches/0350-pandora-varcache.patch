@@ -820,7 +820,7 @@
  }
  
  static void
-@@ -51,21 +834,34017 @@
+@@ -51,21 +834,34029 @@
  		cv_sleep(100);
  	}
  	if (rootvnode == NULLVP) {
@@ -31017,10 +31017,9 @@
 +	sy_log_sync();
 +}
 +
-+/* QMI 0x42. TLV 0x01 is seg_id, plen 7. qmi_diff_trace.txt has 25
-+ * of these after mode 0: seg 0..23, then seg 0 again. source 1 on
-+ * indication 0x41 drives the same loop. With no indication, send
-+ * those 25 requests. */
++/* QMI 0x42. TLV 0x01 is seg_id, plen 7. qdss41_trace.txt: 0x41 source 1
++ * total 145728 then 24 requests, then 0x41 source 1 total 1332 and one
++ * more request. No indication, no 0x42. */
 +static void
 +sy_qdss_pull(void)
 +{
@@ -31031,6 +31030,7 @@
 +	for (round = 0; round < 4u; round++) {
 +	for (i = 0; i < 50u && !sy_qdss_ind; i++) {
 +		sy_d1_pump_mhi();
++		sy_ce_pump();
 +		sy_usleep(10000);
 +	}
 +	if (!sy_qdss_ind || sy_qdss_source != 1u || sy_qdss_total == 0) {
@@ -31055,6 +31055,7 @@
 +			return;
 +		for (w = 0; w < 20u && !sy_qdss_resp; w++) {
 +			sy_d1_pump_mhi();
++			sy_ce_pump();
 +			sy_usleep(10000);
 +		}
 +		if (!sy_qdss_resp) {
@@ -31304,9 +31305,8 @@
 +	}
 +	printf("PANDORA WLAN: D1: WLAN normal mode requested\n");
 +	sy_log_sync();
-+	/* Phone 0x42 follows mode 0, after indication 0x41 source 1.
-+	 * host4 left this call under sy_wmi_ready, which did not arrive. */
-+	sy_qdss_pull();
++	/* 0x41 is after HTC READY. qmi42d pulled here, at 33.620, and
++	 * HTC READY was 34.411. The ring was not read at the phone's time. */
 +
 +	/* 3. host-side CE rings */
 +	if (sy_ce_mem())
@@ -31385,6 +31385,8 @@
 +	 * regs after that wait has returned, not before the rings. */
 +	printf("PANDORA WLAN: CNSS and direct link share IOMMU group\n");
 +	sy_host_time_sync();
++	/* qdss41_trace.txt: 0x41 source 1 is 36 ms after this dmesg line. */
++	sy_qdss_pull();
 +
 +	/* htc_android_20261202.txt order: HTT 0x300, WMI 0x100, DIAG 0x107,
 +	 * then SETUP. LPASS stays after WMI ready. */
@@ -31395,6 +31397,9 @@
 +		return;
 +	for (i = 0; i < 100u && !sy_htc_conn_ok; i++) {
 +		sy_ce_pump();
++		sy_d1_pump_mhi();
++		if (sy_qdss_ind)
++			sy_qdss_pull();
 +		sy_usleep(10000);
 +	}
 +	if (!sy_htc_conn_ok) {
@@ -31421,6 +31426,9 @@
 +	/* 7. SERVICE_READY then EXT then EXT2.  WMI_INIT waits for EXT2. */
 +	for (i = 0; i < 500u && !sy_wmi_service_ready; i++) {
 +		sy_ce_pump();
++		sy_d1_pump_mhi();
++		if (sy_qdss_ind)
++			sy_qdss_pull();
 +		sy_usleep(10000);
 +	}
 +	printf("PANDORA WLAN: D1: service ready base %u ext %u ext2 %u rf chains %u\n",
@@ -31456,6 +31464,9 @@
 +		if (sy_wmi_ready && i >= 100u)
 +			break;
 +		sy_ce_pump();
++		sy_d1_pump_mhi();
++		if (sy_qdss_ind)
++			sy_qdss_pull();
 +		sy_usleep(10000);
 +	}
 +	if (sy_wmi_ready && sy_wmi_status == 0u) {
@@ -31486,7 +31497,8 @@
 +	sy_log_sync();
 +
 +		sy_htc_lpass_connect();
-+		sy_qdss_pull();
++		if (sy_qdss_ind)
++			sy_qdss_pull();
 +	}
 +	sy_log_sync();
 +}
