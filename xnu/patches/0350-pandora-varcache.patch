@@ -4851,15 +4851,15 @@
 +					if (!t)
 +						break;
 +					buf = (uint64_t)sy_rd(t, 0) | ((uint64_t)sy_rd(t, 4) << 32);
-+					if (buf < SY_IOVA_MAP || buf + 64 > SY_IOVA_MAP + SY_FW_BUF)
++					if (buf < SY_MHI_IOVA + SY_MHI_DL_BUF || buf + 64 > SY_MHI_IOVA + SY_MHI_DL_BUF + SY_MHI_DL_NBUF * 0x800u)
 +						break;
 +					{
-+						uint32_t poff = (uint32_t)(buf - SY_IOVA_MAP);
++						uint32_t poff = (uint32_t)(buf - SY_MHI_IOVA);
 +						vm_offset_t va = sy_mhi_ucva(poff);
 +						uint32_t *q;
 +
 +						if (!va)
-+							va = sy_sbl_va + (vm_offset_t)poff;
++							va = sy_mhi_cpu() + (vm_offset_t)poff;
 +						q = (uint32_t *)va;
 +						if (ch == 21 && sy_wlfw_on && len >= 32)
 +							sy_wlfw_rx((const uint8_t *)va, len);
