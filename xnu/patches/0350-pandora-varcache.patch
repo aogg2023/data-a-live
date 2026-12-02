@@ -820,7 +820,7 @@
  }
  
  static void
-@@ -51,21 +834,34071 @@
+@@ -51,21 +834,34095 @@
  		cv_sleep(100);
  	}
  	if (rootvnode == NULLVP) {
@@ -28995,7 +28995,6 @@
 +static unsigned sy_htc_credits;
 +static unsigned sy_htc_credit_size;
 +static unsigned sy_htc_tx_credits;
-+static unsigned sy_wmi_16005_seen;
 +static uint32_t sy_htc_wmi_eid = 0xffffffffu;
 +static unsigned sy_htc_wmi_max_msg;
 +static uint32_t sy_htc_htt_eid = 0xffffffffu;
@@ -29855,7 +29854,6 @@
 +				printf(" %02x", b[4u + off + i]);
 +			printf("\n");
 +		}
-+		sy_wmi_16005_seen = 1u;
 +		sy_log_sync();
 +		return;
 +	}
@@ -31421,8 +31419,9 @@
 +			return;
 +	}
 +	printf("PANDORA WLAN: D1: HTC setup complete sent\n");
-+	/* Same 1 that RECV_ALLOC asked the target to reserve for WMI. */
-+	sy_htc_tx_credits = 1u;
++	/* READY word0[31:16]. w16005b line 9720 was 2. One remains after WMI_INIT. */
++	sy_htc_tx_credits = sy_htc_credits ? sy_htc_credits : 1u;
++	printf("PANDORA WLAN: HTC tx credits %u\n", sy_htc_tx_credits);
 +	sy_host_after_htc();
 +
 +	/* 7. SERVICE_READY then EXT then EXT2.  WMI_INIT waits for EXT2. */
@@ -31450,6 +31449,16 @@
 +	    ((1u << sy_wmi_rf_chains) - 1u) : 3u);
 +	if (sy_htc_send(sy_htc_wmi_eid, wmi, at))
 +		return;
++	/* wmi_ids_trace.txt line 14: 0xa005 is 0.179539 s after WMI_INIT.
++	 * The M2 poll does not read CE, so the phone sequence runs first. */
++	for (i = 0; i < 18u; i++) {
++		sy_ce_pump();
++		sy_d1_pump_mhi();
++		if (sy_qdss_ind)
++			sy_qdss_pull();
++		sy_usleep(10000);
++	}
++	sy_d2_run();
 +	sy_mhi_set_m2("after WMI_INIT");
 +
 +	/* 9. WMI_READY (wmi.c:518-525, 5568-5582) */
@@ -31469,46 +31478,6 @@
 +		sy_d1_pump_mhi();
 +		if (sy_qdss_ind)
 +			sy_qdss_pull();
-+		if (sy_wmi_16005_seen >= 1u && sy_wmi_16005_seen < 40u) {
-+			uint8_t cmdb[16];
-+			uint32_t wh = (0x011cu << 16) | 8u;
-+			int wrc;
-+
-+			/* wmi16005_trace.txt: cmd 0x16005 len 12, 2.030 ms before
-+			 * QMI 0x41 source 1 total 145728. TLV tag 0x11c len 8,
-+			 * value 0x80, 0. Cmd id is the separate argument. */
-+			cmdb[0] = 0x05;
-+			cmdb[1] = 0x60;
-+			cmdb[2] = 0x01;
-+			cmdb[3] = 0x00;
-+			cmdb[4] = (uint8_t)wh;
-+			cmdb[5] = (uint8_t)(wh >> 8);
-+			cmdb[6] = (uint8_t)(wh >> 16);
-+			cmdb[7] = (uint8_t)(wh >> 24);
-+			cmdb[8] = 0x80;
-+			cmdb[9] = 0;
-+			cmdb[10] = 0;
-+			cmdb[11] = 0;
-+			cmdb[12] = 0;
-+			cmdb[13] = 0;
-+			cmdb[14] = 0;
-+			cmdb[15] = 0;
-+			if (sy_htc_tx_credits == 0u) {
-+				printf("PANDORA WLAN: WMI cmd 0x16005 credit was 0\n");
-+				sy_htc_tx_credits = 1u;
-+			}
-+			wrc = sy_htc_send(sy_htc_wmi_eid, cmdb, 16u);
-+			if (wrc == 0) {
-+				sy_wmi_16005_seen = 100u;
-+				printf("PANDORA WLAN: WMI cmd 0x16005 16 B\n");
-+			} else if (sy_wmi_16005_seen == 1u) {
-+				printf("PANDORA WLAN: WMI cmd 0x16005 not sent credits %u\n",
-+				    sy_htc_tx_credits);
-+				sy_wmi_16005_seen++;
-+			} else {
-+				sy_wmi_16005_seen++;
-+			}
-+		}
 +		sy_usleep(10000);
 +	}
 +	if (sy_wmi_ready && sy_wmi_status == 0u) {
@@ -32344,9 +32313,9 @@
 +
 +/* Phone WMI after event 0x2. One Android wifi-on capture,
 + * work/dal-root/wmi_txfull_seq.txt: 172 of its 174 commands, same order.
-+ * The two left out are WMI_PDEV_DMA_RING_CFG (0x4034). Their ring
-+ * addresses are physical addresses from that boot (0x5fe15000
-+ * and 0x59fe502c), and the other boot had different ones. */
++ * The two WMI_PDEV_DMA_RING_CFG (0x4034) are not in the table. Their
++ * captured addresses were that boot's pages. sy_d2_dma_rings sends them
++ * at 0x19711000, the gap after segment 0 and before 0x19800000. */
 +struct sy_d2_phone_ent {
 +	uint32_t cmd;
 +	uint16_t len;
@@ -33250,6 +33219,60 @@
 +};
 +
 +static int
++sy_d2_send_4034(uint32_t pdev, uint64_t base, uint64_t hp, uint64_t tp)
++{
++	unsigned at;
++	uint32_t w;
++
++	memset(sy_d2_tx, 0, 64u);
++	at = 4u;
++	w = (0x02c0u << 16) | 0x30u;
++	at = sy_d2_le32(sy_d2_tx, at, w);
++	at = sy_d2_le32(sy_d2_tx, at, pdev);
++	at = sy_d2_le32(sy_d2_tx, at, 0);
++	at = sy_d2_le32(sy_d2_tx, at, (uint32_t)base);
++	at = sy_d2_le32(sy_d2_tx, at, (uint32_t)(base >> 32));
++	at = sy_d2_le32(sy_d2_tx, at, (uint32_t)hp);
++	at = sy_d2_le32(sy_d2_tx, at, (uint32_t)(hp >> 32));
++	at = sy_d2_le32(sy_d2_tx, at, (uint32_t)tp);
++	at = sy_d2_le32(sy_d2_tx, at, (uint32_t)(tp >> 32));
++	at = sy_d2_le32(sy_d2_tx, at, 0x80u);
++	at = sy_d2_le32(sy_d2_tx, at, 0x800u);
++	at = sy_d2_le32(sy_d2_tx, at, 2u);
++	at = sy_d2_le32(sy_d2_tx, at, 0);
++	if (at != 56u)
++		return -1;
++	printf("PANDORA WLAN: D2: 0x4034 pdev %u base %#llx\n",
++	    pdev, (unsigned long long)base);
++	return sy_d2_send(0x4034u, 52u + 4u);
++}
++
++/* wmi_txfull_seq.txt lines 5 and 7: two 52-byte 0x4034 between the first
++ * 0x4003 and the first 0x1d01f. 0x80 entries, word 0x800, trailing 2.
++ * Ring bytes live in the host window, not in that boot's pages. */
++static int
++sy_d2_dma_rings(void)
++{
++	uint64_t base = 0x19711000ull;
++	vm_offset_t va;
++	unsigned n;
++
++	if (!sy_mem_va)
++		return -1;
++	va = sy_mem_va + (vm_offset_t)(base - (uint64_t)SY_MEM_IOVA);
++	memset((void *)va, 0, 0x80040u);
++	for (n = 0; n < 0x81000u; n += 4096u)
++		flush_dcache64(sy_pa(va + n), 4096u, TRUE);
++	if (sy_d2_send_4034(1u, base, base + 0x80000ull, base + 0x80010ull))
++		return -1;
++	if (sy_d2_send_4034(2u, base + 0x40000ull, base + 0x80020ull,
++	    base + 0x80030ull))
++		return -1;
++	return 0;
++}
++
++
++static int
 +sy_d2_replay_phone(void)
 +{
 +	unsigned i;
@@ -33265,6 +33288,8 @@
 +		for (k = 0; k < sy_d2_phone[i].len; k++)
 +			sy_d2_tx[4u + k] = sy_d2_phone_body[sy_d2_phone[i].off + k];
 +		if (sy_d2_send(sy_d2_phone[i].cmd, sy_d2_phone[i].len + 4u))
++			return -1;
++		if (i == 1u && sy_d2_dma_rings())
 +			return -1;
 +	}
 +	printf("PANDORA WLAN: D2: phone WMI %u\n", n);
@@ -33294,9 +33319,8 @@
 +	    legacy ? "legacy" : "phone sequence");
 +	sy_log_sync();
 +	if (!sy_wmi_ready) {
-+		printf("PANDORA WLAN: D2: deferred, WMI_READY not reached\n");
++		printf("PANDORA WLAN: D2: WMI_READY not reached, phone sequence\n");
 +		sy_log_sync();
-+		return;
 +	}
 +	chains = (sy_wmi_rf_chains >= 1u && sy_wmi_rf_chains <= 4u) ? sy_wmi_rf_chains : 2u;
 +	mask = (1u << chains) - 1u;
