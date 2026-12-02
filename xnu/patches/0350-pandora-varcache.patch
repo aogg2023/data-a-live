@@ -820,7 +820,7 @@
  }
  
  static void
-@@ -51,21 +834,34018 @@
+@@ -51,21 +834,34035 @@
  		cv_sleep(100);
  	}
  	if (rootvnode == NULLVP) {
@@ -31031,12 +31031,30 @@
 +	for (round = 0; round < 4u; round++) {
 +	for (i = 0; i < 50u && !sy_qdss_ind; i++) {
 +		sy_d1_pump_mhi();
-+		sy_ce_pump();
 +		sy_usleep(10000);
 +	}
 +	if (!sy_qdss_ind || sy_qdss_source != 1u || sy_qdss_total == 0) {
-+		/* Phone 0x42 carries the qdss file. The 14 B seg-id
-+		 * request put this boot in RDDM, ee 3, at 34.341 s. */
++		/* qmi_diff_trace.txt: 25 requests, seg 0..23 then 0.
++		 * CE is not mapped yet here. Responses come back on MHI. */
++		if (round == 0 && !sy_qdss_ind) {
++			printf("PANDORA WLAN: D1: qdss phone 25\n");
++			sy_log_sync();
++			for (seg = 0; seg < 25u; seg++) {
++				uint32_t id = seg < 24u ? seg : 0u;
++				at = sy_qmi_hdr(qmi, 0x00, sy_wlfw_txn++, 0x0042);
++				at = sy_qmi_tlv_u32(qmi, at, 0x01, id);
++				at = sy_qmi_finish(qmi, at);
++				sy_qdss_resp = 0;
++				if (sy_d1_qmi_send(0x0042, qmi, at))
++					return;
++				for (w = 0; w < 20u && !sy_qdss_resp; w++) {
++					sy_d1_pump_mhi();
++					sy_usleep(10000);
++				}
++				printf("PANDORA WLAN: D1: qdss seg %u resp %u\n",
++				    id, sy_qdss_resp);
++			}
++		}
 +		return;
 +	}
 +	left = sy_qdss_total;
@@ -31055,7 +31073,6 @@
 +			return;
 +		for (w = 0; w < 20u && !sy_qdss_resp; w++) {
 +			sy_d1_pump_mhi();
-+			sy_ce_pump();
 +			sy_usleep(10000);
 +		}
 +		if (!sy_qdss_resp) {
