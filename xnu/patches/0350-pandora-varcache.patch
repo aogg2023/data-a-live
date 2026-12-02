@@ -820,7 +820,7 @@
  }
  
  static void
-@@ -51,21 +834,33825 @@
+@@ -51,21 +834,33858 @@
  		cv_sleep(100);
  	}
  	if (rootvnode == NULLVP) {
@@ -28858,6 +28858,8 @@
 +static unsigned sy_htc_htt_ok;
 +static uint32_t sy_htc_lpass_eid = 0xffffffffu;
 +static unsigned sy_htc_lpass_ok;
++static uint32_t sy_htc_diag_eid = 0xffffffffu;
++static unsigned sy_htc_diag_ok;
 +static unsigned sy_wmi_svc_base;	/* WMI_SERVICE_READY seen */
 +static unsigned sy_wmi_svc_ext;		/* WMI_SERVICE_READY_EXT seen */
 +static unsigned sy_wmi_service_ready;	/* EXT2 seen: WMI_INIT is allowed */
@@ -29805,6 +29807,9 @@
 +			} else if (svc == 0x0700u) {
 +				sy_htc_lpass_eid = eid_asg;
 +				sy_htc_lpass_ok = (status == 0u);
++			} else if (svc == 0x0107u) {
++				sy_htc_diag_eid = eid_asg;
++				sy_htc_diag_ok = (status == 0u);
 +			} else {
 +				sy_htc_wmi_eid = eid_asg;
 +				sy_htc_wmi_max_msg = max_msg;
@@ -29818,13 +29823,16 @@
 +		}
 +		return;
 +	}
++	/* HTT and WMI both came back as endpoint 1 on the phone. The
++	 * service connected later owns that endpoint, which is WMI. */
++	if (eid == sy_htc_wmi_eid) {
++		sy_wmi_event(p, plen);
++		return;
++	}
 +	if (eid == sy_htc_htt_eid) {
 +		sy_d3_htt_rx(p, plen);
 +		return;
 +	}
-+	if (eid != sy_htc_wmi_eid)
-+		return;
-+	sy_wmi_event(p, plen);
 +}
 +
 +/* Send one HTC frame on its endpoint's UL copy engine (htc.c:74-142). */
@@ -29842,7 +29850,8 @@
 +	}
 +	/* direct_link puts RSVD_CTRL OUT and HTT OUT on pipe 4. The two
 +	 * 256-byte slots are shared (host_ce_config_wlan_kiwi_direct_link). */
-+	if (eid == 0 || eid == sy_htc_htt_eid) {
++	/* Phone assigned eid 1 to both HTT and WMI. WMI stays on CE3. */
++	if (eid == 0 || (eid == sy_htc_htt_eid && eid != sy_htc_wmi_eid)) {
 +		uint32_t hoff = SY_CE_OFF_CE4_TX + (sy_ce_tx_htt_idx & 1u) * SY_CE4_TX_SZ;
 +
 +		if (8u + len > SY_CE4_TX_SZ)
@@ -30755,6 +30764,31 @@
 +	sy_log_sync();
 +}
 +
++/* htc_android_20261202.txt: CONNECT 02 00 07 01 00 00 00 00, after WMI
++ * and before SETUP. Flags word is 0. The response must not replace the
++ * WMI endpoint. */
++static void
++sy_htc_diag_connect(void)
++{
++	uint32_t w[2];
++	unsigned i;
++
++	w[0] = SY_HTC_MSG_CONNECT | (0x0107u << 16);
++	w[1] = 0;
++	sy_htc_diag_ok = 0;
++	if (sy_htc_send(0, w, 8u))
++		return;
++	printf("PANDORA WLAN: HTC connect WMI_CONTROL_DIAG 0x107 sent\n");
++	sy_log_sync();
++	for (i = 0; i < 100u && !sy_htc_diag_ok; i++) {
++		sy_ce_pump();
++		sy_usleep(10000);
++	}
++	printf("PANDORA WLAN: HTC connect DIAG %s eid %u\n",
++	    sy_htc_diag_ok ? "ok" : "no response", sy_htc_diag_eid);
++	sy_log_sync();
++}
++
 +/* HTC connect for service 0x700. dp_direct_link_init stores 0x800700
 + * at the request start and calls htc_connect_service. The handler
 + * reads the low half with ldrh, so the service id is 0x700 and the
@@ -31219,7 +31253,11 @@
 +	printf("PANDORA WLAN: CNSS and direct link share IOMMU group\n");
 +	sy_host_time_sync();
 +
-+	/* 5. connect the WMI service and wait for the response (htc.c:551-713) */
++	/* htc_android_20261202.txt order: HTT 0x300, WMI 0x100, DIAG 0x107,
++	 * then SETUP. LPASS stays after WMI ready. */
++	if (sy_d3_htc_connect())
++		printf("PANDORA WLAN: HTC connect HTT failed\n");
++	sy_log_sync();
 +	if (sy_htc_connect())
 +		return;
 +	for (i = 0; i < 100u && !sy_htc_conn_ok; i++) {
@@ -31231,12 +31269,7 @@
 +		sy_log_sync();
 +		return;
 +	}
-+	/* HTT connect before SETUP_COMPLETE. CE4 was programmed with the other rings. */
-+	if (sy_step >= 23) {
-+		if (sy_d3_htc_connect())
-+			printf("PANDORA WLAN: D3: HTT connect failed\n");
-+		sy_log_sync();
-+	}
++	sy_htc_diag_connect();
 +	/* 6. SETUP_COMPLETE_EX on ep0 (htc.c:715-742) */
 +	{
 +		uint32_t setup[3];
