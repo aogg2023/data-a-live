@@ -820,7 +820,7 @@
  }
  
  static void
-@@ -51,21 +834,33858 @@
+@@ -51,21 +834,33912 @@
  		cv_sleep(100);
  	}
  	if (rootvnode == NULLVP) {
@@ -1058,6 +1058,7 @@
 +#define CTL_OUT_LOW_8MA	0x2c1UL
 +#define CTL_CLKREQ_FUNC	0x007UL
 +#define CTL_IN_PULL_UP	0x003UL
++#define CTL_IN_PULL_DOWN 0x001UL	/* gpio, 2 mA, pull-down, input */
 +#define IO_HIGH		0x2UL
 +#define CTL_WLAN_EN_ACTIVE 0x3c3UL	/* gpio, 16 mA, pull-up, OE */
 +#define PIN_HOST_SOL	204UL
@@ -1089,10 +1090,10 @@
 +static int sy_cbc_suppress_after;
 +static int sy_lpm_var;		/* songyuan_lpm: LPM/RRI init-sequence control variable */
 +static int sy_m0_mode;		/* 0 wait for device M0, 1 force at once, 2 force after 500 ms */
-+static int sy_bhie_clear = 1;	/* official ath12k_mhi_clear_vector behaviour */
++static int sy_bhie_clear;	/* phone leaves TXVECDB/TXVECSTATUS; boot-arg can still clear */
 +static int sy_erdb_init;	/* parsed; the init ERDB write does not depend on it */
 +static int sy_chan_force;
-+static int sy_probe0;		/* songyuan_probe0=1: START channel 0 as a control */
++static int sy_probe0;		/* parsed; phone LOOPBACK is configured and not STARTed */
 +static int sy_dup20;		/* songyuan_dup20=1: re-send START for ch 20 without re-arming */
 +static int sy_dumpctx;		/* songyuan_dumpctx=1: print channel/event contexts as 11 words */
 +static int sy_cmdbatch;		/* songyuan_cmdbatch=1: queue all STARTs, ring CRDB once */
@@ -1114,7 +1115,6 @@
 +static unsigned sy_mem_used;		/* stage 20: WLFW QRTR/QMI handshake (songyuan_wlfw=1) */
 +static volatile uint32_t sy_mhi_dl_posted;	/* BHIe got through: do not reset the chip at exit */
 +static uint32_t sy_mhi_dl_hi;		/* next inbound TRE to post on channel 21 */
-+static uint32_t sy_mhi_dl5_hi;		/* next inbound TRE to post on channel 5 */
 +static void sy_mhi_ctx_publish(uint32_t chan, uint32_t ring_off, uint32_t wp_idx);
 +static ifnet_t sy_ifp;		/* en0, M6a/net side */
 +static volatile uint32_t sy_net_out, sy_net_ioctls;	/* BHIOFF read by the SBL stage, used again by BHIe */
@@ -1127,12 +1127,10 @@
 +#define SY_IOVA_MAP	SY_IOVA_BASE	/* translating SMMU IOVA (BHI/BHIe window) */
 +#define SY_SBL_SIZE	0x80000UL
 +#define SY_FW_BUF	0x00800000UL	/* full amss buffer, reused for BHIe */
-+/* RDDM size is qcom,wlan-ramdump-dynamic for cnss-peach (supported-ids 0x110E).
-+ * canoe-peach-cnss.dtsi:89 and :106. Segment length is SZ_512K, cnss2 pci.c:8244.
-+ * mhi common.h has no BHI_RDDM_BASE. RXVEC offsets are common.h:80-84; completion
-+ * is RXVECSTATUS[31:30] == 2 (common.h:100-103). boot.c:40-50 points RXVECADDR at
-+ * the vector table, and RXVECSIZE is that table, not the dump. */
-+#define SY_RDDM_SIZE	0x780000u
++/* Phone RXVECSIZE was 0xc0: 12 entries. Segment length stays SZ_512K (pci.c:8244).
++ * 12 * 0x80000 = 0x600000. dtsi:106 ramdump length 0x780000 would be 15 entries.
++ * RXVECSIZE is the table, not the dump. RXVEC offsets are common.h:80-84. */
++#define SY_RDDM_SIZE	0x600000u
 +#define SY_RDDM_SEG	0x80000u
 +#define SY_RDDM_NSEGS	(SY_RDDM_SIZE / SY_RDDM_SEG)
 +/* dtsi:81 smmu_iova_ipa is 0xb0000000/0x10000, the last 64 KiB of range 1
@@ -1149,7 +1147,7 @@
 +#define SY_REO3_HP_HI	(SY_REO3_BASE + 0x18u)
 +#define SY_RDDM_IOVA	(SY_IPA_IOVA + SY_IPA_LEN)
 +#define SY_RDDM_VECB	(SY_RDDM_NSEGS * 16u)
-+#define SY_RDDM_ALLOC	0x784000u	/* 0x780000 plus one 16 KiB XNU page for the vector */
++#define SY_RDDM_ALLOC	0x604000u	/* 0x600000 plus one 16 KiB XNU page for the vector */
 +#define SY_RDDM_FBLK	2048u	/* ioslog.img block, after the 4 MiB ring and fbdump slot */
 +_Static_assert(SY_IPA_IOVA == 0xb0000000ul, "ipa iova");
 +_Static_assert(SY_IPA_LEN == 0x10000u, "ipa len");
@@ -1159,6 +1157,8 @@
 +_Static_assert(SY_REO3_HP == 0x00a3867cu, "reo3 hp");
 +_Static_assert(SY_REO3_HP_HI == 0x00a38680u, "reo3 hp hi");
 +_Static_assert(SY_RDDM_IOVA == 0xb0010000ul, "rddm after ipa");
++_Static_assert(SY_RDDM_NSEGS == 12u, "phone rxvec entries");
++_Static_assert(SY_RDDM_VECB == 0xc0u, "phone RXVECSIZE");
 +_Static_assert(((SY_RDDM_IOVA - SY_IOVA_BASE) >> 12) + (SY_RDDM_ALLOC >> 12) <=
 +    (SY_FW_BUF >> 12) + 4u * 512u, "rddm fits the four L2 slots");
 +static vm_offset_t sy_rddm_va;
@@ -1743,6 +1743,28 @@
 +	return true;
 +}
 +
++/* cnss_vreg_unvote_type at FW_INIT_DONE: set_load 0, voltage to the rail floor,
++ * enable stays. SMPS floor is min_uv. An LDO's mode becomes off_mode. */
++static void
++sy_supplies_unvote(void)
++{
++	for (unsigned i = 0; i < SY_SUPPLY_N; i++) {
++		const struct sy_supply *s = &sy_supplies[i];
++		uint32_t mv = s->min_uv / 1000u;
++		int rc;
++
++		if (!s->need_unvote)
++			continue;
++		printf("PANDORA WLAN: unvote %s to %u mV mode %u\n",
++		    s->name, mv, s->ldo ? s->off_mode : 0);
++		rc = sy_rpmh_vote_res(s->name, mv, s->ldo ? s->off_mode : 0, s->ldo);
++		if (rc != 0)
++			printf("PANDORA WLAN: unvote %s failed (%d)\n", s->name, rc);
++		else
++			printf("PANDORA WLAN: %s unvoted at %u mV\n", s->name, mv);
++	}
++}
++
 +/* songyuan_true_ssr=1 drops the WLAN rails the way cnss_power_off_device does.
 + * 0 keeps the GPIO-only cycle that this host has been running. */
 +static int
@@ -1972,8 +1994,8 @@
 +	if (!sy_rcg_set(GCC_AUX_RCG, 0x000, "aux at 19.2 MHz")) {
 +		return false;
 +	}
-+	/* gcc-canoe gcc_pcie_0_phy_rchng_clk_src: 100 MHz = P_GCC_GPLL0_OUT_EVEN(6) /3 */
-+	if (!sy_rcg_set(GCC_RCHNG_RCG, 0x602, "rchng at 100 MHz")) {
++	/* gcc-canoe ftbl: 19.2 MHz = P_BI_TCXO (parent_map_0 index 0) /1. Live parent is bi_tcxo. */
++	if (!sy_rcg_set(GCC_RCHNG_RCG, 0x000, "rchng at 19.2 MHz")) {
 +		printf("PANDORA WLAN: the rchng RCG did not lock\n");
 +	}
 +	sy_wr(tcsr, SY_TCSR_CLKREF, sy_rd(tcsr, SY_TCSR_CLKREF) | 1);
@@ -2064,36 +2086,18 @@
 +	sy_pin_ctl(pin, low);
 +}
 +
-+/* canoe-peach: bt-en is gpio 5, dev-sol is gpio 205. Pin 16 is 0x0f110000,
-+ * so gpio 5 is 0x0f105000 and gpio 205 is one page after host-sol. */
-+static vm_offset_t sy_bt_gpio, sy_dev_sol;
++/* canoe-peach: dev-sol is gpio 205. BT_EN is pmh0104 gpio 5, not TLMM gpio 5. */
++static vm_offset_t sy_dev_sol;
 +
 +static void
 +sy_pins_bt_devsol(void)
 +{
-+	if (!sy_bt_gpio)
-+		sy_bt_gpio = ml_io_map(0x0f105000UL, 0x1000);
 +	if (!sy_dev_sol)
 +		sy_dev_sol = ml_io_map(0x0f1cd000UL, 0x1000);
-+	if (sy_bt_gpio) {
-+		uint32_t old = *(volatile uint32_t *)sy_bt_gpio;
-+		uint32_t value = (old & ~(0x3ffu | (1u << 12))) |
-+		    (CTL_WLAN_EN_ACTIVE & 0x3ffu);
-+
-+		if (old & (1u << 11))
-+			value |= (1u << 12);
-+		*(volatile uint32_t *)(sy_bt_gpio + 4) = IO_HIGH;
-+		*(volatile uint32_t *)sy_bt_gpio = value;
-+		printf("PANDORA WLAN: bt-en gpio 5 ctl %#x level %#x\n",
-+		    *(volatile uint32_t *)sy_bt_gpio,
-+		    *(volatile uint32_t *)(sy_bt_gpio + 4));
-+	} else {
-+		printf("PANDORA WLAN: bt-en gpio 5 map failed\n");
-+	}
 +	if (sy_dev_sol) {
 +		uint32_t old = *(volatile uint32_t *)sy_dev_sol;
 +		uint32_t value = (old & ~(0x3ffu | (1u << 12))) |
-+		    (CTL_IN_PULL_UP & 0x3ffu);
++		    (CTL_IN_PULL_DOWN & 0x3ffu);
 +
 +		if (old & (1u << 11))
 +			value |= (1u << 12);
@@ -3299,6 +3303,22 @@
 +	sy_log_sync();
 +}
 +
++static uint32_t sy_mhi_seq_state = 0x13579bdfu;
++
++static uint32_t
++sy_mhi_seq(void)
++{
++	uint64_t t;
++	uint32_t s;
++
++	__asm__ volatile("mrs %0, cntpct_el0" : "=r"(t));
++	sy_mhi_seq_state = sy_mhi_seq_state * 1664525u + 1013904223u + (uint32_t)t;
++	s = sy_mhi_seq_state & 0x3fffffffu;
++	if (s == 0)
++		s = 1;
++	return s;
++}
++
 +static void
 +sy_rddm_arm(void)
 +{
@@ -3327,7 +3347,7 @@
 +	sy_wr(sy_bar_va, sy_bhie_off + 0x60, (uint32_t)(SY_RDDM_IOVA + SY_RDDM_SIZE));
 +	sy_wr(sy_bar_va, sy_bhie_off + 0x64, 0);
 +	sy_wr(sy_bar_va, sy_bhie_off + 0x68, SY_RDDM_VECB);
-+	sy_wr(sy_bar_va, sy_bhie_off + 0x70, 0x2345u);
++	sy_wr(sy_bar_va, sy_bhie_off + 0x70, sy_mhi_seq());
 +	__asm__ volatile("dsb sy" ::: "memory");
 +	sy_rddm_armed = 1;
 +	printf("PANDORA WLAN: RDDM armed: rxvec %#x/%#x size %#x db %#x\n",
@@ -3522,7 +3542,7 @@
 +		uint32_t rp = sy_rd(dbi, 0x04);
 +		uint32_t bdf = sy_rd(parf, 0x4a0);
 +
-+		sy_wr(dbi, 0x04, rp | 0x6);		/* MEM | MASTER */
++		sy_wr(dbi, 0x04, rp | 0x7);		/* IO | MEM | MASTER, phone command 0x0007 */
 +		sy_wr(parf, 0x4a0, bdf & ~1u);		/* NS BDF halt off (vendor default) */
 +		printf("PANDORA WLAN: BHI: root port cmd %#x -> %#x; parf 0x4a0 %#x -> %#x; "
 +		    "0x1a8 %#x 0x174 %#x\n", rp, sy_rd(dbi, 0x04), bdf, sy_rd(parf, 0x4a0),
@@ -3637,8 +3657,12 @@
 +		}
 +		}
 +	}
-+	sy_wr(sy_bar_va, bhio + 0x18, 0x1234567);
-+	printf("PANDORA WLAN: BHI: doorbell rung seq 0x1234567, polling\n");
++	{
++		uint32_t seq = sy_mhi_seq();
++
++		sy_wr(sy_bar_va, bhio + 0x18, seq);
++		printf("PANDORA WLAN: BHI: doorbell rung seq %#x, polling\n", seq);
++	}
 +	sy_log_sync();
 +	/* 0xffffffff means "the MHI block did not answer this read yet" (the boot loader
 +	 * is starting), not an error status: sheng's MhiBoot.c treats it that way. Also poll
@@ -3842,7 +3866,8 @@
 + * and bus 1's is FEATURES+8; bus 1's owner table is 0x0c43b000, indexed from
 + * that bus's first APID. Map one page of the chosen APID's observer channel.
 + * Mapping the whole observer region left the later 512 KiB allocation with
-+ * nowhere to go. Level 0 is bit 7 of 0x44 on an LV pin and bit 0 on the others. */
++ * nowhere to go. Level 1 is bit 7 of 0x44 on an LV pin (subtype 0x10) and bit 0
++ * on the others. vin-1 is 0x41=1, no pull is 0x42=5, strength high is 0x45=1. */
 +static vm_offset_t sy_bt_core, sy_bt_map, sy_bt_obs, sy_bt_wr, sy_bt_own0, sy_bt_own1;
 +static uint32_t sy_bt_obs_pa, sy_bt_wr_pa, sy_bt_own0_pa, sy_bt_own1_pa;
 +
@@ -3977,15 +4002,15 @@
 +}
 +
 +static void
-+sy_bt_en_low(void)
++sy_bt_en_high(void)
 +{
 +	const uint16_t ppid = 0x098cu;
 +	uint32_t ver, bus0, bus1, i, span;
 +	uint16_t apid = 0xffffu;
 +	unsigned owner = 8, bus = 0, sid9 = 0;
 +	uint32_t first = 0;
-+	uint8_t sub = 0, mode = 0, src = 0, en = 0;
-+	int w0, w1, w2;
++	uint8_t sub = 0, mode = 0, src = 0, en = 0, vin = 0, pull = 0, drv = 0, level;
++	int w0, w1, w2, w3, w4, w5;
 +
 +	if (!sy_bt_core) {
 +		sy_bt_core = ml_io_map_unmappable(0x0c400000u, 0x1000, VM_WIMG_IO);
@@ -4043,16 +4068,22 @@
 +		sy_log_sync();
 +		return;
 +	}
-+	w0 = sy_bt_write(apid, 0x44, 0x00);
++	level = (sub == 0x10) ? 0x80 : 0x01;
++	w3 = sy_bt_write(apid, 0x41, 0x01);
++	w4 = sy_bt_write(apid, 0x42, 0x05);
++	w5 = sy_bt_write(apid, 0x45, 0x01);
++	w0 = sy_bt_write(apid, 0x44, level);
 +	w1 = sy_bt_write(apid, 0x40, 0x01);
 +	w2 = sy_bt_write(apid, 0x46, 0x80);
 +	if (sy_bt_read(apid, 0x40, &mode) || sy_bt_read(apid, 0x44, &src) ||
-+	    sy_bt_read(apid, 0x46, &en)) {
-+		printf("PANDORA WLAN: BT_EN write %d %d %d, readback failed\n", w0, w1, w2);
++	    sy_bt_read(apid, 0x46, &en) || sy_bt_read(apid, 0x41, &vin) ||
++	    sy_bt_read(apid, 0x42, &pull) || sy_bt_read(apid, 0x45, &drv)) {
++		printf("PANDORA WLAN: BT_EN write %d %d %d %d %d %d, readback failed\n",
++		    w0, w1, w2, w3, w4, w5);
 +		return;
 +	}
-+	printf("PANDORA WLAN: BT_EN low write %d %d %d mode %#x src %#x en %#x\n",
-+	    w0, w1, w2, mode, src, en);
++	printf("PANDORA WLAN: BT_EN high write %d %d %d %d %d %d mode %#x src %#x en %#x vin %#x pull %#x drv %#x\n",
++	    w0, w1, w2, w3, w4, w5, mode, src, en, vin, pull, drv);
 +	sy_log_sync();
 +}
 +
@@ -4232,7 +4263,7 @@
 +	sy_wr(sy_bar_va, sy_bhie_off + 0x2c, (uint32_t)(iova + SY_FW_BUF - 0x1000));
 +	sy_wr(sy_bar_va, sy_bhie_off + 0x30, 0);
 +	sy_wr(sy_bar_va, sy_bhie_off + 0x34, (n - 1) * 16);
-+	sy_wr(sy_bar_va, sy_bhie_off + 0x3c, 0x1234u);		/* sequence only (bits 29:0) */
++	sy_wr(sy_bar_va, sy_bhie_off + 0x3c, sy_mhi_seq());	/* bits 29:0, phone uses a fresh value */
 +	__asm__ volatile("dsb sy" ::: "memory");
 +	printf("PANDORA WLAN: BHIe: bhie %#x vec %#llx n %u segs %u size %u ee %#x addr %#x/%#x size %#x db %#x\n",
 +	    sy_bhie_off, (unsigned long long)(iova + SY_FW_BUF - 0x1000), n, n - 1, (n - 1) * 16,
@@ -4359,34 +4390,32 @@
 +}
 +
 +/* ---- M5b-1: MHI mission-mode contexts and channels ------------------------------
-+ * Channel and event layout from mainline ath12k mhi.c v6.6
-+ * (ath12k_mhi_config_wcn7850): 128 channels, 2 event rings; the QMI/QRTR transport
-+ * is "IPCR" on channels 20 (UL) and 21 (DL), both on event ring 1; LOOPBACK uses
-+ * channels 0/1 on event ring 0. Context records are 44 (0x2c) bytes, ring elements
++ * Channel and event layout from cnss_mhi_config_no_diag (PEACH and later):
++ * host rings 32/irq 1, 256/irq 2, BW_SCALE 32/irq 1; ring 3 stays 0 (satellite).
++ * IPCR is channels 20 (UL) and 21 (DL) on event ring 1. LOOPBACK 0/1 stays
++ * DISABLED and is not STARTed. Context records are 44 (0x2c) bytes, ring elements
 + * 16 bytes. Rings and buffers live in the already mapped window at IOVA 0xaffc0000.
 + * Each ring base is aligned to its own length, as mhi_alloc_aligned_ring does
 + * (work/ref_mhi_init.c). Packed offsets fault the device when a channel starts. */
 +#define SY_MHI_CH_CTX	0x0000u
-+#define SY_MHI_EV_CTX	0x1700u
-+#define SY_MHI_CMD_CTX	0x1800u
++#define SY_MHI_EV_CTX	0x1000u	/* phone ECABAP - CCABAP */
++#define SY_MHI_CMD_CTX	0x7000u	/* phone CRCBAP - CCABAP */
 +#define SY_MHI_ER0	0x1a00u
 +#define SY_MHI_ER0_LEN	512u
 +#define SY_MHI_ER1	0x2000u
 +#define SY_MHI_ER1_LEN	4096u
++#define SY_MHI_ER2	0x1200u	/* BW_SCALE, 32 elements, irq 1 */
++#define SY_MHI_ER2_LEN	512u
 +#define SY_MHI_CMD_R	0x3000u
 +#define SY_MHI_CMD_LEN	2048u
 +#define SY_MHI_CH0_R	0x1c00u
 +#define SY_MHI_CH1_R	0x1e00u
 +#define SY_MHI_CH20_R	0x3800u
 +#define SY_MHI_CH21_R	0x3c00u
-+/* cnss2 pci.c:153-180 DIAG, 64 elements on event ring 1. A 64-element ring
-+ * is 0x400 and must be aligned to that length. 0x8000..0xc000 is the two
-+ * QMI transmit slots (SY_WLFW_TX_BASE), so channel 5 buffers start at 0xc800
-+ * and the write-combined alias grows from 16 pages to 17. */
-+#define SY_MHI_CH4_R	0xc000u
-+#define SY_MHI_CH5_R	0xc400u
-+#define SY_MHI_DL5_BUF	0xc800u
-+#define SY_MHI_DL_BUF	0x4000u
++/* Phone cnss_mhi_config_no_diag has no DIAG. 0x8000..0xc000 is the two
++ * QMI transmit slots, so IPCR DL buffers start at 0xc000 and the
++ * command context at 0x7000 stays clear of them. */
++#define SY_MHI_DL_BUF	0xc000u
 +#define SY_DMA_TO_DEV	1u
 +#define SY_DMA_FROM_DEV	2u
 +#define SY_MHI_DL_NBUF	8
@@ -4398,8 +4427,6 @@
 +	{ 1, 32, 1, SY_DMA_FROM_DEV, SY_MHI_CH1_R },
 +	{ 20, 64, 1, SY_DMA_TO_DEV, SY_MHI_CH20_R },
 +	{ 21, 64, 1, SY_DMA_FROM_DEV, SY_MHI_CH21_R },
-+	{ 4, 64, 1, SY_DMA_TO_DEV, SY_MHI_CH4_R },
-+	{ 5, 64, 1, SY_DMA_FROM_DEV, SY_MHI_CH5_R },
 +};
 +
 +/* MHISTATE = M0 in MHICTRL[15:8]. Poll MHISTATUS[15:8] up to 200 ms. */
@@ -4479,17 +4506,17 @@
 +		sy_wr(c, 0x04, d->dir);			/* chtype = direction */
 +		sy_wr(c, 0x08, d->er);			/* event ring index */
 +	}
-+	/* event contexts: ring 0 = 32 elements/irq 1, ring 1 = 256/irq 2, 1 ms */
++	/* event rings: 32/irq 1, 256/irq 2, 32/irq 1. intmod 0. ring 3 stays 0 (offload). */
 +	{
-+		static const uint32_t el[2] = { 32, 256 };
-+		static const uint32_t irq[2] = { 1, 2 };
-+		static const uint32_t rlen[2] = { SY_MHI_ER0_LEN, SY_MHI_ER1_LEN };
-+		static const uint32_t roff[2] = { SY_MHI_ER0, SY_MHI_ER1 };
++		static const uint32_t el[3] = { 32, 256, 32 };
++		static const uint32_t irq[3] = { 1, 2, 1 };
++		static const uint32_t rlen[3] = { SY_MHI_ER0_LEN, SY_MHI_ER1_LEN, SY_MHI_ER2_LEN };
++		static const uint32_t roff[3] = { SY_MHI_ER0, SY_MHI_ER1, SY_MHI_ER2 };
 +
-+		for (i = 0; i < 2; i++) {
++		for (i = 0; i < 3; i++) {
 +			rbase = pg + roff[i];
 +			c = pg_va + SY_MHI_EV_CTX + i * 0x2cu;
-+			sy_wr(c, 0x00, i ? (1u << 16) : 0);	/* intmod ms */
++			sy_wr(c, 0x00, 0);			/* intmod 0, phone cnss_mhi_events */
 +			sy_wr(c, 0x04, 1);			/* ertype valid */
 +			sy_wr(c, 0x08, irq[i]);			/* msivec */
 +			sy_wr(c, 0x0c, (uint32_t)rbase);
@@ -4520,15 +4547,15 @@
 +	sy_wr(sy_bar_va, 0x60, (uint32_t)(pg + SY_MHI_EV_CTX));
 +	sy_wr(sy_bar_va, 0x6c, (uint32_t)((pg + SY_MHI_CMD_CTX) >> 32));
 +	sy_wr(sy_bar_va, 0x68, (uint32_t)(pg + SY_MHI_CMD_CTX));
-+	/* with S1 translation the control/data windows must be the mapped IOVA range */
++	/* phone MHICTRLBASE/MHIDATABASE 0x18000000, LIMIT 0xb0000000 */
 +	sy_wr(sy_bar_va, 0x84, 0u);
-+	sy_wr(sy_bar_va, 0x80, 0u);
++	sy_wr(sy_bar_va, 0x80, 0x18000000u);
 +	sy_wr(sy_bar_va, 0x9c, 0u);
-+	sy_wr(sy_bar_va, 0x98, 0u);
++	sy_wr(sy_bar_va, 0x98, 0x18000000u);
 +	sy_wr(sy_bar_va, 0x8c, 0u);
-+	sy_wr(sy_bar_va, 0x88, 0xffffffffu);
++	sy_wr(sy_bar_va, 0x88, 0xb0000000u);
 +	sy_wr(sy_bar_va, 0xa4, 0u);
-+	sy_wr(sy_bar_va, 0xa0, 0xffffffffu);
++	sy_wr(sy_bar_va, 0xa0, 0xb0000000u);
 +	cfg = sy_rd(sy_bar_va, 0x10);
 +	cfg &= ~((0xffu << 16) | (0xffu << 24));
 +	cfg |= (4u << 16);			/* NER = 4, NHWER = 0 */
@@ -4538,25 +4565,27 @@
 +	 * ioslog_k7 left wp at the ring base and skipped the doorbell;
 +	 * the M0 poll then read MHISTATUS 0xff05, state 255. */
 +	erdb = sy_rd(sy_bar_va, 0x20) & 0xffffu;
-+	if (erdb && erdb + 16 <= 0x1000) {
++	if (erdb && erdb + 24 <= 0x1000) {
 +		uint64_t e0 = pg + SY_MHI_ER0 + SY_MHI_ER0_LEN - 16u;
 +		uint64_t e1 = pg + SY_MHI_ER1 + SY_MHI_ER1_LEN - 16u;
++		uint64_t e2 = pg + SY_MHI_ER2 + SY_MHI_ER2_LEN - 16u;
 +
 +		sy_wr(sy_bar_va, erdb, (uint32_t)e0); sy_wr(sy_bar_va, erdb + 4, (uint32_t)(e0 >> 32));
 +		sy_wr(sy_bar_va, erdb + 8, (uint32_t)e1); sy_wr(sy_bar_va, erdb + 12, (uint32_t)(e1 >> 32));
-+		printf("PANDORA WLAN: MHI ERDB %#x wp0 %#llx wp1 %#llx (songyuan_erdb=%d)\n",
-+		    erdb, (unsigned long long)e0, (unsigned long long)e1, sy_erdb_init);
++		sy_wr(sy_bar_va, erdb + 16, (uint32_t)e2); sy_wr(sy_bar_va, erdb + 20, (uint32_t)(e2 >> 32));
++		printf("PANDORA WLAN: MHI ERDB %#x wp0 %#llx wp1 %#llx wp2 %#llx (songyuan_erdb=%d)\n",
++		    erdb, (unsigned long long)e0, (unsigned long long)e1, (unsigned long long)e2, sy_erdb_init);
 +	} else {
 +		printf("PANDORA WLAN: MHI ERDB offset %#x not usable\n", erdb);
 +	}
 +	__asm__ volatile("dsb sy" ::: "memory");
-+	printf("PANDORA WLAN: MHI ctx: iova %#llx ch[%u %u %u %u %u %u] ev[%u %u] "
-+	    "er0 %#llx er1 %#llx cmd %#llx chdb %#x erdb %#x\n",
++	printf("PANDORA WLAN: MHI ctx: iova %#llx ch[%u %u %u %u] ev[%u %u %u] "
++	    "er0 %#llx er1 %#llx er2 %#llx cmd %#llx win %#x..%#x chdb %#x erdb %#x\n",
 +	    (unsigned long long)pg, sy_mhi_desc[0].num, sy_mhi_desc[1].num,
-+	    sy_mhi_desc[2].num, sy_mhi_desc[3].num, sy_mhi_desc[4].num,
-+	    sy_mhi_desc[5].num, 32u, 256u,
++	    sy_mhi_desc[2].num, sy_mhi_desc[3].num, 32u, 256u, 32u,
 +	    (unsigned long long)(pg + SY_MHI_ER0), (unsigned long long)(pg + SY_MHI_ER1),
-+	    (unsigned long long)(pg + SY_MHI_CMD_R), sy_rd(sy_bar_va, 0x18) & 0xffffu, erdb);
++	    (unsigned long long)(pg + SY_MHI_ER2), (unsigned long long)(pg + SY_MHI_CMD_R),
++	    0x18000000u, 0xb0000000u, sy_rd(sy_bar_va, 0x18) & 0xffffu, erdb);
 +	/* Linux mhi_ready_state_transition() writes M0 here, before
 +	 * mhi_download_amss_image(). ioslog_k6 left MHICTRL at 0; 50 ms after
 +	 * EXECENV became AMSS the device raised SYS_ERR and EXECENV 3 (RDDM). */
@@ -4598,9 +4627,9 @@
 +		uint32_t ring = d->ring;
 +		uint64_t wp, bbase;
 +
-+		if (d->num != 21 && d->num != 5)
-+			continue;			/* IPCR DL and DIAG DL; not LOOPBACK ch 1 */
-+		bbase = (d->num == 21) ? (pg + SY_MHI_DL_BUF) : (pg + SY_MHI_DL5_BUF);
++		if (d->num != 21)
++			continue;			/* IPCR DL only; phone does not start DIAG or LOOPBACK */
++		bbase = pg + SY_MHI_DL_BUF;
 +		for (n = 0; n < SY_MHI_DL_NBUF; n++) {
 +			buf = bbase + ((uint64_t)n << 11);
 +			tre = pg_va + ring + (n << 4);
@@ -4623,7 +4652,6 @@
 +	}
 +	sy_mhi_dl_posted = SY_MHI_DL_NBUF;
 +	sy_mhi_dl_hi = SY_MHI_DL_NBUF;
-+	sy_mhi_dl5_hi = SY_MHI_DL_NBUF;
 +	__asm__ volatile("dsb sy" ::: "memory");
 +	sy_log_sync();
 +}
@@ -4637,12 +4665,12 @@
 + * (mhi_recycle_ev_ring_element). After a batch the host rings ERDB with that wp.
 + * A transfer event's ptr names the TRE in the channel ring, not the data buffer;
 + * the buffer address is inside that TRE. */
-+static uint32_t sy_mhi_hi[2];	/* host element index per event ring */
++static uint32_t sy_mhi_hi[3];	/* host element index per event ring */
 +/* Published event-ring wp. Starts at len-16 (sy_mhi_init) and advances one
 + * element per consumed event, wrapping to 0. Linux mhi_recycle_ev_ring_element
 + * (ref_mhi_main.c:557-563). Publishing wp == the device rp leaves no slot. */
-+static uint32_t sy_mhi_wp_off[2] = {
-+	SY_MHI_ER0_LEN - 16u, SY_MHI_ER1_LEN - 16u
++static uint32_t sy_mhi_wp_off[3] = {
++	SY_MHI_ER0_LEN - 16u, SY_MHI_ER1_LEN - 16u, SY_MHI_ER2_LEN - 16u
 +};
 +/* Command ring cursor. sy_mhi_init leaves the command wp at the ring base and
 + * is called once, so this starts at 0. MHI_CMD_START_CHAN is 0x12
@@ -4658,13 +4686,13 @@
 +static void
 +sy_mhi_ev_walk(unsigned idx, unsigned *shown)
 +{
-+	static const uint32_t roff[2] = { SY_MHI_ER0, SY_MHI_ER1 };
-+	static const uint32_t rlen[2] = { SY_MHI_ER0_LEN, SY_MHI_ER1_LEN };
++	static const uint32_t roff[3] = { SY_MHI_ER0, SY_MHI_ER1, SY_MHI_ER2 };
++	static const uint32_t rlen[3] = { SY_MHI_ER0_LEN, SY_MHI_ER1_LEN, SY_MHI_ER2_LEN };
 +	vm_offset_t evc;
 +	uint64_t pg, base;
 +	uint32_t dev, hi, erdb, n;
 +
-+	if (idx > 1)
++	if (idx > 2)
 +		return;
 +	pg = SY_IOVA_MAP + 0x7C0000;
 +	base = pg + roff[idx];
@@ -4713,7 +4741,7 @@
 +			uint64_t repost = 0;
 +			uint32_t repost_ring = 0, repost_els = 0, repost_ch = 0;
 +
-+			if (*shown < 24 && ch != 5)
++			if (*shown < 24)
 +				printf("PANDORA WLAN: MHI xfer ev: ch %u code %u len %u tre %#llx\n",
 +				    ch, code, len, (unsigned long long)ptr);
 +			if ((code == 1 || code == 2) && ch < 128) {
@@ -4755,7 +4783,7 @@
 +							    sy_rd(va, 0), sy_rd(va, 16), sy_rd(va, 4), sy_rd(va, 8),
 +							    sy_rd(va, 20), sy_rd(va, 24), q[7], q[8], q[9], q[10]);
 +					}
-+					if (ch == 21 || ch == 5) {
++					if (ch == 21) {
 +						repost = buf;
 +						repost_ring = d->ring;
 +						repost_els = d->els;
@@ -4765,7 +4793,7 @@
 +				}
 +			}
 +			if (repost && repost_els) {
-+				uint32_t *hip = (repost_ch == 5) ? &sy_mhi_dl5_hi : &sy_mhi_dl_hi;
++				uint32_t *hip = &sy_mhi_dl_hi;
 +				uint32_t at = *hip % repost_els;
 +				vm_offset_t nt = sy_sbl_va + 0x7C0000 + repost_ring + (at << 4);
 +
@@ -4777,15 +4805,8 @@
 +				    (unsigned)PAGE_SIZE, TRUE);
 +				*hip = (at + 1u) % repost_els;
 +				sy_mhi_ctx_publish(repost_ch, repost_ring, *hip);
-+				if (repost_ch == 5) {
-+					static int diag_once;
-+					if (!diag_once) {
-+						diag_once = 1;
-+						printf("PANDORA WLAN: MHI diag ch 5 first rx %u B\n", len);
-+					}
-+				}
 +			}
-+			if (*shown < 24 && ch != 5)
++			if (*shown < 24)
 +				(*shown)++;
 +		} else if (*shown < 24) {
 +			if (type == 0x20) {	/* state change */
@@ -4825,7 +4846,7 @@
 +		__asm__ volatile("dsb sy" ::: "memory");
 +	}
 +	flush_dcache64(sy_pa(evc), (unsigned)PAGE_SIZE, TRUE);
-+	if (n && erdb && erdb + 16 <= 0x1000) {
++	if (n && erdb && erdb + 24 <= 0x1000) {
 +		uint64_t wp = base + sy_mhi_wp_off[idx];
 +
 +		sy_wr(sy_bar_va, erdb + 8 * idx, (uint32_t)wp);
@@ -4857,8 +4878,8 @@
 +		return;
 +	pg_va = sy_sbl_va + 0x7C0000;
 +	pg = SY_IOVA_MAP + 0x7C0000;
-+	if (chan == 21 || chan == 5) {
-+		uint64_t bbase = (chan == 21) ? (pg + SY_MHI_DL_BUF) : (pg + SY_MHI_DL5_BUF);
++	if (chan == 21) {
++		uint64_t bbase = pg + SY_MHI_DL_BUF;
 +		for (n = 0; n < SY_MHI_DL_NBUF; n++) {
 +			buf = bbase + ((uint64_t)n << 11);
 +			tre = pg_va + d->ring + (n << 4);
@@ -4967,6 +4988,7 @@
 +
 +		sy_mhi_ev_walk(0, &shown);
 +		sy_mhi_ev_walk(1, &shown);
++		sy_mhi_ev_walk(2, &shown);
 +		if (((st >> 8) & 0xffu) == 255)
 +			break;
 +		if (sy_mhi_cmd_code < 0)
@@ -4989,8 +5011,8 @@
 + * ioslog_k13/k14/k15/k17/k18 all show the first START (ch 20) returning code 1 and every
 + * later distinct channel dying with 0xff05 after ~24 ms and no completion event, while a
 + * repeated START of the already-started ch 20 succeeds (k17) because it does not re-arm.
-+ * songyuan_probe0=1 adds channel 0 (LOOPBACK UL, 32 elements, event ring 1) as a control
-+ * that shares only the event ring and the MHI state with 20/21. */
++ * songyuan_probe0 is parsed and ignored. The phone LOOPBACK doorbell is not an IOVA,
++ * so channels 0 and 1 stay DISABLED and are not STARTed. */
 +static int
 +sy_mhi_ipcr_start(void)
 +{
@@ -4998,11 +5020,8 @@
 +	unsigned n = 0, i;
 +
 +	chans[n++] = 20;
-+	if (sy_probe0)
-+		chans[n++] = 0;
 +	chans[n++] = 21;
-+	chans[n++] = 4;
-+	chans[n++] = 5;
++	(void)sy_probe0;	/* phone LOOPBACK is configured and not STARTed */
 +
 +	for (i = 0; i < n; i++)
 +		sy_mhi_arm_chan(chans[i]);
@@ -5070,6 +5089,7 @@
 +	for (k = 0; k < 5000; k++) {
 +		sy_mhi_ev_walk(0, &shown);
 +		sy_mhi_ev_walk(1, &shown);
++		sy_mhi_ev_walk(2, &shown);
 +		/* After SYSERR the device is in RDDM. Do not post another transfer. */
 +		if ((((sy_rd(sy_bar_va, 0x48) >> 8) & 0xffu) != 255u))
 +			sy_wlfw_pump();
@@ -6488,8 +6508,11 @@
 +		} else if (msgid == SY_QMI_WLFW_FW_MEM_READY_IND) {
 +			printf("PANDORA WLAN: WLFW fw_mem_ready: board data queued\n");
 +			sy_wlfw_dl_pending = 1;
-+		} else if (msgid == SY_QMI_WLFW_FW_READY_IND ||
-+		    msgid == SY_QMI_WLFW_FW_INIT_DONE_IND) {
++		} else if (msgid == SY_QMI_WLFW_FW_INIT_DONE_IND) {
++			printf("PANDORA WLAN: WLFW FW READY msg %#x (state %u)\n",
++			    msgid, sy_wlfw_state);
++			sy_wlfw_state = 3;
++		} else if (msgid == SY_QMI_WLFW_FW_READY_IND) {
 +			printf("PANDORA WLAN: WLFW FW READY msg %#x (state %u)\n",
 +			    msgid, sy_wlfw_state);
 +			sy_wlfw_state = 3;
@@ -6944,6 +6967,7 @@
 +
 +		sy_mhi_ev_walk(0, &shown);
 +		sy_mhi_ev_walk(1, &shown);
++		sy_mhi_ev_walk(2, &shown);
 +		if (msgid == SY_QMI_WLFW_BDF_DOWNLOAD_REQ) {
 +			sy_wlfw_bhi_sample(i, i == 0);
 +			sy_wlfw_ch21_sample(i, i == 0);
@@ -28366,7 +28390,7 @@
 +	}
 +
 +	sy_platform_reset();		/* clear the state a crashed/previous boot left */
-+	sy_bt_en_low();			/* cnss probe: Peach BT_EN output 0 */
++	sy_bt_en_high();		/* pmh0104 gpio5: out high, vin-1, no pull */
 +	if (tlmm_sol) {
 +		sy_pin_level(PIN_HOST_SOL, 0);
 +		sy_pin_ctl(PIN_HOST_SOL, CTL_SOL_DEFAULT);
@@ -30032,6 +30056,7 @@
 +		return;
 +	sy_mhi_ev_walk(0, &shown);
 +	sy_mhi_ev_walk(1, &shown);
++	sy_mhi_ev_walk(2, &shown);
 +	sy_wlfw_pump();
 +}
 +
@@ -30611,11 +30636,12 @@
 +	sy_wlfw_busy = 0;
 +	sy_wlfw_ul_wp = 0;
 +	sy_mhi_dl_hi = 0;
-+	sy_mhi_dl5_hi = 0;
 +	sy_mhi_hi[0] = 0;
 +	sy_mhi_hi[1] = 0;
++	sy_mhi_hi[2] = 0;
 +	sy_mhi_wp_off[0] = SY_MHI_ER0_LEN - 16u;
 +	sy_mhi_wp_off[1] = SY_MHI_ER1_LEN - 16u;
++	sy_mhi_wp_off[2] = SY_MHI_ER2_LEN - 16u;
 +	sy_mhi_cmd_hi = 0;
 +	sy_mhi_cmd_wait_ch = 0xffffffffu;
 +	sy_link_up = 0;
@@ -31019,6 +31045,7 @@
 +			return;
 +		printf("PANDORA WLAN: D1: WLAN calibration mode 7 requested\n");
 +		sy_log_sync();
++		sy_supplies_unvote();
 +		for (i = 0; i < 1200u && !sy_wlfw_cal_done; i++) {
 +			uint32_t st = sy_rd(sy_bar_va, 0x48);
 +
@@ -31053,6 +31080,7 @@
 +
 +	printf("PANDORA WLAN: D1: mission WLFW pass\n");
 +	sy_log_sync();
++	sy_supplies_unvote();
 +	sy_q6_state_byte("before-mission-mode");
 +	/* 2. MAC, INI, then WLAN_CFG, then mode 7 and mode 4, then mode 0.
 +	 * CFG first (k93 order): once WLAN_MODE moves the firmware into
@@ -31233,6 +31261,7 @@
 +	/* cnss_ipa_wlan_shared_smmu_supported: android_live.dtb has
 +	 * qcom,ipa-smmu-wlan-cb and the node ends without iommu-group.
 +	 * dmesg_wifi_cycle 1641 is 3.4 ms before htc_wait_target. */
++	printf("PANDORA WLAN: Not supported on type 0\n");
 +	printf("PANDORA WLAN: Unable to get ipa iommu group phandle\n");
 +	/* 4. HTC READY (htc.c:485-549): the firmware writes it into a CE2 buffer */
 +	for (i = 0; i < 200u && !sy_htc_ready; i++) {
@@ -31336,6 +31365,10 @@
 +		sy_wmi_ready_hwdiag();
 +	}
 +	if (sy_wmi_ready) {
++	/* android_wifi_boot_dmesg.txt line 93. No IPA uc instance here, so
++	 * the partition base is not written. */
++	printf("PANDORA WLAN: cdp_ipa_set_uc_tx_partition_base invalid instance\n");
++	sy_log_sync();
 +	/* IPA doorbell. ipc_cnss.log:519-524 maps at 15.108523, ready is
 +	 * 15.148280. Second iova goes to REO dest index 3 HP address, the
 +	 * write in dp_ipa_set_doorbell_paddr after the two maps. Attribute
@@ -33669,12 +33702,12 @@
 + * WCN7850's 0x00a44b58 / 0x00a384e4 block bases are a different chip and are
 + * not used.
 + *
-+ * Host depths below are the counts that fit in the existing 2 MiB CE window
-+ * (0x10000..0x80000 is otherwise empty).  ath12k's DP_TCL_DATA_RING_SIZE is
-+ * 512 and DP_REO_DST_RING_SIZE is 2048 (dp.h:160-161); REO is kept at 512 so
-+ * the ring stays inside that hole.  RX buffers are 32, not the phone driver's
-+ * runtime wlan_cfg count: that count is filled after boot and is not a static
-+ * in the module.  Each buffer is DP_RX_BUFFER_SIZE 2048 (dp.h:181).
++ * Ring counts are this phone's WCNSS_qcom_cfg.ini: dp_tx_ring_size 5120,
++ * dp_reo_dst_ring 6144, dp_tx_compl_ring_size 8192, dp_rxdma_buf_ring 4096.
++ * They sit in the 16 MiB before firmware segment 0 at 0x19000000. The 2 MiB
++ * CE window cannot hold them. Each buffer is 2048 bytes (dp.h:181).
++ * The ini also asks for 4 TCL rings, 4 completion rings and reo map 0x3f.
++ * This table has one R0/R2 pair per type, so the extra rings are not programmed.
 + *
 + * RX_RING_SELECTION_CFG is not sent.  ath12k's wcn7850 filter carries
 + * hal_rx_desc_wcn7850 offsets (dp_rx.c:3976-3983).  This module's RX TLV
@@ -33698,11 +33731,11 @@
 +#define SY_E_IDLE_DEV		0x00a34d3cu
 +#define SY_E_IDLE_R2		0x00a370b8u
 +#define SY_E_IDLE_ID		120u
-+#define SY_E_N_TCL		512u
-+#define SY_E_N_REO		512u
-+#define SY_E_N_WBM		64u
++#define SY_E_N_TCL		5120u
++#define SY_E_N_REO		6144u
++#define SY_E_N_WBM		8192u
 +#define SY_E_N_IDLE		32u
-+#define SY_E_N_RX		32u
++#define SY_E_N_RX		4096u
 +#define SY_E_DESC32		32u
 +#define SY_E_DESC8		8u
 +#define SY_E_LINK_SZ		128u	/* hal.h HAL_LINK_DESC_SIZE */
@@ -33732,6 +33765,19 @@
 +_Static_assert(SY_E_TXMON_N >= 16u && SY_E_TXMON_N <= 8192u, "txmon range");
 +_Static_assert(SY_E_TXMON_D0 == (0x0bu | (1u << 8) | (9u << 16) | (1u << 24)), "txmon d0");
 +_Static_assert(SY_E_TXMON_D3 == ((4096u * 4u) | (4u << 16) | 0x02000000u), "txmon d3");
++#define SY_DP_IOVA		SY_MEM_IOVA
++#define SY_DP_OFF_TCL		0x00000000u
++#define SY_DP_OFF_REO		0x00028000u
++#define SY_DP_OFF_WBM		0x00058000u
++#define SY_DP_OFF_RXRING	0x00098000u
++#define SY_DP_OFF_RXHP		0x000a0000u
++#define SY_DP_OFF_RXBUF		0x000a1000u
++_Static_assert(SY_E_N_TCL * 32u == SY_DP_OFF_REO, "tcl bytes");
++_Static_assert(SY_DP_OFF_REO + SY_E_N_REO * 32u == SY_DP_OFF_WBM, "reo bytes");
++_Static_assert(SY_DP_OFF_WBM + SY_E_N_WBM * 32u == SY_DP_OFF_RXRING, "wbm bytes");
++_Static_assert(SY_DP_OFF_RXRING + SY_E_N_RX * 8u == SY_DP_OFF_RXHP, "rx ring");
++_Static_assert(SY_DP_OFF_RXBUF + SY_E_N_RX * 2048u == 0x008a1000u, "rx buf end");
++_Static_assert(SY_DP_IOVA + 0x008a1000u < 0x19000000ul, "below fw seg0");
 +_Static_assert(SY_IOVA_BASE + 0x7FE000u == 0xafffe000ul, "msi sink");
 +#define SY_E_HTT_SRING		0x0bu	/* dp.h HTT_H2T_MSG_TYPE_SRING_SETUP */
 +#define SY_E_SW_TO_SW		2u	/* dp.h HTT_SW_TO_SW_RING; ko stores 2<<24 */
@@ -33746,16 +33792,15 @@
 +
 +static void
 +sy_e_srng(uint32_t dev, uint32_t dev_r2, uint32_t ring_id, uint32_t entries,
-+    uint32_t desc_sz, uint32_t off, unsigned dst)
++    uint32_t desc_sz, void *mem, uint64_t base, unsigned dst)
 +{
-+	uint64_t base = SY_CE_IOVA + off;
 +	uint64_t rdp = SY_CE_IOVA + SY_CE_OFF_RDP + 4u * ring_id;
 +	uint32_t dw = desc_sz >> 2;
 +	uint32_t ring_dw = dw * entries;
 +	uint32_t v;
 +
-+	memset((void *)(sy_ce_va + off), 0, desc_sz * entries);
-+	flush_dcache64(sy_pa(sy_ce_va + off), desc_sz * entries, TRUE);
++	memset(mem, 0, desc_sz * entries);
++	flush_dcache64(sy_pa((vm_offset_t)mem), desc_sz * entries, TRUE);
 +	__asm__ volatile("dsb sy" ::: "memory");
 +	sy_ce_wr(dev + 0x00u, (uint32_t)base);
 +	sy_ce_wr(dev + 0x04u, (uint32_t)((base >> 32) & 0xffull) | (ring_dw << 8));
@@ -33822,7 +33867,7 @@
 +		memcpy((void *)(sy_ce_va + SY_E_OFF_TXBUF), frame, len);
 +	flush_dcache64(sy_pa(sy_ce_va + SY_E_OFF_TXBUF), len, TRUE);
 +	iova = SY_CE_IOVA + SY_E_OFF_TXBUF;
-+	d = (uint32_t *)(sy_ce_va + SY_E_OFF_TCL) + sy_e_tcl_hp;
++	d = (uint32_t *)(sy_mem_va + SY_DP_OFF_TCL) + sy_e_tcl_hp;
 +	memset(d, 0, SY_E_DESC32);
 +	sy_e_bufaddr(d, iova, SY_E_RBM_SW0, 0);
 +	d[2] = 0;				/* desc type buffer, bank 0 */
@@ -33847,20 +33892,20 @@
 +
 +	if (sy_e_ran)
 +		return;
-+	if (!sy_ce_va || !sy_htc_htt_ok) {
++	if (!sy_ce_va || !sy_mem_va || !sy_htc_htt_ok) {
 +		printf("PANDORA WLAN: E: CE or HTT not up\n");
 +		sy_log_sync();
 +		return;
 +	}
 +	sy_e_ran = 1;
 +	sy_e_srng(SY_E_TCL_DEV, SY_E_TCL_R2, SY_E_TCL_ID, SY_E_N_TCL, SY_E_DESC32,
-+	    SY_E_OFF_TCL, 0);
++	    (void *)(sy_mem_va + SY_DP_OFF_TCL), SY_DP_IOVA + SY_DP_OFF_TCL, 0);
 +	sy_e_srng(SY_E_REO_DEV, SY_E_REO_R2, SY_E_REO_ID, SY_E_N_REO, SY_E_DESC32,
-+	    SY_E_OFF_REO, 1);
++	    (void *)(sy_mem_va + SY_DP_OFF_REO), SY_DP_IOVA + SY_DP_OFF_REO, 1);
 +	sy_e_srng(SY_E_WBM_DEV, SY_E_WBM_R2, SY_E_WBM_ID, SY_E_N_WBM, SY_E_DESC32,
-+	    SY_E_OFF_WBM, 1);
++	    (void *)(sy_mem_va + SY_DP_OFF_WBM), SY_DP_IOVA + SY_DP_OFF_WBM, 1);
 +	sy_e_srng(SY_E_IDLE_DEV, SY_E_IDLE_R2, SY_E_IDLE_ID, SY_E_N_IDLE, SY_E_DESC8,
-+	    SY_E_OFF_IDLE, 0);
++	    (void *)(sy_ce_va + SY_E_OFF_IDLE), SY_CE_IOVA + SY_E_OFF_IDLE, 0);
 +
 +	n = SY_E_N_IDLE - 1u;
 +	for (i = 0; i < n; i++) {
@@ -33879,24 +33924,24 @@
 +
 +	n = SY_E_N_RX - 1u;
 +	for (i = 0; i < n; i++) {
-+		uint32_t *e = (uint32_t *)(sy_ce_va + SY_E_OFF_RXRING) + i * 2u;
++		uint32_t *e = (uint32_t *)(sy_mem_va + SY_DP_OFF_RXRING) + i * 2u;
 +
-+		memset((void *)(sy_ce_va + SY_E_OFF_RXBUF + i * SY_E_RX_BUF), 0, 64);
-+		sy_e_bufaddr(e, SY_CE_IOVA + SY_E_OFF_RXBUF + i * SY_E_RX_BUF,
++		memset((void *)(sy_mem_va + SY_DP_OFF_RXBUF + i * SY_E_RX_BUF), 0, 64);
++		sy_e_bufaddr(e, SY_DP_IOVA + SY_DP_OFF_RXBUF + i * SY_E_RX_BUF,
 +		    SY_E_RBM_SW0, i);
 +	}
-+	flush_dcache64(sy_pa(sy_ce_va + SY_E_OFF_RXBUF),
++	flush_dcache64(sy_pa(sy_mem_va + SY_DP_OFF_RXBUF),
 +	    (SY_E_N_RX - 1u) * SY_E_RX_BUF, TRUE);
-+	hp = (uint32_t *)(sy_ce_va + SY_E_OFF_RXHP);
++	hp = (uint32_t *)(sy_mem_va + SY_DP_OFF_RXHP);
 +	hp[0] = n * 2u;
 +	hp[1] = 0;
 +	sy_e_rx_hp = hp[0];
-+	flush_dcache64(sy_pa(sy_ce_va + SY_E_OFF_RXRING), SY_E_N_RX * SY_E_DESC8, TRUE);
-+	flush_dcache64(sy_pa(sy_ce_va + SY_E_OFF_RXHP), 8, TRUE);
++	flush_dcache64(sy_pa(sy_mem_va + SY_DP_OFF_RXRING), SY_E_N_RX * SY_E_DESC8, TRUE);
++	flush_dcache64(sy_pa(sy_mem_va + SY_DP_OFF_RXHP), 8, TRUE);
 +	__asm__ volatile("dsb sy" ::: "memory");
 +
-+	ring = SY_CE_IOVA + SY_E_OFF_RXRING;
-+	php = SY_CE_IOVA + SY_E_OFF_RXHP;
++	ring = SY_DP_IOVA + SY_DP_OFF_RXRING;
++	php = SY_DP_IOVA + SY_DP_OFF_RXHP;
 +	ptp = php + 4u;
 +	memset(msg, 0, sizeof(msg));
 +	/* pdev 0, HTT ring 5, type SW_TO_SW.  Matches htt_srng_setup for id 0xb8. */
@@ -34053,7 +34098,7 @@
 +static unsigned sy_f_scan_said;
 +static uint32_t sy_f_assoc_result;
 +static uint32_t sy_f_reo_tp;
-+static uint8_t sy_f_rx_free[SY_E_N_RX];
++static uint16_t sy_f_rx_free[SY_E_N_RX];
 +static unsigned sy_f_rx_nfree;
 +static unsigned sy_f_rx_said;
 +static unsigned sy_f_rx_skip_said;
@@ -34558,19 +34603,22 @@
 +	if (cookie >= SY_E_N_RX || sy_f_rx_nfree >= SY_E_N_RX)
 +		return;
 +	for (i = 0; i < sy_f_rx_nfree; i++)
-+		if (sy_f_rx_free[i] == (uint8_t)cookie)
++		if (sy_f_rx_free[i] == (uint16_t)cookie)
 +			return;
-+	sy_f_rx_free[sy_f_rx_nfree++] = (uint8_t)cookie;
++	sy_f_rx_free[sy_f_rx_nfree++] = (uint16_t)cookie;
 +}
 +
 +static void
 +sy_f_rx_refill(void)
 +{
-+	volatile uint32_t *sh = (volatile uint32_t *)(sy_ce_wc + SY_E_OFF_RXHP);
++	volatile uint32_t *sh = (volatile uint32_t *)(sy_mem_va + SY_DP_OFF_RXHP);
 +	uint32_t ring_dw = 2u * SY_E_N_RX;
 +
 +	while (sy_f_rx_nfree) {
-+		uint32_t fw = sh[1] & (ring_dw - 1u);
++		uint32_t fw;
++
++		flush_dcache64(sy_pa(sy_mem_va + SY_DP_OFF_RXHP), 8, TRUE);
++		fw = sh[1] % ring_dw;
 +		uint32_t next = (sy_e_rx_hp + 2u) % ring_dw;
 +		uint32_t cookie;
 +		uint32_t *e;
@@ -34578,14 +34626,15 @@
 +		if (next == fw)
 +			return;
 +		cookie = sy_f_rx_free[--sy_f_rx_nfree];
-+		e = (uint32_t *)(sy_ce_va + SY_E_OFF_RXRING) + sy_e_rx_hp;
++		e = (uint32_t *)(sy_mem_va + SY_DP_OFF_RXRING) + sy_e_rx_hp;
 +		sy_e_bufaddr(e,
-+		    SY_CE_IOVA + SY_E_OFF_RXBUF + (uint64_t)cookie * SY_E_RX_BUF,
++		    SY_DP_IOVA + SY_DP_OFF_RXBUF + (uint64_t)cookie * SY_E_RX_BUF,
 +		    SY_E_RBM_SW0, cookie);
 +		flush_dcache64(sy_pa((vm_offset_t)e), SY_E_DESC8, TRUE);
 +		__asm__ volatile("dsb sy" ::: "memory");
 +		sy_e_rx_hp = next;
 +		sh[0] = next;
++		flush_dcache64(sy_pa(sy_mem_va + SY_DP_OFF_RXHP), 8, TRUE);
 +		__asm__ volatile("dsb sy" ::: "memory");
 +	}
 +}
@@ -34594,7 +34643,7 @@
 +sy_f_rx(void)
 +{
 +	uint32_t ring_dw = (SY_E_DESC32 / 4u) * SY_E_N_REO;
-+	uint32_t hp = sy_ce_rdp(SY_E_REO_ID) & (ring_dw - 1u);
++	uint32_t hp = sy_ce_rdp(SY_E_REO_ID) % ring_dw;
 +	unsigned n = 0;
 +
 +	if ((hp & 7u) || (sy_f_reo_tp & 7u) || sy_f_reo_tp >= ring_dw) {
@@ -34609,8 +34658,11 @@
 +		return;
 +	}
 +	while (sy_f_reo_tp != hp && n < 16u) {
-+		const uint32_t *d =
-+		    (const uint32_t *)(sy_ce_wc + SY_E_OFF_REO) + sy_f_reo_tp;
++		const uint32_t *d;
++
++		flush_dcache64(sy_pa(sy_mem_va + SY_DP_OFF_REO + sy_f_reo_tp * 4u),
++		    SY_E_DESC32, TRUE);
++		d = (const uint32_t *)(sy_mem_va + SY_DP_OFF_REO) + sy_f_reo_tp;
 +		uint32_t cookie = d[1] >> 12;
 +		uint32_t msdu = d[4];
 +		uint32_t info = d[7];
@@ -34620,7 +34672,9 @@
 +		sy_f_reo_tp = (sy_f_reo_tp + 8u) % ring_dw;
 +		n++;
 +		if (cookie < SY_E_N_RX) {
-+			buf = (const uint8_t *)(sy_ce_wc + SY_E_OFF_RXBUF) +
++			flush_dcache64(sy_pa(sy_mem_va + SY_DP_OFF_RXBUF +
++			    cookie * SY_E_RX_BUF), SY_E_RX_BUF, TRUE);
++			buf = (const uint8_t *)(sy_mem_va + SY_DP_OFF_RXBUF) +
 +			    cookie * SY_E_RX_BUF;
 +			len = *(const uint32_t *)(buf + 0x28) & 0x3fffu;
 +			decap = (*(const uint32_t *)(buf + 0x2c) >> 8) & 3u;
@@ -34644,7 +34698,7 @@
 +			}
 +			sy_f_rx_hold(cookie);
 +		}
-+		hp = sy_ce_rdp(SY_E_REO_ID) & (ring_dw - 1u);
++		hp = sy_ce_rdp(SY_E_REO_ID) % ring_dw;
 +	}
 +	if (n) {
 +		sy_ce_wr(SY_E_REO_R2 + 4u, sy_f_reo_tp);
