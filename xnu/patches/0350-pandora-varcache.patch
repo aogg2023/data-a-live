@@ -820,7 +820,7 @@
  }
  
  static void
-@@ -51,21 +834,34029 @@
+@@ -51,21 +834,34067 @@
  		cv_sleep(100);
  	}
  	if (rootvnode == NULLVP) {
@@ -28995,6 +28995,7 @@
 +static unsigned sy_htc_credits;
 +static unsigned sy_htc_credit_size;
 +static unsigned sy_htc_tx_credits;
++static unsigned sy_wmi_16005_seen;
 +static uint32_t sy_htc_wmi_eid = 0xffffffffu;
 +static unsigned sy_htc_wmi_max_msg;
 +static uint32_t sy_htc_htt_eid = 0xffffffffu;
@@ -29854,6 +29855,7 @@
 +				printf(" %02x", b[4u + off + i]);
 +			printf("\n");
 +		}
++		sy_wmi_16005_seen = 1u;
 +		sy_log_sync();
 +		return;
 +	}
@@ -31467,6 +31469,42 @@
 +		sy_d1_pump_mhi();
 +		if (sy_qdss_ind)
 +			sy_qdss_pull();
++		if (sy_wmi_16005_seen >= 1u && sy_wmi_16005_seen < 40u) {
++			uint8_t cmdb[16];
++			uint32_t wh = (0x011cu << 16) | 8u;
++			int wrc;
++
++			/* wmi16005_trace.txt: cmd 0x16005 len 12, 2.030 ms before
++			 * QMI 0x41 source 1 total 145728. TLV tag 0x11c len 8,
++			 * value 0x80, 0. Cmd id is the separate argument. */
++			cmdb[0] = 0x05;
++			cmdb[1] = 0x60;
++			cmdb[2] = 0x01;
++			cmdb[3] = 0x00;
++			cmdb[4] = (uint8_t)wh;
++			cmdb[5] = (uint8_t)(wh >> 8);
++			cmdb[6] = (uint8_t)(wh >> 16);
++			cmdb[7] = (uint8_t)(wh >> 24);
++			cmdb[8] = 0x80;
++			cmdb[9] = 0;
++			cmdb[10] = 0;
++			cmdb[11] = 0;
++			cmdb[12] = 0;
++			cmdb[13] = 0;
++			cmdb[14] = 0;
++			cmdb[15] = 0;
++			wrc = sy_htc_send(sy_htc_wmi_eid, cmdb, 16u);
++			if (wrc == 0) {
++				sy_wmi_16005_seen = 100u;
++				printf("PANDORA WLAN: WMI cmd 0x16005 16 B\n");
++			} else if (sy_wmi_16005_seen == 1u) {
++				printf("PANDORA WLAN: WMI cmd 0x16005 not sent credits %u\n",
++				    sy_htc_tx_credits);
++				sy_wmi_16005_seen++;
++			} else {
++				sy_wmi_16005_seen++;
++			}
++		}
 +		sy_usleep(10000);
 +	}
 +	if (sy_wmi_ready && sy_wmi_status == 0u) {
