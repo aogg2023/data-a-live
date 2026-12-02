@@ -28669,7 +28669,7 @@
 + *    0x310c is logged and not selected.
 + *
 + * Design choices for this first pass, stated so a later stage can change them:
-+ *  1. Host doorbells are the shadow slots at BAR0+0x8fc. Real R2 is cleared.
++ *  1. Host doorbells are the real R2 pair: HP at dev_r2, TP at dev_r2+4.
 + *     CE2 dst HP is 0x01b85400 and CE7 dst HP is 0x01b8f400.  TLV 0x17
 + *     still sends the 38 shadow_reg_v3 addresses for firmware to program.
 + *     The host does not write BAR0+0x8fc+4*index.  Ring init still clears
@@ -28707,8 +28707,7 @@
 +/* CE2 buffers are not in this window. 255 x 3520 = 897600 = 0xdb240.
 + * 0x180000 + 0xdb240 = 0x25b240, which is 0x5b240 past 0x200000. */
 +#define SY_CE_OFF_CE0_TX	0x001b8000UL	/* 2 x 2048 B, not used for HTC */
-+#define SY_CE3_TX_SZ		3520u		/* direct_link host CE3 +0xc */
-+#define SY_CE_OFF_CE3_TX	0x001c0000UL	/* 2 x 3520; 0x1b9000 would cover CE4 */
++#define SY_CE_OFF_CE3_TX	0x001b9000UL	/* 2 x 2048 B WMI TX */
 +#define SY_CE_OFF_CE4_SRC	0x00008000UL	/* 256 x 16 B = 0x1000, ends 0x9000 */
 +#define SY_CE_OFF_CE4_TX	0x001ba000UL	/* 2 x 256 B HTT TX; src_sz_max is 256 */
 +#define SY_CE4_N		256u		/* kiwi host CE attr +0x8 for pipe 4 */
@@ -28756,9 +28755,6 @@
 +_Static_assert((SY_CE_IOVA >> 21) == ((SY_MEM_IOVA >> 21) + (SY_MEM_SIZE >> 21)), "ce after mem");
 +_Static_assert(SY_CE2_BUF_IOVA == SY_CE_IOVA + SY_CE_SIZE, "ce2 next row");
 +_Static_assert(SY_CE2_BUF_IOVA + SY_CE2_BUF_MAP < 0xb0010000UL, "ce inside host cap");
-+_Static_assert(SY_CE_OFF_CE3_TX == 0x1c0000u, "ce3 tx");
-+_Static_assert(SY_CE_OFF_CE4_TX + 2u * SY_CE4_TX_SZ <= SY_CE_OFF_CE3_TX, "ce4 before ce3");
-+_Static_assert(SY_CE_OFF_CE3_TX + 2u * SY_CE3_TX_SZ < SY_CE_SIZE, "ce3 in window");
 +
 +/* HAL ring ids (hal.h:401,418,435) */
 +#define SY_CE_RING_CE0_SRC	64u
@@ -29269,16 +29265,15 @@
 +/* hal_srng_set_msi_config: address at ring+0x48, (addr bits 39:32 | 0x100)
 + * at +0x4c, data word at +0x50. hal_peach_attach 0x43e65c stores 0x48/0x4c
 + * and 0x43e650 stores 0x50 for both ring directions. The address and data
-+ * are this host's MSI capability: sink SY_IOVA_BASE+0x7FE000.
-+ * Data is the phone ITS vector. The Android ITS address is not mapped here. */
++ * are this host's MSI capability: sink SY_IOVA_BASE+0x7FE000, data 0. */
 +static void
-+sy_ring_msi(uint32_t dev, uint32_t data)
++sy_ring_msi(uint32_t dev)
 +{
 +	uint32_t addr = (uint32_t)(SY_IOVA_BASE + 0x7FE000u);
 +
 +	sy_ce_wr(dev + 0x48u, addr);
 +	sy_ce_wr(dev + 0x4cu, 0x100u);
-+	sy_ce_wr(dev + 0x50u, data);
++	sy_ce_wr(dev + 0x50u, 0);
 +	printf("PANDORA WLAN: MSI dev %#x addr %#x flag %#x data %#x\n",
 +	    dev, sy_ce_rd(dev + 0x48u), sy_ce_rd(dev + 0x4cu),
 +	    sy_ce_rd(dev + 0x50u));
@@ -29425,7 +29420,7 @@
 +	return 0;
 +}
 +
-+/* CE2 host max length is 3520. CE5 is 256. CE3 TX slots are 3520. */
++/* CE2 host max length is 3520. CE5 is 256. CE1 and CE3 TX stay 2048. */
 +static uint32_t
 +sy_ce_buf_sz(const struct sy_ce_ring *r)
 +{
@@ -29466,10 +29461,11 @@
 +		sy_ce_wr(r->dev + 0x30u, dw);
 +		sy_ce_wr(r->dev + 0x34u, 0);
 +	} else if (r->kind == 2) {
-+		/* status: HP at +0x14/+0x18. Phone timer 0, batch 1, so +0x24 is dw. */
++		/* status: HP at +0x14/+0x18, producer int at +0x24. unchanged. */
 +		sy_ce_wr(r->dev + 0x14u, (uint32_t)rdp);
 +		sy_ce_wr(r->dev + 0x18u, (uint32_t)(rdp >> 32));
-+		sy_ce_wr(r->dev + 0x24u, dw);
++		v = ((0x1000u >> 3) << 16) | dw;	/* 4 ms timer, one-entry batch */
++		sy_ce_wr(r->dev + 0x24u, v);
 +	} else {
 +		/* dst: HP at +0x14/+0x18. peach slots 0x228/0x254.
 +		 * ce_ring_setup_srng 436d78 stores timer 0 and batch 1.
@@ -29483,27 +29479,10 @@
 +	/* empty ring: both R2 pointers zero, in dword units (hal.c:1310-1313,1398-1402) */
 +	sy_ce_wr(r->dev_r2, 0);
 +	sy_ce_wr(r->dev_r2 + 4u, 0);
-+	if (r->shadow)
-+		sy_ce_wr(r->shadow, 0);
 +	/* MISC enables the ring. Src 0x42 = bit 1 | bit 6. Dst and status 0x40. */
 +	v = (r->kind == 0) ? 0x42u : 0x40u;
 +	sy_ce_wr(r->dev + 0x10u, v);
-+	/* Phone ITS: no line on CE0 or CE5. CE1/2/3/4/7 are vectors 4/5/6/7/10. */
-+	if (r->ce != 0u && r->ce != 5u) {
-+		uint32_t msi = 0;
-+
-+		if (r->ce == 1u)
-+			msi = 4u;
-+		else if (r->ce == 2u)
-+			msi = 5u;
-+		else if (r->ce == 3u)
-+			msi = 6u;
-+		else if (r->ce == 4u)
-+			msi = 7u;
-+		else if (r->ce == 7u)
-+			msi = 10u;
-+		sy_ring_msi(r->dev, msi);
-+	}
++	sy_ring_msi(r->dev);
 +	/* peach hal_srng_setup_idx, ring type 9: R0+0xb0 low 16 is dest max length.
 +	 * 4358ec then, when srng+0x38 != 0, R0+0x40 low 3 bits |= that word.
 +	 * ce_ring_setup_srng 436d90 stores 1. ath12k v66 has no +0x40. */
@@ -29523,24 +29502,17 @@
 +	    r->entries, r->desc_sz, (unsigned)(SY_CE_IOVA + r->off));
 +}
 +
-+/* Host doorbell. Src and dst publish HP, status publishes TP.
-+ * Both write the shadow slot from the QMI 0x23 list. */
++/* Host doorbell.  Every programmed ring writes its real R2 register. */
 +static void
 +sy_ce_hp_wr(struct sy_ce_ring *r, uint32_t val)
 +{
-+	if (r->shadow)
-+		sy_ce_wr(r->shadow, val);
-+	else
-+		sy_ce_wr(r->dev_r2, val);
++	sy_ce_wr(r->dev_r2, val);
 +}
 +
 +static void
 +sy_ce_tp_wr(struct sy_ce_ring *r, uint32_t val)
 +{
-+	if (r->shadow)
-+		sy_ce_wr(r->shadow, val);
-+	else
-+		sy_ce_wr(r->dev_r2 + 4u, val);
++	sy_ce_wr(r->dev_r2 + 4u, val);
 +}
 +
 +/* Submit one receive buffer to a destination ring and publish the new HP. */
@@ -29905,7 +29877,7 @@
 +	uint8_t * frame;
 +	uint32_t * idxp;
 +
-+	if (len > SY_CE3_TX_SZ - 8u) {
++	if (len > 2040u) {
 +		printf("PANDORA WLAN: HTC tx: payload %u too long\n", len);
 +		return -1;
 +	}
@@ -29947,7 +29919,7 @@
 +			return -1;
 +		}
 +	}
-+	off += (*idxp) * SY_CE3_TX_SZ;
++	off += (*idxp) * SY_CE_BUF_SZ;
 +	*idxp = (*idxp + 1u) & 1u;
 +	frame = (uint8_t *)(sy_ce_va + off);
 +	frame[0] = (uint8_t)eid;
@@ -29961,7 +29933,7 @@
 +	frame[6] = 0;
 +	frame[7] = 0;
 +	memcpy(frame + 8u, payload, len);
-+	flush_dcache64(sy_pa(sy_ce_va + off), (unsigned)SY_CE3_TX_SZ, TRUE);
++	flush_dcache64(sy_pa(sy_ce_va + off), (unsigned)SY_CE_BUF_SZ, TRUE);
 +	__asm__ volatile("dsb sy" ::: "memory");
 +	if (sy_ce_send(r, off, 8u + len, eid))
 +		return -1;
@@ -33739,13 +33711,12 @@
 + * WCN7850's 0x00a44b58 / 0x00a384e4 block bases are a different chip and are
 + * not used.
 + *
-+ * Depths are the words the phone getters load: tx 5120, reo 6144, tx comp 8192.
-+ * Counts are dp_tcl_data_rings 4, dp_reo_dest_rings 8, dp_tx_comp_rings 4.
-+ * Peach SRNG records stride R0 by 0x78 and R2 by 8. The host RX ring is the
-+ * refill ring, 16384 entries of 1664 bytes (cfg+0x80, debugfs 1664).
-+ * Descriptors sit before firmware segment 0. RX buffers are 14 rows at
-+ * 0x1A400000, 1260 per row, so a buffer does not cross 2 MiB. Idle stays 32:
-+ * the phone ini does not give that depth.
++ * Ring counts are this phone's WCNSS_qcom_cfg.ini: dp_tx_ring_size 5120,
++ * dp_reo_dst_ring 6144, dp_tx_compl_ring_size 8192, dp_rxdma_buf_ring 4096.
++ * They sit in the 16 MiB before firmware segment 0 at 0x19000000. The 2 MiB
++ * CE window cannot hold them. Each buffer is 2048 bytes (dp.h:181).
++ * The ini also asks for 4 TCL rings, 4 completion rings and reo map 0x3f.
++ * This table has one R0/R2 pair per type, so the extra rings are not programmed.
 + *
 + * RX_RING_SELECTION_CFG is not sent.  ath12k's wcn7850 filter carries
 + * hal_rx_desc_wcn7850 offsets (dp_rx.c:3976-3983).  This module's RX TLV
@@ -33769,24 +33740,15 @@
 +#define SY_E_IDLE_DEV		0x00a34d3cu
 +#define SY_E_IDLE_R2		0x00a370b8u
 +#define SY_E_IDLE_ID		120u
-+#define SY_E_N_TCL_RINGS	4u
-+#define SY_E_N_REO_RINGS	8u
-+#define SY_E_N_WBM_RINGS	4u
 +#define SY_E_N_TCL		5120u
 +#define SY_E_N_REO		6144u
 +#define SY_E_N_WBM		8192u
 +#define SY_E_N_IDLE		32u
-+#define SY_E_N_RX		16384u
++#define SY_E_N_RX		4096u
 +#define SY_E_DESC32		32u
 +#define SY_E_DESC8		8u
 +#define SY_E_LINK_SZ		128u	/* hal.h HAL_LINK_DESC_SIZE */
-+#define SY_E_RX_BUF		1664u
-+#define SY_E_R0_STRIDE		0x78u
-+#define SY_E_R2_STRIDE		8u
-+#define SY_E_RX_IOVA		0x1A400000UL
-+#define SY_E_RX_ROW		0x00200000u
-+#define SY_E_RX_PER_ROW		(SY_E_RX_ROW / SY_E_RX_BUF)
-+#define SY_E_RX_ROWS		((SY_E_N_RX + SY_E_RX_PER_ROW - 1u) / SY_E_RX_PER_ROW)
++#define SY_E_RX_BUF		2048u
 +#define SY_E_OFF_TCL		0x00010000u
 +#define SY_E_OFF_REO		0x00014000u
 +#define SY_E_OFF_WBM		0x00018000u
@@ -33814,19 +33776,17 @@
 +_Static_assert(SY_E_TXMON_D3 == ((4096u * 4u) | (4u << 16) | 0x02000000u), "txmon d3");
 +#define SY_DP_IOVA		SY_MEM_IOVA
 +#define SY_DP_OFF_TCL		0x00000000u
-+#define SY_DP_OFF_REO		(SY_E_N_TCL_RINGS * SY_E_N_TCL * SY_E_DESC32)
-+#define SY_DP_OFF_WBM		(SY_DP_OFF_REO + SY_E_N_REO_RINGS * SY_E_N_REO * SY_E_DESC32)
-+#define SY_DP_OFF_RXRING	(SY_DP_OFF_WBM + SY_E_N_WBM_RINGS * SY_E_N_WBM * SY_E_DESC32)
-+#define SY_DP_OFF_RXHP		(SY_DP_OFF_RXRING + SY_E_N_RX * SY_E_DESC8)
-+_Static_assert(SY_DP_OFF_REO == 0x000a0000u, "tcl bytes");
-+_Static_assert(SY_DP_OFF_WBM == 0x00220000u, "reo bytes");
-+_Static_assert(SY_DP_OFF_RXRING == 0x00320000u, "wbm bytes");
-+_Static_assert(SY_DP_OFF_RXHP == 0x00340000u, "rx ring");
-+_Static_assert(SY_DP_OFF_RXHP + 8u < 0x01000000u, "below fw seg0");
-+_Static_assert(SY_E_RX_PER_ROW == 1260u, "rx per row");
-+_Static_assert(SY_E_RX_ROWS == 14u, "rx rows");
-+_Static_assert(SY_E_RX_IOVA == SY_CE2_BUF_IOVA + SY_CE_SIZE, "rx after ce2");
-+_Static_assert(SY_E_RX_IOVA + (uint64_t)SY_E_RX_ROWS * SY_E_RX_ROW < 0xb0010000ul, "rx in cap");
++#define SY_DP_OFF_REO		0x00028000u
++#define SY_DP_OFF_WBM		0x00058000u
++#define SY_DP_OFF_RXRING	0x00098000u
++#define SY_DP_OFF_RXHP		0x000a0000u
++#define SY_DP_OFF_RXBUF		0x000a1000u
++_Static_assert(SY_E_N_TCL * 32u == SY_DP_OFF_REO, "tcl bytes");
++_Static_assert(SY_DP_OFF_REO + SY_E_N_REO * 32u == SY_DP_OFF_WBM, "reo bytes");
++_Static_assert(SY_DP_OFF_WBM + SY_E_N_WBM * 32u == SY_DP_OFF_RXRING, "wbm bytes");
++_Static_assert(SY_DP_OFF_RXRING + SY_E_N_RX * 8u == SY_DP_OFF_RXHP, "rx ring");
++_Static_assert(SY_DP_OFF_RXBUF + SY_E_N_RX * 2048u == 0x008a1000u, "rx buf end");
++_Static_assert(SY_DP_IOVA + 0x008a1000u < 0x19000000ul, "below fw seg0");
 +_Static_assert(SY_IOVA_BASE + 0x7FE000u == 0xafffe000ul, "msi sink");
 +#define SY_E_HTT_SRING		0x0bu	/* dp.h HTT_H2T_MSG_TYPE_SRING_SETUP */
 +#define SY_E_SW_TO_SW		2u	/* dp.h HTT_SW_TO_SW_RING; ko stores 2<<24 */
@@ -33835,16 +33795,13 @@
 +#define SY_E_RBM_SW0		5u	/* hal.h:789-795, SW0 is value 5 */
 +
 +static unsigned sy_e_ran;
-+static vm_offset_t sy_e_rx_va[SY_E_RX_ROWS];
-+static vm_offset_t sy_e_rx_l3[SY_E_RX_ROWS];
 +static uint32_t sy_e_tcl_hp;
 +static uint32_t sy_e_idle_hp;
 +static uint32_t sy_e_rx_hp;
 +
 +static void
 +sy_e_srng(uint32_t dev, uint32_t dev_r2, uint32_t ring_id, uint32_t entries,
-+    uint32_t desc_sz, void *mem, uint64_t base, unsigned dst,
-+    uint32_t shadow, uint32_t prod)
++    uint32_t desc_sz, void *mem, uint64_t base, unsigned dst)
 +{
 +	uint64_t rdp = SY_CE_IOVA + SY_CE_OFF_RDP + 4u * ring_id;
 +	uint32_t dw = desc_sz >> 2;
@@ -33863,8 +33820,7 @@
 +	if (dst) {
 +		sy_ce_wr(dev + 0x14u, (uint32_t)rdp);
 +		sy_ce_wr(dev + 0x18u, (uint32_t)(rdp >> 32));
-+		/* REO: timer 512 batch 0. WBM: timer 8 batch 1. Caller passes the word. */
-+		sy_ce_wr(dev + 0x24u, prod);
++		sy_ce_wr(dev + 0x24u, ((0x1000u >> 3) << 16) | dw);
 +		v = 0x40u;
 +	} else if (ring_id == SY_E_IDLE_ID) {
 +		/* hal_srng_src_hw_init_generic compares the ring id with 0x78
@@ -33882,11 +33838,8 @@
 +	}
 +	sy_ce_wr(dev_r2, 0);
 +	sy_ce_wr(dev_r2 + 4u, 0);
-+	if (shadow)
-+		sy_ce_wr(shadow, 0);
 +	sy_ce_wr(dev + 0x10u, v);
-+	/* DP MSI data stays 0: the phone dp_N vectors were not tied to a ring id. */
-+	sy_ring_msi(dev, 0);
++	sy_ring_msi(dev);
 +	printf("PANDORA WLAN: E: ring id %u %s %u x %u at %#x, base read %#x misc %#x\n",
 +	    ring_id, dst ? "dst" : "src", entries, desc_sz, (unsigned)base,
 +	    sy_ce_rd(dev), sy_ce_rd(dev + 0x10u));
@@ -33932,82 +33885,8 @@
 +	flush_dcache64(sy_pa((vm_offset_t)d), SY_E_DESC32, TRUE);
 +	__asm__ volatile("dsb sy" ::: "memory");
 +	sy_e_tcl_hp = next;
-+	sy_ce_wr(SY_CE_SHADOW_SLOT(12), sy_e_tcl_hp);
++	sy_ce_wr(SY_E_TCL_R2, sy_e_tcl_hp);
 +	printf("PANDORA WLAN: E: TCL posted %u B hp %#x\n", len, sy_e_tcl_hp);
-+	sy_log_sync();
-+	return 0;
-+}
-+
-+static vm_offset_t
-+sy_e_rx_ptr(uint32_t cookie)
-+{
-+	uint32_t row = cookie / SY_E_RX_PER_ROW;
-+	uint32_t off = (cookie % SY_E_RX_PER_ROW) * SY_E_RX_BUF;
-+
-+	return sy_e_rx_va[row] + off;
-+}
-+
-+static uint64_t
-+sy_e_rx_iova(uint32_t cookie)
-+{
-+	uint32_t row = cookie / SY_E_RX_PER_ROW;
-+	uint32_t off = (cookie % SY_E_RX_PER_ROW) * SY_E_RX_BUF;
-+
-+	return SY_E_RX_IOVA + (uint64_t)row * SY_E_RX_ROW + off;
-+}
-+
-+/* 1664 does not divide 2 MiB. 1260 buffers fill a row with 512 B left,
-+ * so no buffer crosses an L3 row. Same L3 install as sy_ce2_buf_map. */
-+static int
-+sy_e_rx_map(void)
-+{
-+	uint32_t row, i;
-+	kern_return_t kr;
-+	uint64_t pa;
-+
-+	if (sy_e_rx_va[0])
-+		return 0;
-+	if (!sy_mem_l2 || !sy_cb_va) {
-+		printf("PANDORA WLAN: E: rx map missing page tables\n");
-+		return 1;
-+	}
-+	for (row = 0; row < SY_E_RX_ROWS; row++) {
-+		kr = kmem_alloc_contig(kernel_map, &sy_e_rx_va[row], SY_E_RX_ROW,
-+		    PAGE_MASK, 0, 0, KMA_DATA | KMA_ZERO | KMA_PERMANENT,
-+		    VM_KERN_MEMORY_IOKIT);
-+		if (kr != KERN_SUCCESS || !sy_e_rx_va[row]) {
-+			sy_e_rx_va[row] = 0;
-+			printf("PANDORA WLAN: E: rx row %u alloc failed %d\n", row, kr);
-+			return 1;
-+		}
-+		flush_dcache64(sy_pa(sy_e_rx_va[row]), SY_E_RX_ROW, TRUE);
-+		kr = kmem_alloc(kernel_map, &sy_e_rx_l3[row], 0x1000,
-+		    KMA_DATA | KMA_ZERO | KMA_NOPAGEWAIT, VM_KERN_MEMORY_IOKIT);
-+		if (kr != KERN_SUCCESS || !sy_e_rx_l3[row]) {
-+			sy_e_rx_l3[row] = 0;
-+			printf("PANDORA WLAN: E: rx L3 %u alloc failed %d\n", row, kr);
-+			return 1;
-+		}
-+		((uint64_t *)sy_mem_l2)[((SY_E_RX_IOVA >> 21) + row) & 511] =
-+		    sy_pa(sy_e_rx_l3[row]) | 3ull;
-+		for (i = 0; i < (SY_E_RX_ROW >> 12); i++) {
-+			pa = sy_pa(sy_e_rx_va[row] + ((vm_offset_t)i << 12));
-+			((uint64_t *)sy_e_rx_l3[row])[i] =
-+			    (pa & 0x0000fffffffff000ull) | 0x0060000000000e47ull;
-+		}
-+		flush_dcache64(sy_pa(sy_e_rx_l3[row]), (unsigned)PAGE_SIZE, TRUE);
-+	}
-+	flush_dcache64(sy_pa(sy_mem_l2), (unsigned)PAGE_SIZE, TRUE);
-+	__asm__ volatile("dsb sy" ::: "memory");
-+	sy_wr(sy_cb_va, 0x610, 0xffffffffu);
-+	sy_wr(sy_cb_va, 0x7f0, 0xffffffffu);
-+	for (i = 0; i < 100u; i++) {
-+		if (sy_rd(sy_cb_va, 0x7f4) & 1u)
-+			break;
-+		sy_usleep(1000);
-+	}
-+	printf("PANDORA WLAN: E: rx %u x %u B, %u rows at iova %#x\n",
-+	    SY_E_N_RX, SY_E_RX_BUF, SY_E_RX_ROWS, (unsigned)SY_E_RX_IOVA);
 +	sy_log_sync();
 +	return 0;
 +}
@@ -34027,42 +33906,15 @@
 +		sy_log_sync();
 +		return;
 +	}
-+	if (sy_e_rx_map())
-+		return;
 +	sy_e_ran = 1;
-+	for (i = 0; i < SY_E_N_TCL_RINGS; i++) {
-+		uint64_t off = (uint64_t)i * SY_E_N_TCL * SY_E_DESC32;
-+
-+		sy_e_srng(SY_E_TCL_DEV + i * SY_E_R0_STRIDE,
-+		    SY_E_TCL_R2 + i * SY_E_R2_STRIDE, SY_E_TCL_ID + i,
-+		    SY_E_N_TCL, SY_E_DESC32,
-+		    (void *)(sy_mem_va + SY_DP_OFF_TCL + off),
-+		    SY_DP_IOVA + SY_DP_OFF_TCL + off, 0,
-+		    SY_CE_SHADOW_SLOT(12u + i), 0);
-+	}
-+	for (i = 0; i < SY_E_N_REO_RINGS; i++) {
-+		uint64_t off = (uint64_t)i * SY_E_N_REO * SY_E_DESC32;
-+
-+		sy_e_srng(SY_E_REO_DEV + i * SY_E_R0_STRIDE,
-+		    SY_E_REO_R2 + i * SY_E_R2_STRIDE, SY_E_REO_ID + i,
-+		    SY_E_N_REO, SY_E_DESC32,
-+		    (void *)(sy_mem_va + SY_DP_OFF_REO + off),
-+		    SY_DP_IOVA + SY_DP_OFF_REO + off, 1,
-+		    SY_CE_SHADOW_SLOT(i), 0x400000u);
-+	}
-+	for (i = 0; i < SY_E_N_WBM_RINGS; i++) {
-+		uint64_t off = (uint64_t)i * SY_E_N_WBM * SY_E_DESC32;
-+
-+		sy_e_srng(SY_E_WBM_DEV + i * SY_E_R0_STRIDE,
-+		    SY_E_WBM_R2 + i * SY_E_R2_STRIDE, SY_E_WBM_ID + i,
-+		    SY_E_N_WBM, SY_E_DESC32,
-+		    (void *)(sy_mem_va + SY_DP_OFF_WBM + off),
-+		    SY_DP_IOVA + SY_DP_OFF_WBM + off, 1,
-+		    SY_CE_SHADOW_SLOT(19u + i), 0x10000u | (SY_E_DESC32 >> 2));
-+	}
++	sy_e_srng(SY_E_TCL_DEV, SY_E_TCL_R2, SY_E_TCL_ID, SY_E_N_TCL, SY_E_DESC32,
++	    (void *)(sy_mem_va + SY_DP_OFF_TCL), SY_DP_IOVA + SY_DP_OFF_TCL, 0);
++	sy_e_srng(SY_E_REO_DEV, SY_E_REO_R2, SY_E_REO_ID, SY_E_N_REO, SY_E_DESC32,
++	    (void *)(sy_mem_va + SY_DP_OFF_REO), SY_DP_IOVA + SY_DP_OFF_REO, 1);
++	sy_e_srng(SY_E_WBM_DEV, SY_E_WBM_R2, SY_E_WBM_ID, SY_E_N_WBM, SY_E_DESC32,
++	    (void *)(sy_mem_va + SY_DP_OFF_WBM), SY_DP_IOVA + SY_DP_OFF_WBM, 1);
 +	sy_e_srng(SY_E_IDLE_DEV, SY_E_IDLE_R2, SY_E_IDLE_ID, SY_E_N_IDLE, SY_E_DESC8,
-+	    (void *)(sy_ce_va + SY_E_OFF_IDLE), SY_CE_IOVA + SY_E_OFF_IDLE, 0,
-+	    SY_CE_SHADOW_SLOT(17), 0);
++	    (void *)(sy_ce_va + SY_E_OFF_IDLE), SY_CE_IOVA + SY_E_OFF_IDLE, 0);
 +
 +	n = SY_E_N_IDLE - 1u;
 +	for (i = 0; i < n; i++) {
@@ -34077,21 +33929,18 @@
 +	flush_dcache64(sy_pa(sy_ce_va + SY_E_OFF_LINK), SY_E_N_IDLE * SY_E_LINK_SZ, TRUE);
 +	__asm__ volatile("dsb sy" ::: "memory");
 +	sy_e_idle_hp = n * 2u;
-+	sy_ce_wr(SY_CE_SHADOW_SLOT(17), sy_e_idle_hp);
++	sy_ce_wr(SY_E_IDLE_R2, sy_e_idle_hp);
 +
 +	n = SY_E_N_RX - 1u;
 +	for (i = 0; i < n; i++) {
 +		uint32_t *e = (uint32_t *)(sy_mem_va + SY_DP_OFF_RXRING) + i * 2u;
 +
-+		memset((void *)sy_e_rx_ptr(i), 0, 64);
-+		sy_e_bufaddr(e, sy_e_rx_iova(i), SY_E_RBM_SW0, i);
++		memset((void *)(sy_mem_va + SY_DP_OFF_RXBUF + i * SY_E_RX_BUF), 0, 64);
++		sy_e_bufaddr(e, SY_DP_IOVA + SY_DP_OFF_RXBUF + i * SY_E_RX_BUF,
++		    SY_E_RBM_SW0, i);
 +	}
-+	for (i = 0; i < SY_E_RX_ROWS; i++) {
-+		uint32_t cnt = (i + 1u == SY_E_RX_ROWS)
-+		    ? (SY_E_N_RX - i * SY_E_RX_PER_ROW) : SY_E_RX_PER_ROW;
-+
-+		flush_dcache64(sy_pa(sy_e_rx_va[i]), cnt * SY_E_RX_BUF, TRUE);
-+	}
++	flush_dcache64(sy_pa(sy_mem_va + SY_DP_OFF_RXBUF),
++	    (SY_E_N_RX - 1u) * SY_E_RX_BUF, TRUE);
 +	hp = (uint32_t *)(sy_mem_va + SY_DP_OFF_RXHP);
 +	hp[0] = n * 2u;
 +	hp[1] = 0;
@@ -34787,7 +34636,9 @@
 +			return;
 +		cookie = sy_f_rx_free[--sy_f_rx_nfree];
 +		e = (uint32_t *)(sy_mem_va + SY_DP_OFF_RXRING) + sy_e_rx_hp;
-+		sy_e_bufaddr(e, sy_e_rx_iova(cookie), SY_E_RBM_SW0, cookie);
++		sy_e_bufaddr(e,
++		    SY_DP_IOVA + SY_DP_OFF_RXBUF + (uint64_t)cookie * SY_E_RX_BUF,
++		    SY_E_RBM_SW0, cookie);
 +		flush_dcache64(sy_pa((vm_offset_t)e), SY_E_DESC8, TRUE);
 +		__asm__ volatile("dsb sy" ::: "memory");
 +		sy_e_rx_hp = next;
@@ -34830,8 +34681,10 @@
 +		sy_f_reo_tp = (sy_f_reo_tp + 8u) % ring_dw;
 +		n++;
 +		if (cookie < SY_E_N_RX) {
-+			flush_dcache64(sy_pa(sy_e_rx_ptr(cookie)), SY_E_RX_BUF, TRUE);
-+			buf = (const uint8_t *)sy_e_rx_ptr(cookie);
++			flush_dcache64(sy_pa(sy_mem_va + SY_DP_OFF_RXBUF +
++			    cookie * SY_E_RX_BUF), SY_E_RX_BUF, TRUE);
++			buf = (const uint8_t *)(sy_mem_va + SY_DP_OFF_RXBUF) +
++			    cookie * SY_E_RX_BUF;
 +			len = *(const uint32_t *)(buf + 0x28) & 0x3fffu;
 +			decap = (*(const uint32_t *)(buf + 0x2c) >> 8) & 3u;
 +			/* Push reason 0 is an error.  One buffer: first+last,
@@ -34857,7 +34710,7 @@
 +		hp = sy_ce_rdp(SY_E_REO_ID) % ring_dw;
 +	}
 +	if (n) {
-+		sy_ce_wr(SY_CE_SHADOW_SLOT(0), sy_f_reo_tp);
++		sy_ce_wr(SY_E_REO_R2 + 4u, sy_f_reo_tp);
 +		sy_f_rx_refill();
 +	}
 +}
