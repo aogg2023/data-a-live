@@ -820,7 +820,7 @@
  }
  
  static void
-@@ -51,21 +834,34090 @@
+@@ -51,21 +834,34111 @@
  		cv_sleep(100);
  	}
  	if (rootvnode == NULLVP) {
@@ -29853,6 +29853,27 @@
 +			for (i = 0; i < 16u && off + i < show; i++)
 +				printf(" %02x", b[4u + off + i]);
 +			printf("\n");
++		}
++		if (n >= 12u) {
++			uint32_t addr = (uint32_t)(b[8] | (b[9] << 8) |
++			    (b[10] << 16) | (b[11] << 24));
++			uint32_t sz = (uint32_t)(b[12] | (b[13] << 8) |
++			    (b[14] << 16) | (b[15] << 24));
++			uint32_t rel = addr - (uint32_t)SY_MEM_IOVA;
++			if (sy_mem_va && addr >= (uint32_t)SY_MEM_IOVA &&
++			    rel + 16u <= (uint32_t)SY_MEM_SIZE) {
++				const uint8_t *m;
++				unsigned k;
++				flush_dcache64(sy_pa(sy_mem_va + (rel & ~0xfffu)),
++				    (unsigned)PAGE_SIZE, TRUE);
++				m = (const uint8_t *)(sy_mem_va + rel);
++				printf("PANDORA WLAN: dump16 %#x sz %#x:", addr, sz);
++				for (k = 0; k < 16u; k++)
++					printf(" %02x", m[k]);
++				printf("\n");
++			} else
++				printf("PANDORA WLAN: dump16 %#x sz %#x outside\n",
++				    addr, sz);
 +		}
 +		sy_log_sync();
 +		return;
