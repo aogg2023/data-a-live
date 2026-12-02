@@ -820,7 +820,7 @@
  }
  
  static void
-@@ -51,21 +834,34035 @@
+@@ -51,21 +834,34017 @@
  		cv_sleep(100);
  	}
  	if (rootvnode == NULLVP) {
@@ -31034,27 +31034,9 @@
 +		sy_usleep(10000);
 +	}
 +	if (!sy_qdss_ind || sy_qdss_source != 1u || sy_qdss_total == 0) {
-+		/* qmi_diff_trace.txt: 25 requests, seg 0..23 then 0.
-+		 * CE is not mapped yet here. Responses come back on MHI. */
-+		if (round == 0 && !sy_qdss_ind) {
-+			printf("PANDORA WLAN: D1: qdss phone 25\n");
-+			sy_log_sync();
-+			for (seg = 0; seg < 25u; seg++) {
-+				uint32_t id = seg < 24u ? seg : 0u;
-+				at = sy_qmi_hdr(qmi, 0x00, sy_wlfw_txn++, 0x0042);
-+				at = sy_qmi_tlv_u32(qmi, at, 0x01, id);
-+				at = sy_qmi_finish(qmi, at);
-+				sy_qdss_resp = 0;
-+				if (sy_d1_qmi_send(0x0042, qmi, at))
-+					return;
-+				for (w = 0; w < 20u && !sy_qdss_resp; w++) {
-+					sy_d1_pump_mhi();
-+					sy_usleep(10000);
-+				}
-+				printf("PANDORA WLAN: D1: qdss seg %u resp %u\n",
-+				    id, sy_qdss_resp);
-+			}
-+		}
++		/* ioslog_qmi42c_20261202.txt line 9614 is the first 0x42 at
++		 * 34.143 s, with no 0x41. Line 9617 is RDDM ee 3 at 34.330 s,
++		 * 187 ms later. The phone sends 0x42 only after 0x41 source 1. */
 +		return;
 +	}
 +	left = sy_qdss_total;
