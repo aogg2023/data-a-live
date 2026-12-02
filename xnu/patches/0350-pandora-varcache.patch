@@ -7038,7 +7038,7 @@
 +	wp = u ? sy_rd(u, 0) : 0;
 +	b0 = 0;
 +	for (n = 0; n < SY_MHI_DL_NBUF; n++)
-+		b0 |= sy_rd(sy_mhi_cpu()u + SY_MHI_DL_BUF + n * 0x800u, 0);
++		b0 |= sy_rd(sy_mhi_cpu() + SY_MHI_DL_BUF + n * 0x800u, 0);
 +	if (!force && seen && dev == seen_dev && c20 == seen_c20 &&
 +	    rp == seen_rp && wp == seen_wp && b0 == seen_b0)
 +		return;
