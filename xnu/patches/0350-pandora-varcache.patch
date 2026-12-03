@@ -820,7 +820,7 @@
  }
  
  static void
-@@ -51,21 +834,38678 @@
+@@ -51,21 +834,38703 @@
  		cv_sleep(100);
  	}
  	if (rootvnode == NULLVP) {
@@ -5707,13 +5707,38 @@
 +		printf("PANDORA WLAN: MEM: page tables absent\n");
 +		return 1;
 +	}
-+	kr = kmem_alloc(kernel_map, &sy_mem_va, SY_MEM_SIZE,
-+	    KMA_DATA | KMA_ZERO | KMA_NOPAGEWAIT, VM_KERN_MEMORY_IOKIT);
-+	if (kr != KERN_SUCCESS) {
++	/* canoe-peach-cnss.dtsi cnss_wlan_region: 32 MiB, alignment 0x400000,
++	 * alloc-ranges below 4 GiB. qmi.c sets DMA_ATTR_FORCE_CONTIGUOUS on type DDR.
++	 * max_pnum 0xfffff is the last 4 KiB page below 4 GiB. pnum_mask 0x3ff is
++	 * 4 MiB. This port's RAM starts at 0x100000000, so the low try fails and
++	 * the next one keeps one contiguous 4 MiB-aligned run. IOVA stays 0x18000000. */
++	kr = kmem_alloc_contig(kernel_map, &sy_mem_va, SY_MEM_SIZE, PAGE_MASK,
++	    0xfffff, 0x3ff, KMA_DATA | KMA_ZERO | KMA_PERMANENT, VM_KERN_MEMORY_IOKIT);
++	if (kr != KERN_SUCCESS || !sy_mem_va) {
++		printf("PANDORA WLAN: MEM: 32 MiB <4 GiB contig failed %d\n", kr);
++		sy_mem_va = 0;
++		kr = kmem_alloc_contig(kernel_map, &sy_mem_va, SY_MEM_SIZE, PAGE_MASK,
++		    0, 0x3ff, KMA_DATA | KMA_ZERO | KMA_PERMANENT, VM_KERN_MEMORY_IOKIT);
++	}
++	if (kr != KERN_SUCCESS || !sy_mem_va) {
++		printf("PANDORA WLAN: MEM: 32 MiB 4 MiB-aligned contig failed %d\n", kr);
++		sy_mem_va = 0;
++		kr = kmem_alloc_contig(kernel_map, &sy_mem_va, SY_MEM_SIZE, PAGE_MASK,
++		    0, 0, KMA_DATA | KMA_ZERO | KMA_PERMANENT, VM_KERN_MEMORY_IOKIT);
++	}
++	if (kr != KERN_SUCCESS || !sy_mem_va) {
++		printf("PANDORA WLAN: MEM: 32 MiB contig failed %d, scattered\n", kr);
++		sy_mem_va = 0;
++		kr = kmem_alloc(kernel_map, &sy_mem_va, SY_MEM_SIZE,
++		    KMA_DATA | KMA_ZERO | KMA_NOPAGEWAIT, VM_KERN_MEMORY_IOKIT);
++	}
++	if (kr != KERN_SUCCESS || !sy_mem_va) {
 +		printf("PANDORA WLAN: MEM: 32 MiB buffer allocation failed %d\n", kr);
 +		sy_mem_va = 0;
 +		return 1;
 +	}
++	printf("PANDORA WLAN: MEM: backing pa %#llx\n",
++	    (unsigned long long)sy_pa(sy_mem_va));
 +	kr = kmem_alloc(kernel_map, &sy_mem_l3, 0x10000,
 +	    KMA_DATA | KMA_ZERO | KMA_NOPAGEWAIT, VM_KERN_MEMORY_IOKIT);
 +	if (kr != KERN_SUCCESS) {
