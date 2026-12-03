@@ -820,7 +820,7 @@
  }
  
  static void
-@@ -51,21 +834,38677 @@
+@@ -51,21 +834,38678 @@
  		cv_sleep(100);
  	}
  	if (rootvnode == NULLVP) {
@@ -2865,7 +2865,7 @@
 +	return 0;
 +}
 +
-+static void
++static void __attribute__((unused))
 +sy_smmu_align_live(void)
 +{
 +	static const struct {
@@ -3026,7 +3026,8 @@
 +		printf("PANDORA WLAN: SMMU install: missing probe/buffer\n");
 +		return 1;
 +	}
-+	sy_smmu_align_live();
++	/* Android programs only the WLAN stream. Rewriting the live banks
++	 * (SID 0x60 owns bank 0) wedges the SoC before the next printf. */
 +	id0 = sy_id0; id1 = sy_id1; id2 = sy_id2; cr0 = sy_cr0;
 +	streams = id0 & 0xffu; banks = id1 & 0xffu; ext = (cr0 >> 3) & 1u;
 +	shift = (id1 >> 31) ? 16u : 12u;
