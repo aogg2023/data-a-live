@@ -3775,13 +3775,13 @@
 +		sy_log_sync();
 +		return;
 +	}
-+	if (hi != 0 || lo != SY_IOVA_BASE ||
++	if (hi != 0 || lo != (uint32_t)SY_BHI_IOVA ||
 +	    size != SY_SBL_SIZE || ivec || st || ee) {
 +		printf("PANDORA WLAN: BHI: preflight mismatch, doorbell not rung\n");
 +		return;
 +	}
 +	{
-+		volatile uint32_t *w = (volatile uint32_t *)(sy_sbl_wc ? sy_sbl_wc : sy_sbl_va);
++		volatile uint32_t *w = (volatile uint32_t *)(sy_mem_va + (vm_offset_t)(SY_BHI_IOVA - SY_MEM_IOVA));
 +		uint32_t fsum = 0;
 +		unsigned fi;
 +
