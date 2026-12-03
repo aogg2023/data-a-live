@@ -31402,7 +31402,7 @@
 +
 +	printf("PANDORA WLAN: D1: mission WLFW pass\n");
 +	sy_log_sync();
-+	sy_supplies_unvote();
++	printf("PANDORA WLAN: D1: mission rails stay at the vote voltage\n");
 +	sy_q6_state_byte("before-mission-mode");
 +	/* 2. MAC, INI, then WLAN_CFG, then mode 7 and mode 4, then mode 0.
 +	 * CFG first (k93 order): once WLAN_MODE moves the firmware into
