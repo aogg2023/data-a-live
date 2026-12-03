@@ -820,7 +820,7 @@
  }
  
  static void
-@@ -51,21 +834,38708 @@
+@@ -51,21 +834,38705 @@
  		cv_sleep(100);
  	}
  	if (rootvnode == NULLVP) {
@@ -28491,17 +28491,14 @@
 +		sy_wlfw_bdf_send("bd_songyuan.elf", 1);
 +		sy_wlfw_t1_base_dump("after elf");
 +	}
-+	/* Second enumeration keeps the same pages. cnss skips alloc when va
-+	 * is set and does not copy into type 1 or the cal segment. */
-+	if (!sy_cbc_mission) {
-+		if (sy_wlfw_alive())
-+			sy_wlfw_cal_image();
-+		if (sy_wlfw_alive())
-+			sy_wlfw_t1_head();
-+		if (sy_wlfw_alive())
-+			sy_wlfw_t1_off();
-+	} else
-+		printf("PANDORA WLAN: WLFW mem: mission keeps the CBC bytes\n");
++	/* cnss allocates the DDR window once and does not copy a cal image
++	 * or a type-1 snapshot into it. */
++	if (0 && sy_wlfw_alive()) {
++		sy_wlfw_cal_image();
++		sy_wlfw_t1_head();
++		sy_wlfw_t1_off();
++	}
++	printf("PANDORA WLAN: WLFW mem: host leaves the firmware bytes\n");
 +	if (sy_wlfw_alive())
 +		sy_wlfw_m3_send();
 +	if (sy_wlfw_alive() && sy_wlfw_aux_send() == 0) {
