@@ -820,7 +820,7 @@
  }
  
  static void
-@@ -51,21 +834,38681 @@
+@@ -51,21 +834,38851 @@
  		cv_sleep(100);
  	}
  	if (rootvnode == NULLVP) {
@@ -1105,6 +1105,7 @@
 + * IOVA is 0. The MHI rings stay at SY_IOVA_BASE, L1 index 2. */
 +#define SY_MEM_IOVA 0x18000000UL
 +#define SY_MEM_SIZE 0x02000000u
++static uint64_t sy_ddr_size = 0x98010000ull;
 +/* request_mem stops 1 MiB before the end of the 32 MiB window.
 + * phy_ucode20.elf (290816) is placed at 0x19d00000 and aux_ucode20.elf
 + * (61440) at 0x19d50000, the addresses in qmi_diff_trace.txt msgid 0x3c
@@ -5670,6 +5671,174 @@
 +
 +/* Map a second IOVA window (32 MiB) to the provisioned buffer and remember it for
 + * respond_mem. Called once, after the stage-1 tables exist. */
++/* host_cap says the DDR window is 0x18000000 size 0x98010000. The 32 MiB
++ * window ends at 0x1a000000. The next mapped page is 0xaf000000. Fill the
++ * hole. If an allocation stops early, sy_ddr_size shrinks to that page so
++ * the advertisement and the page tables name the same span. */
++static vm_offset_t sy_hole_l2;
++
++static vm_offset_t
++sy_hole_l2_for(uint64_t iova)
++{
++	unsigned l1 = (unsigned)((iova >> 30) & 511u);
++	kern_return_t kr;
++
++	if (l1 == (unsigned)((SY_MEM_IOVA >> 30) & 511u))
++		return sy_mem_l2;
++	if (l1 == (unsigned)((SY_IOVA_BASE >> 30) & 511u))
++		return sy_l2;
++	if (sy_hole_l2)
++		return sy_hole_l2;
++	kr = kmem_alloc(kernel_map, &sy_hole_l2, 0x1000,
++	    KMA_DATA | KMA_ZERO | KMA_NOPAGEWAIT, VM_KERN_MEMORY_IOKIT);
++	if (kr != KERN_SUCCESS || !sy_hole_l2) {
++		sy_hole_l2 = 0;
++		return 0;
++	}
++	((uint64_t *)sy_l1)[l1] = sy_pa(sy_hole_l2) | 3ull;
++	return sy_hole_l2;
++}
++
++static int
++sy_hole_map_2mb(uint64_t iova, vm_offset_t chunk)
++{
++	vm_offset_t l2, l3p = 0;
++	kern_return_t kr;
++	unsigned l2i, p;
++
++	l2 = sy_hole_l2_for(iova);
++	if (!l2)
++		return 1;
++	l2i = (unsigned)((iova >> 21) & 511u);
++	if (((uint64_t *)l2)[l2i] != 0)
++		return 0;
++	kr = kmem_alloc(kernel_map, &l3p, 0x1000,
++	    KMA_DATA | KMA_ZERO | KMA_NOPAGEWAIT, VM_KERN_MEMORY_IOKIT);
++	if (kr != KERN_SUCCESS || !l3p)
++		return 1;
++	for (p = 0; p < 512u; p++) {
++		uint64_t pa = sy_pa(chunk + ((vm_offset_t)p << 12));
++
++		((uint64_t *)l3p)[p] =
++		    (pa & 0x0000fffffffff000ull) | 0x0060000000000e47ull;
++		flush_dcache64(pa, (unsigned)PAGE_SIZE, TRUE);
++	}
++	flush_dcache64(sy_pa(l3p), (unsigned)PAGE_SIZE, TRUE);
++	((uint64_t *)l2)[l2i] = sy_pa(l3p) | 3ull;
++	return 0;
++}
++
++static void
++sy_mem_fill_ipa_tail(void)
++{
++	vm_offset_t pages = 0;
++	kern_return_t kr;
++	unsigned p, idx;
++	uint64_t *l3;
++
++	idx = (unsigned)((SY_IPA_IOVA >> 21) & 511u);
++	if (((uint64_t *)sy_l2)[idx] == 0) {
++		sy_ddr_size = 0x98000000ull;
++		printf("PANDORA WLAN: MEM: ipa l2 absent, host_cap size %#llx\n",
++		    (unsigned long long)sy_ddr_size);
++		return;
++	}
++	kr = kmem_alloc(kernel_map, &pages, 14u << 12,
++	    KMA_DATA | KMA_ZERO | KMA_NOPAGEWAIT, VM_KERN_MEMORY_IOKIT);
++	if (kr != KERN_SUCCESS || !pages) {
++		sy_ddr_size = 0x98000000ull;
++		printf("PANDORA WLAN: MEM: ipa tail alloc failed %d, host_cap size %#llx\n",
++		    kr, (unsigned long long)sy_ddr_size);
++		return;
++	}
++	l3 = (uint64_t *)(sy_l3 + (((SY_IPA_IOVA - SY_IOVA_BASE) >> 21) << 12));
++	for (p = 2; p < 16u; p++) {
++		uint64_t pa = sy_pa(pages + ((vm_offset_t)(p - 2u) << 12));
++
++		if (l3[p] == 0)
++			l3[p] = (pa & 0x0000fffffffff000ull) | 0x0060000000000e47ull;
++		flush_dcache64(pa, (unsigned)PAGE_SIZE, TRUE);
++	}
++	flush_dcache64(sy_pa((vm_offset_t)l3), (unsigned)PAGE_SIZE, TRUE);
++}
++
++static void
++sy_mem_fill_advertised(void)
++{
++	uint64_t iova = (uint64_t)SY_MEM_IOVA + SY_MEM_SIZE;
++	const uint64_t hole_end = 0xaf000000ull;
++	uint64_t got = 0;
++	vm_size_t n;
++
++	printf("PANDORA WLAN: MEM: hole fill 0x1a000000..0xaf000000\n");
++	sy_log_sync();
++	while (iova < hole_end) {
++		uint64_t left = hole_end - iova;
++		vm_size_t want = 0x2000000u;
++		vm_offset_t chunk = 0;
++		kern_return_t kr;
++
++		if ((uint64_t)want > left)
++			want = (vm_size_t)left;
++		kr = kmem_alloc(kernel_map, &chunk, want,
++		    KMA_DATA | KMA_ZERO | KMA_NOPAGEWAIT, VM_KERN_MEMORY_IOKIT);
++		if (kr != KERN_SUCCESS || !chunk) {
++			if (want == 0x200000u)
++				break;
++			want = 0x200000u;
++			if ((uint64_t)want > left)
++				break;
++			kr = kmem_alloc(kernel_map, &chunk, want,
++			    KMA_DATA | KMA_ZERO | KMA_NOPAGEWAIT, VM_KERN_MEMORY_IOKIT);
++			if (kr != KERN_SUCCESS || !chunk)
++				break;
++		}
++		for (n = 0; n < want; n += 0x200000u) {
++			if (sy_hole_map_2mb(iova + n, chunk + n)) {
++				printf("PANDORA WLAN: MEM: hole map stop iova %#llx\n",
++				    (unsigned long long)(iova + n));
++				iova += n;
++				goto done;
++			}
++		}
++		iova += want;
++		got += want;
++		if ((got & 0x0fffffffull) == 0) {
++			printf("PANDORA WLAN: MEM: hole filled %#llx\n",
++			    (unsigned long long)iova);
++			sy_log_sync();
++		}
++	}
++done:
++	if (iova >= hole_end) {
++		uint64_t scan = hole_end;
++
++		iova = 0xb0000000ull;
++		while (scan < 0xb0000000ull) {
++			unsigned l2i = (unsigned)((scan >> 21) & 511u);
++
++			if (((uint64_t *)sy_l2)[l2i] == 0) {
++				iova = scan;
++				break;
++			}
++			scan += 0x200000ull;
++		}
++	}
++	if (iova < 0xb0000000ull)
++		sy_ddr_size = iova - (uint64_t)SY_MEM_IOVA;
++	else
++		sy_mem_fill_ipa_tail();
++	if (sy_hole_l2)
++		flush_dcache64(sy_pa(sy_hole_l2), (unsigned)PAGE_SIZE, TRUE);
++	flush_dcache64(sy_pa(sy_l2), (unsigned)PAGE_SIZE, TRUE);
++	flush_dcache64(sy_pa(sy_mem_l2), (unsigned)PAGE_SIZE, TRUE);
++	printf("PANDORA WLAN: MEM: advertised end %#llx size %#llx filled %#llx\n",
++	    (unsigned long long)((uint64_t)SY_MEM_IOVA + sy_ddr_size),
++	    (unsigned long long)sy_ddr_size,
++	    (unsigned long long)iova);
++	sy_log_sync();
++}
++
 +static int
 +sy_mem_setup(void)
 +{
@@ -5747,6 +5916,7 @@
 +		((uint64_t *)(sy_mem_l3 + (((vm_offset_t)i >> 9) << 12)))[i & 0x1ff] =
 +		    (pa & 0x0000fffffffff000ull) | 0x0060000000000e47ull;
 +	}
++	sy_mem_fill_advertised();
 +	for (i = 0; i < 16; i++)
 +		flush_dcache64(sy_pa(sy_mem_l3 + ((vm_offset_t)i << 12)),
 +		    (unsigned)PAGE_SIZE, TRUE);
@@ -5953,16 +6123,16 @@
 +		0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
 +		0x00, 0x00, 0x00, 0x00, 0x00, 0x00
 +	};
-+	/* One span. Ranges 1 and 2 stay zero. */
-+	static const uint8_t ddr[48] = {
-+		0x00, 0x00, 0x00, 0x18, 0x00, 0x00, 0x00, 0x00,
-+		0x00, 0x00, 0x01, 0x98, 0x00, 0x00, 0x00, 0x00,
-+		0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-+		0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-+		0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-+		0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00
-+	};
++	/* One span. Ranges 1 and 2 stay zero. The size is the mapped prefix. */
++	uint8_t ddr[48];
++	unsigned k;
 +	unsigned at = sy_qmi_hdr(b, 0x00, txn, SY_QMI_WLFW_HOST_CAP_REQ);
++
++	memset(ddr, 0, sizeof(ddr));
++	for (k = 0; k < 8u; k++) {
++		ddr[k] = (uint8_t)((uint64_t)SY_MEM_IOVA >> (8u * k));
++		ddr[8u + k] = (uint8_t)(sy_ddr_size >> (8u * k));
++	}
 +
 +	at = sy_qmi_tlv_u32(b, at, 0x10, 1);			/* num_clients */
 +	at = sy_qmi_tlv_u32(b, at, 0x11, 13);			/* wake_msi */
@@ -6834,8 +7004,8 @@
 +
 +				sy_wlfw_cap_sent = 1;
 +				at = sy_wlfw_host_cap(sy_wlfw_txbuf, sy_wlfw_txn++);
-+				printf("PANDORA WLAN: WLFW host_cap ddr 0x18000000 size 0x98010000 iova 0xaf800000 feature %#x platform 52 qmi %u\n",
-+				    (unsigned)SY_WLFW_FEATURE_LIST, at);
++				printf("PANDORA WLAN: WLFW host_cap ddr 0x18000000 size %#llx iova 0xaf800000 feature %#x platform 52 qmi %u\n",
++				    (unsigned long long)sy_ddr_size, (unsigned)SY_WLFW_FEATURE_LIST, at);
 +				fl = sy_qrtr_frame(frame, SY_QRTR_TYPE_DATA, 0,
 +				    SY_WLFW_QRTR_PORT, src_node, src_port,
 +				    sy_wlfw_txbuf, at);
