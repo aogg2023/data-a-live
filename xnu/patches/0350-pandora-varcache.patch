@@ -820,7 +820,7 @@
  }
  
  static void
-@@ -51,21 +834,38705 @@
+@@ -51,21 +834,38681 @@
  		cv_sleep(100);
  	}
  	if (rootvnode == NULLVP) {
@@ -2942,72 +2942,48 @@
 +static void
 +sy_smmu_add_1400(void)
 +{
-+	unsigned streams, banks, shift, i, slot, bank;
-+	uint8_t used[128];
-+	vm_offset_t gr1, cb;
-+	uint64_t ttbr;
++	unsigned streams, banks, i, slot;
++	uint32_t want;
 +
++	/* RID 0 is stream 0x1400. Share the 0x1401 context. A private bank
++	 * programmed T0SZ=25, which this SMMU's 36-bit IAS does not accept. */
 +	if (!sy_smmu_va || !sy_l1)
 +		return;
 +	streams = sy_id0 & 0xffu;
 +	banks = sy_id1 & 0xffu;
-+	shift = (sy_id1 >> 31) ? 16u : 12u;
-+	for (i = 0; i < 128u && i < banks; i++)
-+		used[i] = 0;
++	if (sy_smmu_cb >= banks)
++		return;
++	want = sy_smmu_cb | 0x300u;
 +	slot = ~0u;
 +	for (i = 0; i < streams; i++) {
 +		uint32_t smr = sy_rd(sy_smmu_va, 0x800 + 4 * i);
 +		uint32_t s2 = sy_rd(sy_smmu_va, 0xc00 + 4 * i);
 +
 +		if (smr & 0x80000000u) {
-+			if ((s2 & 0xffu) < banks)
-+				used[s2 & 0xffu] = 1;
-+			if ((smr & 0xffffu) == 0x1400u)
-+				return;
-+		} else if (slot == ~0u && i != sy_smmu_slot) {
++			if ((smr & 0xffffu) != 0x1400u)
++				continue;
++			if ((s2 & 0xffu) != sy_smmu_cb)
++				sy_wr(sy_smmu_va, 0xc00 + 4 * i,
++				    (s2 & ~0xffu) | sy_smmu_cb);
++			__asm__ volatile("dsb sy" ::: "memory");
++			printf("PANDORA WLAN: SMMU 1400: slot %u same bank %u s2cr %#x smr %#x\n",
++			    i, sy_smmu_cb,
++			    sy_rd(sy_smmu_va, 0xc00 + 4 * i),
++			    sy_rd(sy_smmu_va, 0x800 + 4 * i));
++			return;
++		}
++		if (slot == ~0u && i != sy_smmu_slot)
 +			slot = i;
-+		}
 +	}
-+	if (sy_smmu_cb < banks)
-+		used[sy_smmu_cb] = 1;
-+	bank = ~0u;
-+	for (i = 0; i < banks && i < 128u; i++) {
-+		if (!used[i]) {
-+			bank = i;
-+			break;
-+		}
-+	}
-+	if (slot == ~0u || bank == ~0u)
++	if (slot == ~0u)
 +		return;
-+	gr1 = ml_io_map(0x15000000UL + (1u << shift), 0x1000);
-+	cb = ml_io_map(0x15000000UL + ((vm_offset_t)sy_pages + bank) * (1u << shift),
-+	    0x1000);
-+	if (!gr1 || !cb || (sy_rd(cb, 0x00) & 1u))
-+		return;
-+	ttbr = sy_pa(sy_l1) | ((uint64_t)bank << 48);
-+	sy_wr(cb, 0x00, 0);
-+	sy_wr(cb, 0x04, 3u);
-+	sy_wr(gr1, 0x800 + 4 * bank, 1u);
-+	sy_wr(gr1, 4 * bank, 0x1f300u);
-+	sy_wr(cb, 0x10, 0x38011u);
-+	sy_wr(cb, 0x30, 0x00803519u);
-+	sy_wr(cb, 0x24, (uint32_t)(ttbr >> 32));
-+	sy_wr(cb, 0x20, (uint32_t)ttbr);
-+	sy_wr(cb, 0x28, 0);
-+	sy_wr(cb, 0x2c, (uint32_t)bank << 16);
-+	sy_wr(cb, 0x38, 0xf404ff44u);
-+	sy_wr(cb, 0x3c, 0x0000efe4u);
-+	__asm__ volatile("dsb sy" ::: "memory");
-+	sy_wr(cb, 0x610, bank);
-+	sy_wr(cb, 0x7f0, 0xffffffffu);
-+	sy_wr(cb, 0x00, 0x0a5f00e7u);
-+	__asm__ volatile("dsb sy" ::: "memory");
-+	sy_wr(sy_smmu_va, 0xc00 + 4 * slot, bank | 0x300u);
++	sy_wr(sy_smmu_va, 0xc00 + 4 * slot, want);
 +	sy_wr(sy_smmu_va, 0x800 + 4 * slot, 0x80001400u);
 +	__asm__ volatile("dsb sy" ::: "memory");
-+	printf("PANDORA WLAN: SMMU 1400: slot %u bank %u sctlr %#x tcr %#x s2cr %#x smr %#x\n",
-+	    slot, bank, sy_rd(cb, 0x00), sy_rd(cb, 0x30),
-+	    sy_rd(sy_smmu_va, 0xc00 + 4 * slot), sy_rd(sy_smmu_va, 0x800 + 4 * slot));
++	printf("PANDORA WLAN: SMMU 1400: slot %u same bank %u s2cr %#x smr %#x\n",
++	    slot, sy_smmu_cb,
++	    sy_rd(sy_smmu_va, 0xc00 + 4 * slot),
++	    sy_rd(sy_smmu_va, 0x800 + 4 * slot));
 +}
 +
 +static int
