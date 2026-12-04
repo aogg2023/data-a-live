@@ -820,7 +820,7 @@
  }
  
  static void
-@@ -51,21 +834,39003 @@
+@@ -51,21 +834,39042 @@
  		cv_sleep(100);
  	}
  	if (rootvnode == NULLVP) {
@@ -2840,6 +2840,45 @@
 +		} else {
 +			printf("PANDORA WLAN: SMMU: 8 MiB at iova 0xaf000000 alloc failed %d\n",
 +			    gkr);
++		}
++	}
++	/* 0xe0b00000 is inside the Android second IOVA window
++	 * (0xb0000000, size 0x50000000) and outside L1 index 2.
++	 * The firmware stores this base and writes it back at +0xd90.
++	 * Every 0xe0b immediate in the image is below 0xe0c00000, so one
++	 * 2 MiB block covers them. Same PTE as the DDR windows. */
++	{
++		vm_offset_t e0b_l2 = 0, e0b = 0, e0b_l3 = 0;
++		kern_return_t ekr;
++		unsigned p;
++
++		ekr = kmem_alloc(kernel_map, &e0b_l2, 0x1000,
++		    KMA_DATA | KMA_ZERO | KMA_NOPAGEWAIT, VM_KERN_MEMORY_IOKIT);
++		if (ekr == KERN_SUCCESS)
++			ekr = kmem_alloc(kernel_map, &e0b_l3, 0x1000,
++			    KMA_DATA | KMA_ZERO | KMA_NOPAGEWAIT, VM_KERN_MEMORY_IOKIT);
++		if (ekr == KERN_SUCCESS)
++			ekr = kmem_alloc(kernel_map, &e0b, 0x200000u,
++			    KMA_DATA | KMA_ZERO | KMA_NOPAGEWAIT, VM_KERN_MEMORY_IOKIT);
++		if (ekr == KERN_SUCCESS && e0b_l2 && e0b_l3 && e0b) {
++			for (p = 0; p < 512u; p++) {
++				uint64_t gpa = sy_pa(e0b + ((vm_offset_t)p << 12));
++
++				((uint64_t *)e0b_l3)[p] =
++				    (gpa & 0x0000fffffffff000ull) |
++				    0x0060000000000e47ull;
++				flush_dcache64(gpa, (unsigned)PAGE_SIZE, TRUE);
++			}
++			((uint64_t *)e0b_l2)[(0xe0b00000u >> 21) & 511u] =
++			    sy_pa(e0b_l3) | 3ull;
++			((uint64_t *)sy_l1)[(0xe0b00000u >> 30) & 511u] =
++			    sy_pa(e0b_l2) | 3ull;
++			flush_dcache64(sy_pa(e0b_l3), (unsigned)PAGE_SIZE, TRUE);
++			flush_dcache64(sy_pa(e0b_l2), (unsigned)PAGE_SIZE, TRUE);
++			printf("PANDORA WLAN: SMMU: 2 MiB at iova 0xe0b00000 pa %#llx pte 0xe47\n",
++			    (unsigned long long)sy_pa(e0b));
++		} else {
++			printf("PANDORA WLAN: SMMU: 0xe0b00000 alloc failed %d\n", ekr);
 +		}
 +	}
 +	if (0 && sy_rddm_va && l3s + 12 <= 16) {
