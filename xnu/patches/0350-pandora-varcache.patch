@@ -820,7 +820,7 @@
  }
  
  static void
-@@ -51,21 +834,38891 @@
+@@ -51,21 +834,38918 @@
  		cv_sleep(100);
  	}
  	if (rootvnode == NULLVP) {
@@ -29358,6 +29358,7 @@
 +static vm_offset_t sy_ce2_va;		/* CE2 receive buffers, separate from the 2 MiB window */
 +static vm_offset_t sy_ce2_wc;
 +static vm_offset_t sy_ce2_l3;		/* L3 for IOVA 0x1A200000, sy_mem_l2 row 209 */
++static vm_offset_t sy_ce2_tail_va;	/* row 209 from 0x1A2DC000 to 0x1A400000 */
 +static int
 +sy_mem_hold_ce(void)
 +{
@@ -29376,6 +29377,12 @@
 +		sy_ce2_va = 0;
 +		printf("PANDORA WLAN: MEM: CE2 hold failed %d\n", kr);
 +		return 1;
++	}
++	kr = kmem_alloc(kernel_map, &sy_ce2_tail_va, 0x200000u - (vm_size_t)SY_CE2_BUF_MAP,
++	    KMA_DATA | KMA_ZERO | KMA_NOPAGEWAIT, VM_KERN_MEMORY_IOKIT);
++	if (kr != KERN_SUCCESS || !sy_ce2_tail_va) {
++		sy_ce2_tail_va = 0;
++		printf("PANDORA WLAN: MEM: CE2 tail hold failed %d\n", kr);
 +	}
 +	printf("PANDORA WLAN: MEM: CE hold pa %#llx CE2 pa %#llx\n",
 +	    (unsigned long long)sy_pa(sy_ce_va),
@@ -29830,6 +29837,26 @@
 +		pa = sy_pa(sy_ce2_va + ((vm_offset_t)i << 12));
 +		((uint64_t *)sy_ce2_l3)[i] =
 +		    (pa & 0x0000fffffffff000ull) | 0x0060000000000e47ull;
++	}
++	/* host_cap covers this row through 0x1A400000. The buffers use 0xdc000. */
++	{
++		uint32_t tail = 0x200000u - (uint32_t)SY_CE2_BUF_MAP;
++		uint32_t base = (uint32_t)(SY_CE2_BUF_MAP >> 12);
++		vm_offset_t chunk = 0;
++
++		chunk = sy_ce2_tail_va;
++		if (!chunk || (tail >> 12) == 0) {
++			printf("PANDORA WLAN: MEM: CE2 tail absent\n");
++		} else {
++			for (i = 0; i < (tail >> 12); i++) {
++				pa = sy_pa(chunk + ((vm_offset_t)i << 12));
++				((uint64_t *)sy_ce2_l3)[base + i] =
++				    (pa & 0x0000fffffffff000ull) | 0x0060000000000e47ull;
++				flush_dcache64(pa, (unsigned)PAGE_SIZE, TRUE);
++			}
++			printf("PANDORA WLAN: MEM: CE2 tail 0x1a2dc000..0x1a400000 %u B pa %#llx\n",
++			    tail, (unsigned long long)sy_pa(chunk));
++		}
 +	}
 +	flush_dcache64(sy_pa(sy_ce2_l3), (unsigned)PAGE_SIZE, TRUE);
 +	flush_dcache64(sy_pa(sy_mem_l2), (unsigned)PAGE_SIZE, TRUE);
