@@ -820,7 +820,7 @@
  }
  
  static void
-@@ -51,21 +834,38851 @@
+@@ -51,21 +834,38891 @@
  		cv_sleep(100);
  	}
  	if (rootvnode == NULLVP) {
@@ -5762,15 +5762,28 @@
 +	flush_dcache64(sy_pa((vm_offset_t)l3), (unsigned)PAGE_SIZE, TRUE);
 +}
 +
++static int sy_mem_hold_ce(void);
++
 +static void
 +sy_mem_fill_advertised(void)
 +{
-+	uint64_t iova = (uint64_t)SY_MEM_IOVA + SY_MEM_SIZE;
++	uint64_t iova = 0x1a400000ull;
 +	const uint64_t hole_end = 0xaf000000ull;
 +	uint64_t got = 0;
 +	vm_size_t n;
 +
-+	printf("PANDORA WLAN: MEM: hole fill 0x1a000000..0xaf000000\n");
++	/* Rows 208 and 209 are the CE window and the CE2 buffers. Hold those
++	 * contiguous pages before this loop wires the rest of the span. */
++	if (sy_mem_hold_ce()) {
++		sy_ddr_size = SY_MEM_SIZE;
++		printf("PANDORA WLAN: MEM: advertised end %#llx size %#llx filled %#llx\n",
++		    (unsigned long long)((uint64_t)SY_MEM_IOVA + sy_ddr_size),
++		    (unsigned long long)sy_ddr_size,
++		    (unsigned long long)((uint64_t)SY_MEM_IOVA + SY_MEM_SIZE));
++		sy_log_sync();
++		return;
++	}
++	printf("PANDORA WLAN: MEM: hole fill 0x1a400000..0xaf000000\n");
 +	sy_log_sync();
 +	while (iova < hole_end) {
 +		uint64_t left = hole_end - iova;
@@ -29345,6 +29358,31 @@
 +static vm_offset_t sy_ce2_va;		/* CE2 receive buffers, separate from the 2 MiB window */
 +static vm_offset_t sy_ce2_wc;
 +static vm_offset_t sy_ce2_l3;		/* L3 for IOVA 0x1A200000, sy_mem_l2 row 209 */
++static int
++sy_mem_hold_ce(void)
++{
++	kern_return_t kr;
++
++	kr = kmem_alloc_contig(kernel_map, &sy_ce_va, SY_CE_SIZE, PAGE_MASK, 0, 0,
++	    KMA_DATA | KMA_ZERO | KMA_PERMANENT, VM_KERN_MEMORY_IOKIT);
++	if (kr != KERN_SUCCESS || !sy_ce_va) {
++		sy_ce_va = 0;
++		printf("PANDORA WLAN: MEM: CE hold failed %d\n", kr);
++		return 1;
++	}
++	kr = kmem_alloc_contig(kernel_map, &sy_ce2_va, SY_CE2_BUF_MAP, PAGE_MASK, 0, 0,
++	    KMA_DATA | KMA_ZERO | KMA_PERMANENT, VM_KERN_MEMORY_IOKIT);
++	if (kr != KERN_SUCCESS || !sy_ce2_va) {
++		sy_ce2_va = 0;
++		printf("PANDORA WLAN: MEM: CE2 hold failed %d\n", kr);
++		return 1;
++	}
++	printf("PANDORA WLAN: MEM: CE hold pa %#llx CE2 pa %#llx\n",
++	    (unsigned long long)sy_pa(sy_ce_va),
++	    (unsigned long long)sy_pa(sy_ce2_va));
++	return 0;
++}
++
 +static vm_offset_t sy_ce_wreg;		/* BAR0+0x3000 page holding the window reg */
 +static vm_offset_t sy_ce_win;		/* BAR0+0x80000, length 0x80000 */
 +static uint32_t sy_ce_win_off = 0x00000278u;
@@ -29770,14 +29808,16 @@
 +	uint32_t i;
 +	uint64_t pa;
 +
-+	kr = kmem_alloc_contig(kernel_map, &sy_ce2_va, SY_CE2_BUF_MAP, PAGE_MASK, 0, 0,
-+	    KMA_DATA | KMA_ZERO | KMA_PERMANENT, VM_KERN_MEMORY_IOKIT);
-+	if (kr != KERN_SUCCESS || !sy_ce2_va) {
-+		sy_ce2_va = 0;
-+		printf("PANDORA WLAN: CE2: buffer alloc failed %d\n", kr);
-+		return 1;
++	if (!sy_ce2_va) {
++		kr = kmem_alloc_contig(kernel_map, &sy_ce2_va, SY_CE2_BUF_MAP, PAGE_MASK, 0, 0,
++		    KMA_DATA | KMA_ZERO | KMA_PERMANENT, VM_KERN_MEMORY_IOKIT);
++		if (kr != KERN_SUCCESS || !sy_ce2_va) {
++			sy_ce2_va = 0;
++			printf("PANDORA WLAN: CE2: buffer alloc failed %d\n", kr);
++			return 1;
++		}
++		flush_dcache64(sy_pa(sy_ce2_va), (unsigned)SY_CE2_BUF_MAP, TRUE);
 +	}
-+	flush_dcache64(sy_pa(sy_ce2_va), (unsigned)SY_CE2_BUF_MAP, TRUE);
 +	kr = kmem_alloc(kernel_map, &sy_ce2_l3, 0x1000,
 +	    KMA_DATA | KMA_ZERO | KMA_NOPAGEWAIT, VM_KERN_MEMORY_IOKIT);
 +	if (kr != KERN_SUCCESS || !sy_ce2_l3) {
@@ -29823,8 +29863,6 @@
 +	uint64_t pa;
 +	kern_return_t kr;
 +
-+	if (sy_ce_va)
-+		return 0;
 +	if (sy_ce_window_map())
 +		return 1;
 +	if (!sy_mem_l2 || !sy_l2 || !sy_l3 || !sy_cb_va) {
@@ -29839,14 +29877,16 @@
 +	    sy_ce_rd(SY_CE_BASE_OFF), sy_ce_rd(SY_CE_BASE_OFF + 0x04u));
 +	sy_log_sync();
 +
-+	kr = kmem_alloc_contig(kernel_map, &sy_ce_va, SY_CE_SIZE, PAGE_MASK, 0, 0,
-+	    KMA_DATA | KMA_ZERO | KMA_PERMANENT, VM_KERN_MEMORY_IOKIT);
-+	if (kr != KERN_SUCCESS || !sy_ce_va) {
-+		sy_ce_va = 0;
-+		printf("PANDORA WLAN: CE: 2 MiB contiguous buffer failed %d\n", kr);
-+		return 1;
++	if (!sy_ce_va) {
++		kr = kmem_alloc_contig(kernel_map, &sy_ce_va, SY_CE_SIZE, PAGE_MASK, 0, 0,
++		    KMA_DATA | KMA_ZERO | KMA_PERMANENT, VM_KERN_MEMORY_IOKIT);
++		if (kr != KERN_SUCCESS || !sy_ce_va) {
++			sy_ce_va = 0;
++			printf("PANDORA WLAN: CE: 2 MiB contiguous buffer failed %d\n", kr);
++			return 1;
++		}
++		flush_dcache64(sy_pa(sy_ce_va), (unsigned)SY_CE_SIZE, TRUE);
 +	}
-+	flush_dcache64(sy_pa(sy_ce_va), (unsigned)SY_CE_SIZE, TRUE);
 +	kr = kmem_alloc(kernel_map, &sy_ce_l3, 0x1000,
 +	    KMA_DATA | KMA_ZERO | KMA_NOPAGEWAIT, VM_KERN_MEMORY_IOKIT);
 +	if (kr != KERN_SUCCESS || !sy_ce_l3) {
