@@ -820,7 +820,7 @@
  }
  
  static void
-@@ -51,21 +834,38918 @@
+@@ -51,21 +834,39003 @@
  		cv_sleep(100);
  	}
  	if (rootvnode == NULLVP) {
@@ -6574,6 +6574,91 @@
 +			    ((uint32_t)b[at + 5] << 16) |
 +			    ((uint32_t)b[at + 6] << 24);
 +			sy_wlfw_board_valid = 1;
++		}
++		if (type == 0x10 && tl >= 8) {
++			uint32_t chip = (uint32_t)b[at + 3] |
++			    ((uint32_t)b[at + 4] << 8) |
++			    ((uint32_t)b[at + 5] << 16) |
++			    ((uint32_t)b[at + 6] << 24);
++			uint32_t fam = (uint32_t)b[at + 7] |
++			    ((uint32_t)b[at + 8] << 8) |
++			    ((uint32_t)b[at + 9] << 16) |
++			    ((uint32_t)b[at + 10] << 24);
++
++			printf("PANDORA WLAN: WLFW cap chip id %#x family %#x\n",
++			    chip, fam);
++		}
++		if (type == 0x12 && tl >= 4) {
++			uint32_t soc = (uint32_t)b[at + 3] |
++			    ((uint32_t)b[at + 4] << 8) |
++			    ((uint32_t)b[at + 5] << 16) |
++			    ((uint32_t)b[at + 6] << 24);
++
++			printf("PANDORA WLAN: WLFW cap soc id %#x\n", soc);
++		}
++		if (type == 0x13 && tl >= 4) {
++			uint32_t ver = (uint32_t)b[at + 3] |
++			    ((uint32_t)b[at + 4] << 8) |
++			    ((uint32_t)b[at + 5] << 16) |
++			    ((uint32_t)b[at + 6] << 24);
++			char ts[24];
++			unsigned n = (unsigned)tl - 4u;
++			unsigned k;
++
++			if (n > 16u)
++				n = 16u;
++			for (k = 0; k < n; k++)
++				ts[k] = (char)b[at + 7u + k];
++			ts[n] = 0;
++			printf("PANDORA WLAN: WLFW cap fw ver %#x ts %s\n", ver, ts);
++		}
++		if (type == 0x14 && tl >= 1) {
++			char id[96];
++			unsigned n = tl;
++			unsigned k;
++
++			if (n > 90u)
++				n = 90u;
++			for (k = 0; k < n; k++) {
++				char c = (char)b[at + 3u + k];
++
++				if (c < 32 || c >= 127)
++					break;
++				id[k] = c;
++			}
++			id[k] = 0;
++			printf("PANDORA WLAN: WLFW cap fw build %s\n", id);
++		}
++		if (type == 0x15 && tl >= 1)
++			printf("PANDORA WLAN: WLFW cap num macs %u\n", b[at + 3]);
++		if (type == 0x1a && tl >= 8) {
++			uint64_t caps = 0;
++			unsigned k;
++
++			for (k = 0; k < 8u; k++)
++				caps |= (uint64_t)b[at + 3u + k] << (8u * k);
++			printf("PANDORA WLAN: WLFW cap fw caps %#llx\n",
++			    (unsigned long long)caps);
++		}
++		if (type == 0x1c && tl >= 16) {
++			unsigned nrec = tl / 16u;
++			unsigned r;
++
++			if (nrec > 4u)
++				nrec = 4u;
++			for (r = 0; r < nrec; r++) {
++				uint64_t start = 0, size = 0;
++				unsigned k;
++
++				for (k = 0; k < 8u; k++) {
++					start |= (uint64_t)b[at + 3u + r * 16u + k] << (8u * k);
++					size |= (uint64_t)b[at + 11u + r * 16u + k] << (8u * k);
++				}
++				if (start || size)
++					printf("PANDORA WLAN: WLFW cap dev mem %u start %#llx size %#llx\n",
++					    r, (unsigned long long)start,
++					    (unsigned long long)size);
++			}
 +		}
 +		at += 3u + tl;
 +	}
