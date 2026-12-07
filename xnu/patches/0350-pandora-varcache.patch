@@ -820,7 +820,7 @@
  }
  
  static void
-@@ -51,21 +834,43773 @@
+@@ -51,21 +834,43777 @@
  		cv_sleep(100);
  	}
  	if (rootvnode == NULLVP) {
@@ -36697,19 +36697,25 @@
 +	 * regs after that wait has returned, not before the rings. */
 +	printf("PANDORA WLAN: CNSS and direct link share IOMMU group\n");
 +	sy_host_time_sync();
-+	/* qdss41_trace.txt: 0x41 source 1 is 36 ms after this dmesg line. */
-+	sy_qdss_pull();
++	/* HTC READY has already completed the control response.
++	 * ath12k_htc_wait_target returns at that point. Android boot is
++	 * 15.246503 to 15.367229, 0.120726 s (android_wifi_boot_dmesg.txt
++	 * lines 2938 and 2964). The 500 ms qdss poll and the three copied
++	 * gaps (16078 + 145335 + 256783 us) are host idle in this window.
++	 * wmi16005_trace.txt line 15 puts QDSS 0x41 0.293 s after WMI_INIT,
++	 * so pull only an indication that is already queued. */
++	sy_d1_pump_mhi();
++	sy_ce_pump();
++	if (sy_qdss_ind)
++		sy_qdss_pull();
 +
-+	/* htc_android_20261202.txt line 14: svc=1, no hsend before HTT. */
++	/* htc_android_20261202.txt line 14: svc=1, no hsend before HTT.
++	 * The response loops return when the completion arrives. */
 +	printf("PANDORA WLAN: HTC connect service 1\n");
 +	sy_log_sync();
-+	/* line 14 530.286547 to line 15 530.302625 is 16078 us. */
-+	sy_usleep(16078);
-+	/* line 17 530.302804 to line 18 530.448139 is 145335 us. */
 +	if (sy_d3_htc_connect())
 +		printf("PANDORA WLAN: HTC connect HTT failed\n");
 +	sy_log_sync();
-+	sy_usleep(145335);
 +	if (sy_htc_connect())
 +		return;
 +	for (i = 0; i < 100u && !sy_htc_conn_ok; i++) {
@@ -36736,8 +36742,6 @@
 +			return;
 +	}
 +	printf("PANDORA WLAN: D1: HTC setup complete sent\n");
-+	/* line 24 530.448532 to line 75 530.705315 is 256783 us. */
-+	sy_usleep(256783);
 +	sy_htc_lpass_connect();
 +	sy_host_after_htc();
 +
