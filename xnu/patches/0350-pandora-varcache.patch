@@ -33315,6 +33315,43 @@
 +};
 +
 +static void
++sy_cal_window_sha(const char *tag)
++{
++	unsigned part, i;
++	uint64_t iova = 0;
++	uint32_t sz = 0, n;
++	vm_offset_t va;
++	uint8_t dig[32];
++	const uint32_t want = 0x3f3298u;
++
++	for (part = 0; part < sy_wlfw_mem_n && part < 52u; part++) {
++		if (sy_wlfw_mem[part].type == SY_WLFW_MEM_TYPE_CAL) {
++			iova = sy_wlfw_mem[part].addr;
++			sz = sy_wlfw_mem[part].size;
++			break;
++		}
++	}
++	if (!sy_mem_va || iova < (uint64_t)SY_MEM_IOVA || sz < want ||
++	    (iova - (uint64_t)SY_MEM_IOVA) + (uint64_t)want >
++	    (uint64_t)SY_MEM_SIZE) {
++		printf("PANDORA WLAN: cal win %s skip mem %u iova %#llx sz %u\n",
++		    tag, sy_mem_va ? 1u : 0u, (unsigned long long)iova, sz);
++		sy_log_sync();
++		return;
++	}
++	va = sy_mem_va + (vm_offset_t)(iova - (uint64_t)SY_MEM_IOVA);
++	for (n = 0; n < want; n += (uint32_t)PAGE_SIZE)
++		flush_dcache64(sy_pa(va + n), (unsigned)PAGE_SIZE, TRUE);
++	sy_sha256((const uint8_t *)va, want, dig);
++	printf("PANDORA WLAN: cal win %s sha ", tag);
++	for (i = 0; i < 32u; i++)
++		printf("%02x", dig[i]);
++	printf(" iova %#llx n %u w0 %#x\n",
++	    (unsigned long long)iova, want, *(const uint32_t *)va);
++	sy_log_sync();
++}
++
++static void
 +sy_wlfw_cal_image(void)
 +{
 +	unsigned part, i, o;
@@ -36528,6 +36565,7 @@
 +		printf("PANDORA WLAN: D1: cal done %d after %u ms upload %#llx\n",
 +		    sy_wlfw_cal_done, i * 10u, (unsigned long long)sy_wlfw_cal_upload);
 +		sy_log_sync();
++		sy_cal_window_sha("caldone");
 +		if (!sy_wlfw_cal_done)
 +			return;
 +		at = sy_wlfw_wlan_mode(qmi, sy_wlfw_txn++, SY_WLFW_FW_MODE_OFF);
@@ -36763,6 +36801,7 @@
 +	}
 +
 +	/* 8. WMI_INIT on the WMI_CONTROL endpoint (wmi.c:3470-3492) */
++	sy_cal_window_sha("preinit");
 +	sy_snoc_sample("before-wmi-init");
 +	at = sy_wmi_init_frame(wmi);
 +	printf("PANDORA WLAN: D1: WMI_INIT %u B (chain mask %#x)\n", at,
