@@ -10948,7 +10948,7 @@
 + * 0x27 is DRV|WLAN_EN|AUX_UC. This phone's host_cap does not send 0x13 or 0x1C.
 + * Ranges 1 and 2 stay zero. */
 +static unsigned
-+sy_wlfw_host_cap(uint8_t *b, uint16_t txn)
++sy_wlfw_host_cap(uint8_t *b, uint16_t txn, uint8_t cal_done)
 +{
 +	static const uint8_t mlo[18] = {
 +		0x00, 0x02, 0x00, 0x01, 0x01, 0x01,
@@ -10971,7 +10971,7 @@
 +	at = sy_qmi_tlv_u8(b, at, 0x14, 1);			/* bdf_support */
 +	at = sy_qmi_tlv_u8(b, at, 0x16, 1);			/* m3_support */
 +	at = sy_qmi_tlv_u8(b, at, 0x17, 1);			/* m3_cache_support */
-+	at = sy_qmi_tlv_u8(b, at, 0x1a, 1);			/* cal_done */
++	at = sy_qmi_tlv_u8(b, at, 0x1a, cal_done);		/* 0 cold, 1 after 0x3e */
 +	at = sy_qmi_tlv_str(b, at, 0x1e,
 +	    "Qualcomm Technologies, Inc. Songyuan based on SM8850", 52);
 +	at = sy_qmi_tlv_str(b, at, 0x1f, (const char *)ddr, 48);
@@ -11523,7 +11523,7 @@
 +		0x00, 0x00,
 +	};
 +
-+	n = sy_wlfw_host_cap(sy_qmi_tx, 0x1234);
++	n = sy_wlfw_host_cap(sy_qmi_tx, 0x1234, 1);
 +	total++;
 +	if (n != 7 + 197 || sy_qmi_tx[0] != 0 || sy_qmi_tx[3] != 0x34 ||
 +	    sy_qmi_tx[4] != 0 ||
@@ -11920,9 +11920,9 @@
 +				unsigned fl;
 +
 +				sy_wlfw_cap_sent = 1;
-+				at = sy_wlfw_host_cap(sy_wlfw_txbuf, sy_wlfw_txn++);
-+				printf("PANDORA WLAN: WLFW host_cap ddr 0x18000000 size %#llx iova 0xaf800000 feature %#x platform 52 qmi %u\n",
-+				    (unsigned long long)sy_ddr_size, (unsigned)SY_WLFW_FEATURE_LIST, at);
++				at = sy_wlfw_host_cap(sy_wlfw_txbuf, sy_wlfw_txn++, sy_wlfw_cal_done ? 1 : 0);
++				printf("PANDORA WLAN: WLFW host_cap ddr 0x18000000 size %#llx iova 0xaf800000 feature %#x platform 52 cal %u qmi %u\n",
++				    (unsigned long long)sy_ddr_size, (unsigned)SY_WLFW_FEATURE_LIST, sy_wlfw_cal_done ? 1u : 0u, at);
 +				fl = sy_qrtr_frame(frame, SY_QRTR_TYPE_DATA, 0,
 +				    SY_WLFW_QRTR_PORT, src_node, src_port,
 +				    sy_wlfw_txbuf, at);
