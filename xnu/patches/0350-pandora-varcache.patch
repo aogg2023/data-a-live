@@ -820,7 +820,7 @@
  }
  
  static void
-@@ -51,21 +834,43822 @@
+@@ -51,21 +834,43773 @@
  		cv_sleep(100);
  	}
  	if (rootvnode == NULLVP) {
@@ -36548,122 +36548,73 @@
 +	sy_log_sync();
 +	printf("PANDORA WLAN: D1: mission rails stay at the vote voltage\n");
 +	sy_q6_state_byte("before-mission-mode");
-+	/* 2. MAC, INI, then WLAN_CFG, then mode 7 and mode 4, then mode 0.
-+	 * CFG first (k93 order): once WLAN_MODE moves the firmware into
-+	 * CALIBRATION/OFF, CFG is rejected with QMI error 90 or dropped.
-+	 * 0x154ba3c is BSS 0. 0x193e998(0) returns 0, so the first mode 0
-+	 * takes 0x193efe8 and never calls 0x193e12c. Mode 7 maps to 7.
-+	 * After 0x38, 0x154be80 is 0x0b, which 0x193ee38 requires. Mode 4
-+	 * accepts the 0x0e that mode 7 stores, and 0x193f188 writes 0x0c
-+	 * when memb(0x154b9d0) is 0, so CFG can move that to 0x0d. */
++	/* Android cnss send_sync. ipc lines 470-479: the next QMI is sent
++	 * when the previous response returns. MAC to INI is 0.026125 s,
++	 * INI to CFG is 0.003110 s, CFG to mode 0 is 0.000549 s.
++	 * w16005b already sent WMI cmd 0x16005 at the firmware event and
++	 * event 0x2 still did not arrive, so this path does not send it. */
++	sy_wlfw_wait_msg = SY_QMI_WLFW_MAC_ADDR_REQ;
++	sy_wlfw_wait_result = -1;
 +	at = sy_wlfw_mac(qmi, sy_wlfw_txn++);
 +	if (sy_d1_qmi_send(SY_QMI_WLFW_MAC_ADDR_REQ, qmi, at))
 +		return;
-+	for (i = 0; i < 30u; i++) {
++	for (i = 0; i < 200u && sy_wlfw_wait_result < 0; i++) {
 +		sy_d1_pump_mhi();
-+		sy_usleep(10000);
++		if (sy_wlfw_wait_result >= 0)
++			break;
++		sy_usleep(1000);
 +	}
++	printf("PANDORA WLAN: D1: mac resp %d in %u ms\n",
++	    sy_wlfw_wait_result, i);
++	sy_wlfw_wait_msg = 0;
++	sy_log_sync();
++	sy_wlfw_wait_msg = SY_QMI_WLFW_INI_REQ;
++	sy_wlfw_wait_result = -1;
 +	at = sy_wlfw_ini(qmi, sy_wlfw_txn++);
 +	if (sy_d1_qmi_send(SY_QMI_WLFW_INI_REQ, qmi, at))
 +		return;
-+	for (i = 0; i < 30u; i++) {
++	for (i = 0; i < 200u && sy_wlfw_wait_result < 0; i++) {
 +		sy_d1_pump_mhi();
-+		sy_usleep(10000);
++		if (sy_wlfw_wait_result >= 0)
++			break;
++		sy_usleep(1000);
 +	}
++	printf("PANDORA WLAN: D1: ini resp %d in %u ms\n",
++	    sy_wlfw_wait_result, i);
++	sy_wlfw_wait_msg = 0;
++	sy_log_sync();
++	sy_wlfw_wait_msg = SY_QMI_WLFW_WLAN_CFG_REQ;
++	sy_wlfw_wait_result = -1;
 +	at = sy_wlfw_wlan_cfg(qmi, sy_wlfw_txn++);
 +	if (sy_d1_qmi_send(SY_QMI_WLFW_WLAN_CFG_REQ, qmi, at))
 +		return;
-+	printf("PANDORA WLAN: D1: mission cfg before mode 7\n");
++	printf("PANDORA WLAN: D1: mission cfg before mode 0\n");
 +	sy_log_sync();
-+	for (i = 0; i < 50u; i++) {
++	for (i = 0; i < 200u && sy_wlfw_wait_result < 0; i++) {
 +		sy_d1_pump_mhi();
-+		sy_usleep(10000);
++		if (sy_wlfw_wait_result >= 0)
++			break;
++		sy_usleep(1000);
 +	}
++	printf("PANDORA WLAN: D1: cfg resp %d in %u ms\n",
++	    sy_wlfw_wait_result, i);
++	sy_wlfw_wait_msg = 0;
 +	printf("PANDORA WLAN: D1: mission mode 7 not sent\n");
-+	if (0)
-+		return;
-+	printf("PANDORA WLAN: D1: mission mode 7 after cfg skipped\n");
-+	sy_log_sync();
-+	for (i = 0; i < 50u; i++) {
-+		sy_d1_pump_mhi();
-+		sy_usleep(10000);
-+	}
 +	printf("PANDORA WLAN: D1: mission mode 4 not sent\n");
-+	if (0)
-+		return;
-+	printf("PANDORA WLAN: D1: mission mode 4 after cfg skipped\n");
-+	sy_log_sync();
-+	for (i = 0; i < 50u; i++) {
-+		sy_d1_pump_mhi();
-+		sy_usleep(10000);
-+	}
-+
-+	/* songyuan_lpm: A/B control variable for the LPM/RRI init sequence.
-+	 * 0 (default) = mode 7 then mode 4 already ran before CFG; this block stays off.
-+	 * 1 = replay the calibration lifecycle inside this enumeration before
-+	 *     mission: CAL_REPORT(0) -> mode 7 -> wait 0x3E -> mode 4 -> mode 0.
-+	 *     The phone does this before mission and finishes LPM/RRI init.
-+	 * 2 = force one LPM enter/exit: mode 4 -> short wait -> mode 0.
-+	 * Only host WLAN_MODE ordering changes; firmware and the CBC branch above
-+	 * are untouched.  MHI 255 is watched so an RRI fatal shows up at once. */
-+	if (sy_lpm_var == 1 || sy_lpm_var == 2) {
-+		printf("PANDORA WLAN: D1: LPM control var %d: %s\n", sy_lpm_var,
-+		    sy_lpm_var == 1 ? "calibration replay" : "off/on cycle");
-+		sy_log_sync();
-+		if (sy_lpm_var == 1) {
-+			uint32_t st1;
-+
-+			sy_wlfw_cal_done = 0;
-+			sy_wlfw_cal_upload = 0;
-+			at = sy_wlfw_cal_report(qmi, sy_wlfw_txn++, 0);
-+			if (sy_d1_qmi_send(SY_QMI_WLFW_CAL_REPORT_REQ, qmi, at))
-+				return;
-+			for (i = 0; i < 100u; i++) {
-+				sy_d1_pump_mhi();
-+				sy_usleep(10000);
-+			}
-+			at = sy_wlfw_wlan_mode(qmi, sy_wlfw_txn++,
-+			    SY_WLFW_FW_MODE_CALIBRATION);
-+			if (sy_d1_qmi_send(SY_QMI_WLFW_WLAN_MODE_REQ, qmi, at))
-+				return;
-+			printf("PANDORA WLAN: D1: LPM var 1: mode 7 sent, "
-+			    "waiting 0x3E\n");
-+			sy_log_sync();
-+			for (i = 0; i < 1200u && !sy_wlfw_cal_done; i++) {
-+				st1 = sy_rd(sy_bar_va, 0x48);
-+				if (((st1 >> 8) & 0xffu) == 255u) {
-+					printf("PANDORA WLAN: D1: LPM var 1: MHI "
-+					    "status %#x during cal at %u ms\n",
-+					    st1, i * 10u);
-+					sy_log_sync();
-+					break;
-+				}
-+				sy_d1_pump_mhi();
-+				sy_usleep(10000);
-+			}
-+			printf("PANDORA WLAN: D1: LPM var 1: cal done %d after "
-+			    "%u ms upload %#llx\n", sy_wlfw_cal_done, i * 10u,
-+			    (unsigned long long)sy_wlfw_cal_upload);
-+			sy_log_sync();
-+		}
-+		at = sy_wlfw_wlan_mode(qmi, sy_wlfw_txn++, SY_WLFW_FW_MODE_OFF);
-+		if (sy_d1_qmi_send(SY_QMI_WLFW_WLAN_MODE_REQ, qmi, at))
-+			return;
-+		for (i = 0; i < 100u; i++) {
-+			sy_d1_pump_mhi();
-+			sy_usleep(10000);
-+		}
-+		printf("PANDORA WLAN: D1: LPM control var %d: pre-mode 4 done\n",
-+		    sy_lpm_var);
-+		sy_log_sync();
-+	}
++	sy_wlfw_wait_msg = SY_QMI_WLFW_WLAN_MODE_REQ;
++	sy_wlfw_wait_result = -1;
 +	at = sy_wlfw_wlan_mode(qmi, sy_wlfw_txn++, SY_WLFW_FW_MODE_NORMAL);
 +	if (sy_d1_qmi_send(SY_QMI_WLFW_WLAN_MODE_REQ, qmi, at))
 +		return;
-+	for (i = 0; i < 50u; i++) {
++	for (i = 0; i < 200u && sy_wlfw_wait_result < 0; i++) {
 +		sy_d1_pump_mhi();
-+		sy_usleep(10000);
++		if (sy_wlfw_wait_result >= 0)
++			break;
++		sy_usleep(1000);
 +	}
++	printf("PANDORA WLAN: D1: mode 0 resp %d in %u ms\n",
++	    sy_wlfw_wait_result, i);
++	sy_wlfw_wait_msg = 0;
 +	printf("PANDORA WLAN: D1: WLAN normal mode requested\n");
 +	sy_log_sync();
 +	/* 0x41 is after HTC READY. qmi42d pulled here, at 33.620, and
