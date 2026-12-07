@@ -820,7 +820,7 @@
  }
  
  static void
-@@ -51,21 +834,43816 @@
+@@ -51,21 +834,43864 @@
  		cv_sleep(100);
  	}
  	if (rootvnode == NULLVP) {
@@ -1237,6 +1237,7 @@
 +static void sy_snoc_sample(const char *tag);
 +static void sy_q6_state_byte(const char *tag);
 +static void sy_q6_state_byte_rddm(void);
++static void sy_emit_gate_rddm(void);
 +static void sy_d2_run(void);	/* stage 22: D2 WMI after READY */
 +static int sy_d3_htc_connect(void);	/* stage 23: HTT service, before setup complete */
 +static void sy_d3_version(void);
@@ -34622,6 +34623,52 @@
 +	sy_log_sync();
 +}
 +
++/* calsha ordering: firmware enters EE=3 at 31.946s (0.31s after WMI_INIT
++ * at 31.636s) and the RDDM snapshot is stored at 32.436s, long before the
++ * host 5s READY timeout at 37.618s.  So the dump IS the state at the emit
++ * moment.  The handler/gate CODE addresses (0x193b9a8, 0x193c1c0,
++ * 0x18c528c) sit above 0x17F1000 and are not in the dump, but their side
++ * effects land in Q6-SRAM [0x1400000,0x17F1000) which is.  Read those
++ * natural marks back.  Observation only: no firmware injection, so the
++ * calsha timing is untouched.  VA->file = VA-0x13FFCA8. */
++static void
++sy_emit_gate_rddm(void)
++{
++	static const struct {
++		uint32_t va;
++		const char *name;
++	} marks[] = {
++		{ 0x154c5ccu, "handler-mark" },  /* 0x193b9c4: ID0x28 handler writes obj */
++		{ 0x154c5a8u, "cal-len" },        /* 0x193b88c: writes 0x3f3298 */
++		{ 0x154ba38u, "emit-gate" },      /* 0x193c1c0 reads; 0 -> init path */
++		{ 0x154ba3cu, "mode-byte" },      /* 0x22 mode: 5=cold, 0=mission */
++		{ 0x154c228u, "entryA-bitmap" },  /* 0x18c528c reads; 0 -> skip READY */
++		{ 0x1572b48u, "table28-handler" } /* expect 0x0193b9a8 */
++	};
++	unsigned i;
++	const uint8_t *b = (const uint8_t *)sy_rddm_va;
++
++	if (!sy_rddm_va) {
++		printf("PANDORA WLAN: emit-gate rddm no buffer\n");
++		sy_log_sync();
++		return;
++	}
++	for (i = 0; i < sizeof(marks) / sizeof(marks[0]); i++) {
++		uint32_t fo = marks[i].va - 0x13FFCA8u;
++
++		if ((fo & 3u) == 0 && fo + 4u <= SY_RDDM_SIZE) {
++			uint32_t v = *(const uint32_t *)(b + fo);
++
++			printf("PANDORA WLAN: emit-gate rddm %s @%#x = %#x\n",
++			    marks[i].name, marks[i].va, v);
++		} else {
++			printf("PANDORA WLAN: emit-gate rddm %s @%#x out of range\n",
++			    marks[i].name, marks[i].va);
++		}
++	}
++	sy_log_sync();
++}
++
 +/* VA 0x1540414 in this boot's RDDM is 0xe3980600. Host view is 0x01e80600.
 + * Nine words cover 0x24 bytes. The print is the raw words. */
 +static void
@@ -36084,6 +36131,7 @@
 +		}
 +	}
 +	sy_q6_state_byte_rddm();
++	sy_emit_gate_rddm();
 +	sy_wlfw_dump("hwdiag-rddm", (const uint8_t *)sy_rddm_va, 0x80);
 +	b = (const uint8_t *)sy_rddm_va;
 +	printed = 0;
