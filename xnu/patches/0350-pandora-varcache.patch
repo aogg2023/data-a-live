@@ -820,7 +820,7 @@
  }
  
  static void
-@@ -51,21 +834,43864 @@
+@@ -51,21 +834,43898 @@
  		cv_sleep(100);
  	}
  	if (rootvnode == NULLVP) {
@@ -8331,6 +8331,39 @@
 +}
 +
 +static void
++sy_q6_peek(void)
++{
++	uint32_t old, got, back, i;
++	uint32_t w[64];
++
++	if (!sy_bar_va)
++		return;
++	old = sy_rd(sy_bar_va, 0x3278u);
++	sy_wr(sy_bar_va, 0x3278u, 0x4000003cu);
++	__asm__ volatile("dsb sy" ::: "memory");
++	got = sy_rd(sy_bar_va, 0x3278u);
++	if (got != 0x4000003cu) {
++		sy_wr(sy_bar_va, 0x3278u, old);
++		__asm__ volatile("dsb sy" ::: "memory");
++		printf("PANDORA WLAN: q6fn window %#x want %#x back %#x\n",
++		    got, 0x4000003cu, sy_rd(sy_bar_va, 0x3278u));
++		sy_log_sync();
++		return;
++	}
++	for (i = 0; i < 64u; i++)
++		w[i] = sy_rd(sy_bar_va, 0xe03f8u + i * 4u);
++	sy_wr(sy_bar_va, 0x3278u, old);
++	__asm__ volatile("dsb sy" ::: "memory");
++	back = sy_rd(sy_bar_va, 0x3278u);
++	printf("PANDORA WLAN: q6fn 1e603f8 win %#x old %#x back %#x\n",
++	    got, old, back);
++	for (i = 0; i < 64u; i += 8u)
++		printf("PANDORA WLAN: q6fn %u %#x %#x %#x %#x %#x %#x %#x %#x\n",
++		    i, w[i], w[i + 1], w[i + 2], w[i + 3],
++		    w[i + 4], w[i + 5], w[i + 6], w[i + 7]);
++	sy_log_sync();
++}
++static void
 +sy_rddm_collect(void)
 +{
 +	uint32_t st = 0, w, sum, words, hit;
@@ -8352,6 +8385,7 @@
 +		sy_log_sync();
 +		return;
 +	}
++	sy_q6_peek();
 +	for (w = 0; w < (SY_RDDM_SIZE >> 12); w++)
 +		flush_dcache64(sy_pa(sy_rddm_va + ((vm_offset_t)w << 12)),
 +		    0x1000u, TRUE);
