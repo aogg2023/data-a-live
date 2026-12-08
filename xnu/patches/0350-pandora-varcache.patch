@@ -36899,6 +36899,7 @@
 +	}
 +
 +	/* 8. WMI_INIT on the WMI_CONTROL endpoint (wmi.c:3470-3492) */
++	sy_wlfw_cal_image();
 +	sy_cal_window_sha("preinit");
 +	sy_snoc_sample("before-wmi-init");
 +	at = sy_wmi_init_frame(wmi);
