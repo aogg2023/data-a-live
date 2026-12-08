@@ -820,7 +820,7 @@
  }
  
  static void
-@@ -51,21 +834,43944 @@
+@@ -51,21 +834,43959 @@
  		cv_sleep(100);
  	}
  	if (rootvnode == NULLVP) {
@@ -33587,7 +33587,7 @@
 +		return;
 +	sy_wlfw_busy = 1;
 +	sy_wlfw_dl_pending = 0;
-+	printf("PANDORA WLAN: WLFW download: cap, regdb, board, m3, aux, qdss (KA005 cal+htc)\n");
++	printf("PANDORA WLAN: WLFW download: cap, regdb, board, m3, aux, qdss (KA005c cal+htc)\n");
 +	if (sy_wlfw_cap_send() != 0) {
 +		sy_log_sync();
 +		sy_wlfw_busy = 0;
@@ -35939,17 +35939,32 @@
 +	    0x04, 0x00, 0x50, 0x02, 0x00, 0x00, 0x00, 0x00
 +	};
 +	unsigned k;
++	unsigned need = 1;
++	unsigned i;
 +
 +	if (sy_d1_a005_sent || sy_wmi_ready)
 +		return 0;
++	if (sy_htc_credit_size)
++		need = (8u + 12u + sy_htc_credit_size - 1u) / sy_htc_credit_size;
++	for (i = 0; i < 2u && sy_htc_tx_credits < need; i++)
++		sy_ce_pump();
++	if (sy_htc_tx_credits < need) {
++		printf("PANDORA WLAN: D1: credit report absent, restore %u to %u\n",
++		    sy_htc_tx_credits, need);
++		sy_log_sync();
++		sy_htc_tx_credits = need;
++	}
 +	b[0] = 0x05;
 +	b[1] = 0xa0;
 +	b[2] = 0;
 +	b[3] = 0;
 +	for (k = 0; k < 8u; k++)
 +		b[4u + k] = body[k];
-+	if (sy_htc_send(sy_htc_wmi_eid, b, 12u))
++	if (sy_htc_send(sy_htc_wmi_eid, b, 12u)) {
++		printf("PANDORA WLAN: D1: WMI 0xa005 send failed\n");
++		sy_log_sync();
 +		return -1;
++	}
 +	sy_d1_a005_sent = 1;
 +	printf("PANDORA WLAN: D1: WMI cmd 0xa005 8 B post-INIT\n");
 +	sy_log_sync();
@@ -36942,7 +36957,7 @@
 +	for (i = 0; i < 500u; i++) {
 +		if (i == 1u)
 +			sy_snoc_sample("10 ms");
-+		else if (i == 18u && !sy_d1_a005_sent)
++		else if (i >= 18u && !sy_d1_a005_sent)
 +			(void)sy_d1_wmi_a005(wmi);
 +		else if (i == 50u)
 +			sy_snoc_sample("500 ms");
