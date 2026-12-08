@@ -35951,8 +35951,7 @@
 +	if (sy_htc_send(sy_htc_wmi_eid, b, 12u))
 +		return -1;
 +	sy_d1_a005_sent = 1;
-+	printf("PANDORA WLAN: D1: WMI cmd 0xa005 8 B post-INIT
-");
++	printf("PANDORA WLAN: D1: WMI cmd 0xa005 8 B post-INIT\n");
 +	sy_log_sync();
 +	return 0;
 +}
