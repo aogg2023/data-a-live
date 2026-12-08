@@ -33587,7 +33587,7 @@
 +		return;
 +	sy_wlfw_busy = 1;
 +	sy_wlfw_dl_pending = 0;
-+	printf("PANDORA WLAN: WLFW download: cap, regdb, board, m3, aux, qdss\n");
++	printf("PANDORA WLAN: WLFW download: cap, regdb, board, m3, aux, qdss (M4FIX cal+htc)\n");
 +	if (sy_wlfw_cap_send() != 0) {
 +		sy_log_sync();
 +		sy_wlfw_busy = 0;
@@ -33608,7 +33608,7 @@
 +	}
 +	/* cnss allocates the DDR window once and does not copy a cal image
 +	 * or a type-1 snapshot into it. */
-+	if (0 && sy_wlfw_alive()) {
++	if (sy_wlfw_alive()) {
 +		sy_wlfw_cal_image();
 +		sy_wlfw_t1_head();
 +		sy_wlfw_t1_off();
@@ -35533,7 +35533,7 @@
 +	frame[0] = (uint8_t)eid;
 +	/* htc.c:65-67: every credit-controlled frame sets NEED_CREDIT_UPDATE;
 +	 * the real phone returns only 1 TX credit, so D2 needs the report. */
-+	frame[1] = (eid == sy_htc_wmi_eid) ? 0x01u : 0u;
++	frame[1] = 0u;	/* match qca_cld3 htc_send_pkt: flags stay 0 */
 +	frame[2] = (uint8_t)len;
 +	frame[3] = (uint8_t)(len >> 8);
 +	frame[4] = 0;
