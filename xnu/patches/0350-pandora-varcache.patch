@@ -820,7 +820,7 @@
  }
  
  static void
-@@ -51,21 +834,43938 @@
+@@ -51,21 +834,43934 @@
  		cv_sleep(100);
  	}
  	if (rootvnode == NULLVP) {
@@ -33899,11 +33899,9 @@
 +		sy_wr(dbi, 0x80Cu, (gen3 & 0xFFFFE0FFUL) | (1UL << 8));	/* speed field: Gen1 */
 +		sy_wr(dbi, 0x8BCu, sy_rd(dbi, 0x8BCu) | 1);		/* DBI_RO_WR_EN */
 +		lnk2 = sy_rd(dbi, 0xA0u);
-+		/* WCN7850 (17cb:110e) known issue: Gen3 equalization programming makes the link
-+		 * fail to train (LKML: X1E80100 Surface Pro 11; forcing max-link-speed=<1> makes
-+		 * the same card train and probe). Train Gen1 only here; the DT
-+		 * target-link-speed speed change belongs after the link is up. */
-+		sy_wr(dbi, 0xA0u, (lnk2 & ~0xFUL) | 1);			/* Link Control 2: Gen1 only */
++		/* Android probe LNKSTA is 0x1023 (Gen3 x2, android_cnss_ipc.txt:95).
++		 * Link Control 2 target speed 3. No retrain in this boot. */
++		sy_wr(dbi, 0xA0u, (lnk2 & ~0xFUL) | 3);			/* Link Control 2: Gen3 */
 +		{
 +			uint32_t dcs = sy_rd(dbi, 0x78u);
 +
@@ -36349,11 +36347,9 @@
 +		sy_wr(dbi, 0x80Cu, (gen3 & 0xFFFFE0FFUL) | (1UL << 8));	/* speed field: Gen1 */
 +		sy_wr(dbi, 0x8BCu, sy_rd(dbi, 0x8BCu) | 1);		/* DBI_RO_WR_EN */
 +		lnk2 = sy_rd(dbi, 0xA0u);
-+		/* WCN7850 (17cb:110e) known issue: Gen3 equalization programming makes the link
-+		 * fail to train (LKML: X1E80100 Surface Pro 11; forcing max-link-speed=<1> makes
-+		 * the same card train and probe). Train Gen1 only here; the DT
-+		 * target-link-speed speed change belongs after the link is up. */
-+		sy_wr(dbi, 0xA0u, (lnk2 & ~0xFUL) | 1);			/* Link Control 2: Gen1 only */
++		/* Android probe LNKSTA is 0x1023 (Gen3 x2, android_cnss_ipc.txt:95).
++		 * Link Control 2 target speed 3. No retrain in this boot. */
++		sy_wr(dbi, 0xA0u, (lnk2 & ~0xFUL) | 3);			/* Link Control 2: Gen3 */
 +		{
 +			uint32_t dcs = sy_rd(dbi, 0x78u);
 +
