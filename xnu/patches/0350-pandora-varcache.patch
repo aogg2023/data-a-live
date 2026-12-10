@@ -820,7 +820,7 @@
  }
  
  static void
-@@ -51,21 +834,43958 @@
+@@ -51,21 +834,43956 @@
  		cv_sleep(100);
  	}
  	if (rootvnode == NULLVP) {
@@ -33878,6 +33878,14 @@
 +		sy_wr(dbi, 0x8BCu, sy_rd(dbi, 0x8BCu) | 1);		/* DBI_RO_WR_EN */
 +		v = sy_rd(dbi, 0x08u);
 +		sy_wr(dbi, 0x08u, (v & 0xFFUL) | (0x060400UL << 8));	/* class: PCI bridge */
++		{
++			uint32_t plc = sy_rd(dbi, 0x710u);
++			uint32_t cap = sy_rd(dbi, 0x7Cu);
++
++			/* set_link_width(x1) before PERST, pci-msm.c:6143 then 6166. */
++			sy_wr(dbi, 0x710u, (plc & ~0x3F0000UL) | (1UL << 16));
++			sy_wr(dbi, 0x7Cu, (cap & ~0x3F0UL) | (1UL << 4));
++		}
 +		sy_wr(dbi, 0x8BCu, sy_rd(dbi, 0x8BCu) & ~1UL);
 +		sy_wr(parf, 0x2C4u, sy_rd(parf, 0x2C4u) & ~1UL);	/* fal10_veto override off */
 +		sy_wr(parf, 0x2C4u, sy_rd(parf, 0x2C4u) | 0x100UL);	/* width upscaling support */
@@ -33910,15 +33918,6 @@
 +			sy_wr(dbi, 0x78u, (dcs & ~0x7000UL) | (5UL << 12));	/* TLP read size 0x5 */
 +		}
 +		/* Gen3 EQ / preset programming is deliberately skipped. */
-+		{
-+			uint32_t plc = sy_rd(dbi, 0x710u);
-+			uint32_t cap = sy_rd(dbi, 0x7Cu);
-+
-+			/* pci-msm.c set_link_width(x1): PORT_LINK_CTRL[21:16]=1,
-+			 * LNKCAP max width [9:4]=1. 0x80C lane count is already 1. */
-+			sy_wr(dbi, 0x710u, (plc & ~0x3F0000UL) | (1UL << 16));
-+			sy_wr(dbi, 0x7Cu, (cap & ~0x3F0UL) | (1UL << 4));
-+		}
 +		sy_wr(dbi, 0x8BCu, sy_rd(dbi, 0x8BCu) & ~1UL);
 +		printf("PANDORA WLAN: link speed config: 0x80C %#x 0xA0 %#x 0x710 %#x 0x7C %#x\n",
 +		    sy_rd(dbi, 0x80Cu), sy_rd(dbi, 0xA0u),
@@ -36338,6 +36337,14 @@
 +		sy_wr(dbi, 0x8BCu, sy_rd(dbi, 0x8BCu) | 1);		/* DBI_RO_WR_EN */
 +		v = sy_rd(dbi, 0x08u);
 +		sy_wr(dbi, 0x08u, (v & 0xFFUL) | (0x060400UL << 8));	/* class: PCI bridge */
++		{
++			uint32_t plc = sy_rd(dbi, 0x710u);
++			uint32_t cap = sy_rd(dbi, 0x7Cu);
++
++			/* set_link_width(x1) before PERST, pci-msm.c:6143 then 6166. */
++			sy_wr(dbi, 0x710u, (plc & ~0x3F0000UL) | (1UL << 16));
++			sy_wr(dbi, 0x7Cu, (cap & ~0x3F0UL) | (1UL << 4));
++		}
 +		sy_wr(dbi, 0x8BCu, sy_rd(dbi, 0x8BCu) & ~1UL);
 +		sy_wr(parf, 0x2C4u, sy_rd(parf, 0x2C4u) & ~1UL);	/* fal10_veto override off */
 +		sy_wr(parf, 0x2C4u, sy_rd(parf, 0x2C4u) | 0x100UL);	/* width upscaling support */
@@ -36370,15 +36377,6 @@
 +			sy_wr(dbi, 0x78u, (dcs & ~0x7000UL) | (5UL << 12));	/* TLP read size 0x5 */
 +		}
 +		/* Gen3 EQ / preset programming is deliberately skipped. */
-+		{
-+			uint32_t plc = sy_rd(dbi, 0x710u);
-+			uint32_t cap = sy_rd(dbi, 0x7Cu);
-+
-+			/* pci-msm.c set_link_width(x1): PORT_LINK_CTRL[21:16]=1,
-+			 * LNKCAP max width [9:4]=1. 0x80C lane count is already 1. */
-+			sy_wr(dbi, 0x710u, (plc & ~0x3F0000UL) | (1UL << 16));
-+			sy_wr(dbi, 0x7Cu, (cap & ~0x3F0UL) | (1UL << 4));
-+		}
 +		sy_wr(dbi, 0x8BCu, sy_rd(dbi, 0x8BCu) & ~1UL);
 +		printf("PANDORA WLAN: link speed config: 0x80C %#x 0xA0 %#x 0x710 %#x 0x7C %#x\n",
 +		    sy_rd(dbi, 0x80Cu), sy_rd(dbi, 0xA0u),
