@@ -820,7 +820,7 @@
  }
  
  static void
-@@ -51,21 +834,43934 @@
+@@ -51,21 +834,43963 @@
  		cv_sleep(100);
  	}
  	if (rootvnode == NULLVP) {
@@ -35739,6 +35739,33 @@
 +	return sy_qmi_finish(b, at);
 +}
 +
++/* pci-msm.c set_link_bandwidth: speed only. Called after the link is already up.
++ * Android does this 0.052 s after CALIBRATION, and again before mission WMI. */
++static void
++sy_link_retrain_gen1(const char *tag)
++{
++	uint32_t lnk2, ctl, sta;
++	unsigned i;
++
++	if (sy_rd(dbi, 0) == 0xffffffffUL) {
++		printf("PANDORA WLAN: retrain %s DBI not readable\n", tag);
++		return;
++	}
++	lnk2 = sy_rd(dbi, 0xA0u);
++	sy_wr(dbi, 0xA0u, (lnk2 & ~0xFUL) | 1u);	/* PCI_EXP_LNKCTL2 TLS Gen1 */
++	ctl = sy_rd(dbi, 0x80u);
++	sy_wr(dbi, 0x80u, ctl | 0x20u);		/* PCI_EXP_LNKCTL_RL */
++	sta = sy_rd(dbi, 0x80u);
++	for (i = 0; i < 20u; i++) {
++		if (((sta >> 16) & 0xfu) == 1u)
++			break;
++		delay_for_interval(1, NSEC_PER_MSEC);
++		sta = sy_rd(dbi, 0x80u);
++	}
++	printf("PANDORA WLAN: retrain %s 0xA0 %#x dbi80 %#x\n",
++	    tag, sy_rd(dbi, 0xA0u), sta);
++}
++
 +/* QMI_WLANFW_WLAN_MODE_REQ. This phone encodes mode and hw_debug 0.
 + * qmi_diff_trace.txt msgid 0x22 is plen 11. TLV 0x14 and 0x15 are absent. */
 +static unsigned
@@ -36664,6 +36691,7 @@
 +			return;
 +		printf("PANDORA WLAN: D1: WLAN calibration mode 7 requested\n");
 +		sy_log_sync();
++		sy_link_retrain_gen1("cal");
 +		sy_supplies_unvote();
 +		for (i = 0; i < 1200u && !sy_wlfw_cal_done; i++) {
 +			uint32_t st = sy_rd(sy_bar_va, 0x48);
@@ -36919,6 +36947,7 @@
 +	/* 8. WMI_INIT on the WMI_CONTROL endpoint (wmi.c:3470-3492) */
 +	sy_cal_window_sha("preinit");
 +	sy_snoc_sample("before-wmi-init");
++	sy_link_retrain_gen1("mission");
 +	at = sy_wmi_init_frame(wmi);
 +	printf("PANDORA WLAN: D1: WMI_INIT %u B (chain mask %#x)\n", at,
 +	    (sy_wmi_rf_chains >= 1u && sy_wmi_rf_chains <= 4u) ?
