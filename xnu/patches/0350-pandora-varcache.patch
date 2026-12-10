@@ -33488,58 +33488,6 @@
 +}
 +
 +static void
-+sy_wlfw_t1_off(void)
-+{
-+	unsigned part;
-+	uint64_t iova = 0;
-+	uint32_t sz = 0;
-+	vm_offset_t va;
-+	unsigned i;
-+	uint8_t *rc;
-+	const uint32_t off = 0x1ec000u;
-+	const uint32_t n = 384u;
-+
-+	for (part = 0; part < sy_wlfw_mem_n && part < 52; part++) {
-+		if (sy_wlfw_mem[part].type == SY_WLFW_MEM_TYPE_DDR) {
-+			iova = sy_wlfw_mem[part].addr;
-+			sz = sy_wlfw_mem[part].size;
-+			break;
-+		}
-+	}
-+	if (!sy_mem_va || iova < SY_MEM_IOVA || sz < off + n ||
-+	    (iova - SY_MEM_IOVA) + (uint64_t)off + n >
-+	    (uint64_t)(SY_MEM_SIZE - SY_MEM_FILES)) {
-+		printf("PANDORA WLAN: T1 off skipped mem %u iova %#llx size %u\n",
-+		    sy_mem_va ? 1u : 0u, (unsigned long long)iova, sz);
-+		return;
-+	}
-+	va = sy_mem_va + (vm_offset_t)(iova - SY_MEM_IOVA) + off;
-+	for (i = 0; i < n; i++)
-+		((uint8_t *)va)[i] = 0xaa;
-+	flush_dcache64(sy_pa(va), (unsigned)PAGE_SIZE, TRUE);
-+	__asm__ volatile("dsb sy" ::: "memory");
-+	sy_wlfw_dump("t1 0x1ec000", (const uint8_t *)va, n);
-+	if (sz < 0x1ec580u + 64u ||
-+	    (iova - SY_MEM_IOVA) + 0x1ec580ull + 64u >
-+	    (uint64_t)(SY_MEM_SIZE - SY_MEM_FILES)) {
-+		printf("PANDORA WLAN: T1 rc skipped size %u\n", sz);
-+	} else {
-+		rc = (uint8_t *)(sy_mem_va +
-+		    (vm_offset_t)(iova - SY_MEM_IOVA) + 0x1ec580u);
-+		rc[16] = 0xae;
-+		rc[17] = 0x72;
-+		rc[18] = 0xe3;
-+		rc[24] = 0x24;
-+		rc[25] = 0x26;
-+		rc[26] = 0xb5;
-+		rc[27] = 0x32;
-+		flush_dcache64(sy_pa(va), (unsigned)PAGE_SIZE, TRUE);
-+		__asm__ volatile("dsb sy" ::: "memory");
-+		sy_wlfw_dump("t1 0x1ec580", rc, 64u);
-+	}
-+}
-+
-+static void
 +sy_wlfw_t1_base_dump(const char *when)
 +{
 +	uint32_t i, nz, w;
@@ -33606,12 +33554,11 @@
 +		sy_wlfw_bdf_send("bd_songyuan.elf", 1);
 +		sy_wlfw_t1_base_dump("after elf");
 +	}
-+	/* cnss allocates the DDR window once and does not copy a cal image
-+	 * or a type-1 snapshot into it. */
++	/* cnss does not fill type 1. 0x1ec000/0x580 is CRASH_DBG
++	 * (amss 0x18c57d4, name 0x1b0b4bd). Leave those bytes 0. */
 +	if (sy_wlfw_alive()) {
 +		sy_wlfw_cal_image();
 +		sy_wlfw_t1_head();
-+		sy_wlfw_t1_off();
 +	}
 +	printf("PANDORA WLAN: WLFW mem: host leaves the firmware bytes\n");
 +	if (sy_wlfw_alive())
