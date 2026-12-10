@@ -820,7 +820,7 @@
  }
  
  static void
-@@ -51,21 +834,43966 @@
+@@ -51,21 +834,43968 @@
  		cv_sleep(100);
  	}
  	if (rootvnode == NULLVP) {
@@ -33881,7 +33881,8 @@
 +		sy_wr(dbi, 0x8BCu, sy_rd(dbi, 0x8BCu) & ~1UL);
 +		sy_wr(parf, 0x2C4u, sy_rd(parf, 0x2C4u) & ~1UL);	/* fal10_veto override off */
 +		sy_wr(parf, 0x2C4u, sy_rd(parf, 0x2C4u) | 0x100UL);	/* width upscaling support */
-+		sy_wr(dbi, 0x714u, sy_rd(dbi, 0x714u) & ~0x20UL);	/* LANE_SKEW_OFF bit5 */
++		sy_wr(dbi, 0x714u, sy_rd(dbi, 0x714u) | 0x20UL);	/* LANE_SKEW_OFF bit5 set, pci-msm.c:6160 */
++		printf("PANDORA WLAN: lane skew 0x714 %#x\n", sy_rd(dbi, 0x714u));
 +	}
 +	delay_for_interval(16, NSEC_PER_MSEC);	/* same 15.751 ms window as the CBC link */
 +	sy_pin_level(PIN_PERST, IO_HIGH);		/* vendor msm_pcie_config_perst: deassert = 1 - on (high) */
@@ -36359,7 +36360,8 @@
 +		sy_wr(dbi, 0x8BCu, sy_rd(dbi, 0x8BCu) & ~1UL);
 +		sy_wr(parf, 0x2C4u, sy_rd(parf, 0x2C4u) & ~1UL);	/* fal10_veto override off */
 +		sy_wr(parf, 0x2C4u, sy_rd(parf, 0x2C4u) | 0x100UL);	/* width upscaling support */
-+		sy_wr(dbi, 0x714u, sy_rd(dbi, 0x714u) & ~0x20UL);	/* LANE_SKEW_OFF bit5 */
++		sy_wr(dbi, 0x714u, sy_rd(dbi, 0x714u) | 0x20UL);	/* LANE_SKEW_OFF bit5 set, pci-msm.c:6160 */
++		printf("PANDORA WLAN: lane skew 0x714 %#x\n", sy_rd(dbi, 0x714u));
 +	}
 +	delay_for_interval(16, NSEC_PER_MSEC);	/* CBC: dmesg 14.010517-13.994766 = 15.751 ms */
 +	sy_pin_level(PIN_PERST, IO_HIGH);		/* vendor msm_pcie_config_perst: deassert = 1 - on (high) */
