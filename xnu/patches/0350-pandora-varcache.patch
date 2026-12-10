@@ -820,7 +820,7 @@
  }
  
  static void
-@@ -51,21 +834,43963 @@
+@@ -51,21 +834,43966 @@
  		cv_sleep(100);
  	}
  	if (rootvnode == NULLVP) {
@@ -8773,7 +8773,7 @@
 + * (5 power states, 2 PERF_OL VCDs, 16 BW_PT nodes). Without the vote the core never leaves
 + * reset: PARF answers while DBI and the config window stay all ones. */
 +static bool
-+sy_crm_d0(void)
++sy_crm_d0(uint32_t lvl)
 +{
 +	uint32_t update, ch, mask, busy = ~0U;
 +	unsigned res, pwr, tries;
@@ -8795,7 +8795,7 @@
 +		for (pwr = 0; pwr < SY_CRM_NUM_PWR; pwr++)
 +			sy_wr(crm, SY_CRM_PWR_ST0 + pwr * 4 + ch * SY_CRM_PWR_CHN +
 +			    res * SY_CRM_RES_DIST,
-+			    (res == 0 && pwr < 2) ? SY_CRM_D0_PERF_LVL : 0);
++			    (res == 0 && pwr < 2) ? lvl : 0);
 +	/* Vendor crm-v2.c D0 only writes PERF_OL (two power states); BW_PT is not
 +	 * touched for D0, so no zero flush is issued here either. */
 +	sy_wr(crm, SY_CRM_CHN_UPDATE, 1U << ch);
@@ -8806,8 +8806,8 @@
 +			break;
 +		sy_usleep(100);
 +	}
-+	printf("PANDORA WLAN: CRM D0: chn_update %#x channel %u: switch %s after %u tries (busy %#x)\n",
-+	    update, ch, busy == mask ? "complete" : "timeout", tries + 1, busy);
++	printf("PANDORA WLAN: CRM D0: lvl %u chn_update %#x channel %u: switch %s after %u tries (busy %#x)\n",
++	    lvl, update, ch, busy == mask ? "complete" : "timeout", tries + 1, busy);
 +	return busy == mask;
 +}
 +
@@ -33820,7 +33820,7 @@
 +		(void)PE_parse_boot_argn("pandora_crm", &crm_on, sizeof(crm_on));
 +		if (crm_on) {
 +			printf("PANDORA WLAN: step %u: CRM D0 (power state vote)\n", sy_step);
-+			if (!sy_crm_d0())
++			if (!sy_crm_d0(SY_CRM_D0_PERF_LVL))
 +				printf("PANDORA WLAN: CRM D0 did not complete; the controller may stay off\n");
 +		}
 +	}
@@ -35764,6 +35764,9 @@
 +	}
 +	printf("PANDORA WLAN: retrain %s 0xA0 %#x dbi80 %#x\n",
 +	    tag, sy_rd(dbi, 0xA0u), sta);
++	/* scale_link_bandwidth after a downward speed change: Gen1 + L1SS = 2. */
++	if (((sta >> 16) & 0xfu) == 1u)
++		(void)sy_crm_d0(2);
 +}
 +
 +/* QMI_WLANFW_WLAN_MODE_REQ. This phone encodes mode and hw_debug 0.
