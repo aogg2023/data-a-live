@@ -820,7 +820,7 @@
  }
  
  static void
-@@ -51,21 +834,43966 @@
+@@ -51,21 +834,43968 @@
  		cv_sleep(100);
  	}
  	if (rootvnode == NULLVP) {
@@ -35751,6 +35751,8 @@
 +		printf("PANDORA WLAN: retrain %s DBI not readable\n", tag);
 +		return;
 +	}
++	/* Bit 5 stays clear through the cold train. Set it only for this retrain. */
++	sy_wr(dbi, 0x714u, sy_rd(dbi, 0x714u) | 0x20UL);
 +	lnk2 = sy_rd(dbi, 0xA0u);
 +	sy_wr(dbi, 0xA0u, (lnk2 & ~0xFUL) | 1u);	/* PCI_EXP_LNKCTL2 TLS Gen1 */
 +	ctl = sy_rd(dbi, 0x80u);
@@ -35762,8 +35764,8 @@
 +		delay_for_interval(1, NSEC_PER_MSEC);
 +		sta = sy_rd(dbi, 0x80u);
 +	}
-+	printf("PANDORA WLAN: retrain %s 0xA0 %#x dbi80 %#x\n",
-+	    tag, sy_rd(dbi, 0xA0u), sta);
++	printf("PANDORA WLAN: retrain %s 0x714 %#x 0xA0 %#x dbi80 %#x\n",
++	    tag, sy_rd(dbi, 0x714u), sy_rd(dbi, 0xA0u), sta);
 +	/* scale_link_bandwidth after a downward speed change: Gen1 + L1SS = 2. */
 +	if (((sta >> 16) & 0xfu) == 1u)
 +		(void)sy_crm_d0(2);
