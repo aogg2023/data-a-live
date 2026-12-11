@@ -7085,7 +7085,7 @@ new file mode 100644
 index 0000000000000000000000000000000000000000..0000000000000000000000000000000000000000
 --- /dev/null
 +++ b/iokit/Kernel/arm/SongyuanUsbNub.cpp
-@@ -0,0 +1,595 @@
+@@ -0,0 +1,619 @@
 +/*
 + * Publish Apple's AppleNubSynopsysOTGDevice (20H392) on this phone's DWC3.
 + *
@@ -7570,6 +7570,29 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +	printf("SONGYUAN USB: embedded arbitrator field %d\n", arbitrator ? 1 : 0);
 +}
 +
++/*
++ * Synopsys start calls vtable+0x740. That returns 1 only when arbitrator+0x1d8
++ * is the device-cable singleton (booted compare at 0xfffffff005062a78 against
++ * the force-usb-device pair). A 0 return skips vtable+0x658 and start still
++ * returns true, leaving DCTL run clear. k_usb19: DSTS 00d322bc, no 05ac.
++ * force-usb-device=1 makes arbitrator start store that singleton at +0x1c0
++ * (store at 0xfffffff004afa0b8). Nothing copies it to +0x1d8 without a cable
++ * event, so copy it here.
++ */
++static void
++su_device_cable(IOService *arbitrator)
++{
++	uint8_t *bytes = reinterpret_cast<uint8_t *>(arbitrator);
++	IOService *forced = *reinterpret_cast<IOService **>(bytes + 0x1c0);
++
++	printf("SONGYUAN USB: force cable %d\n", forced ? 1 : 0);
++	if (forced) {
++		*reinterpret_cast<IOService **>(bytes + 0x1d8) = forced;
++	}
++	printf("SONGYUAN USB: cable field %d\n",
++	    (*reinterpret_cast<IOService **>(bytes + 0x1d8)) ? 1 : 0);
++}
++
 +static IOService *
 +su_embedded(IOService *platform, IOService *arbitrator, const char **why)
 +{
@@ -7598,6 +7621,7 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +		OSSafeReleaseNULL(obj);
 +		return NULL;
 +	}
++	su_device_cable(arbitrator);
 +	su_embedded_arbitrator(svc, arbitrator);
 +	if (!svc->attach(platform) || !svc->inPlane(gIOServicePlane)) {
 +		*why = "provider attach failed";
