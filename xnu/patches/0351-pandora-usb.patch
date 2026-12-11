@@ -7091,11 +7091,11 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 + *
 + * The class comes from the prelinked kext. Its constructor sizes the instance at
 + * 0x438. start() reads clock-mask, fifo-depth, num-of-eps, eps-dir-bitmap,
-+ * ahb-burst and function-usb_500_100 through getProperty, and maps register
++ * ahb-burst through getProperty, and maps register
 + * index 0 from the provider. Those values are the usb-device node in
 + * DeviceTree.d22ap (little-endian): clock-mask 2, fifo-depth 0x820, num-of-eps
 + * 14, eps-dir-bitmap 0x264, ahb-burst 14, product-version 0x1003, vendor-id
-+ * 0x05ac, product-id 0x12a8, and the 12-byte function-usb_500_100. phy-id is
++ * 0x05ac, product-id 0x12a8. function-usb_500_100 is not set. phy-id is
 + * absent on that node and the code skips a null result. Properties are OSData,
 + * the same type the device tree publishes.
 + *
@@ -7168,9 +7168,6 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +static bool
 +su_props(IOService *svc)
 +{
-+	static const uint8_t fn[12] = {
-+		0xcf, 0x00, 0x00, 0x00, 'G', 'R', 'H', 'C', 0x00, 0x00, 0x00, 0x00
-+	};
 +	static const uint8_t vendor[] = { 'A', 'p', 'p', 'l', 'e', ' ', 'I', 'n', 'c', '.', 0 };
 +	static const struct {
 +		const char *key;
@@ -7193,8 +7190,11 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +			return false;
 +		}
 +	}
-+	return su_set_data(svc, "function-usb_500_100", fn, sizeof(fn))
-+	    && su_set_data(svc, "vendor-string", vendor, sizeof(vendor));
++	/* function-usb_500_100 is omitted. Its first u32 is phandle 0xCF.
++	 * start waits forever on IOFunctionParent000000CF, and this phone
++	 * has no AppleARMFunction with that property. A missing property
++	 * returns NULL and start continues. */
++	return su_set_data(svc, "vendor-string", vendor, sizeof(vendor));
 +}
 +
 +static bool
