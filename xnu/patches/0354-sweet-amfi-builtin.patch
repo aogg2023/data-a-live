@@ -1,0 +1,34 @@
+diff --git a/bsd/kern/sweet_amfi.c b/bsd/kern/sweet_amfi.c
+--- a/bsd/kern/sweet_amfi.c
++++ b/bsd/kern/sweet_amfi.c
+@@ -248,11 +248,8 @@ sweet_amfi_register(void)
+ static void
+ sweet_amfi_register(void)
+ {
+-	kernel_segment_command_t *prelink = getsegbyname("__PRELINK_TEXT");
+-	if (amfi != NULL || (prelink != NULL && prelink->vmsize != 0)) {
+-		/* Original kexts are prelinked (PANDORA, tools/mkprelink.py, always with AMFI):
+-		 * the original AMFI registers the interface while the security extensions load. */
+-		printf("SWEET AMFI: original AMFI prelinked; built-in not registered\n");
++	if (amfi != NULL) {
++		printf("SWEET AMFI: interface already set; built-in not registered\n");
+ 		return;
+ 	}
+ 	sweet_amfi_builtin = true;
+diff --git a/libkern/c++/OSKext.cpp b/libkern/c++/OSKext.cpp
+--- a/libkern/c++/OSKext.cpp
++++ b/libkern/c++/OSKext.cpp
+@@ -8326,7 +8326,12 @@
+ 			if (!executable) {
+ 				panic("NativePrelink: early security initializer outside module code");
+ 			}
+-			((void (*)(void))target)();
++			if (strcmp(getIdentifierCString(),
++			    "com.apple.driver.AppleMobileFileIntegrity") == 0) {
++				printf("SWEET AMFI: original initializer not called\n");
++			} else {
++				((void (*)(void))target)();
++			}
+ 	#else
+ 			panic("NativePrelink: early security initializer requires MAC framework");
+ 	#endif
