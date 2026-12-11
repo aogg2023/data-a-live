@@ -5,6 +5,10 @@
 # 0351-pandora-usb.patch hunk on bsd/dev/pandora_cachevol.c, whose post-0350 content is known.
 set -e
 f=bsd/conf/files
+if ! grep -q 'SongyuanUsbNub.cpp' iokit/conf/files; then
+	printf '\niokit/Kernel/arm/SongyuanUsbNub.cpp\t\t\toptional iokitcpp\n' >> iokit/conf/files
+	echo "0351: appended SongyuanUsbNub.cpp to iokit/conf/files"
+fi
 if grep -q '^bsd/dev/pandora_usb\.c' "$f"; then
 	echo "0351: conf/files already lists pandora_usb.c"
 	exit 0
@@ -13,6 +17,7 @@ cat >> "$f" <<'EOF'
 
 # 0351: DWC3 device-mode USB serial console (boot-arg pandora_usb=2 qcom-usb-debug=1)
 bsd/dev/pandora_usb.c			standard
+bsd/dev/songyuan_usb_hw.c		standard
 bsd/dev/qcomusb/kernel/QcomXnuUsbDebug.c		standard
 bsd/dev/qcomusb/kernel/QcomUsbScreenshot.c		standard
 bsd/dev/qcomusb/usb/Dwc3.c		standard
