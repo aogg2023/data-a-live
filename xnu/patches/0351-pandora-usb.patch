@@ -6285,7 +6285,7 @@ new file mode 100644
 index 0000000000000000000000000000000000000000..0000000000000000000000000000000000000000
 --- /dev/null
 +++ b/bsd/dev/songyuan_usb_hw.c
-@@ -0,0 +1,784 @@
+@@ -0,0 +1,785 @@
 +/*
 + * songyuan USB hardware bring-up for boot-arg usb=1.
 + * Register values are this phone's Android contract (USB_PLAN.md section 2).
@@ -6310,6 +6310,7 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +
 +extern vm_offset_t ml_io_map_unmappable(vm_offset_t, vm_size_t, unsigned);
 +extern void ml_io_unmap(vm_offset_t, vm_size_t);
++extern ppnum_t pmap_find_phys(pmap_t, addr64_t);
 +
 +#define SU_GCC_PA	0x00100000u
 +#define SU_GCC_SIZE	0x00052000u
