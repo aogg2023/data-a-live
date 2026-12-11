@@ -7085,7 +7085,7 @@ new file mode 100644
 index 0000000000000000000000000000000000000000..0000000000000000000000000000000000000000
 --- /dev/null
 +++ b/iokit/Kernel/arm/SongyuanUsbNub.cpp
-@@ -0,0 +1,576 @@
+@@ -0,0 +1,595 @@
 +/*
 + * Publish Apple's AppleNubSynopsysOTGDevice (20H392) on this phone's DWC3.
 + *
@@ -7554,9 +7554,24 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 + * start() casts its provider to AppleEmbeddedUSBNub (class size 0xc0) and
 + * keeps that pointer as the memory descriptor. A plain IOService fails the
 + * cast and start returns false.
++ *
++ * That start then loads this object from its own +0x3f8 and calls the getter
++ * at booted 0xfffffff004afcb78: ldr [nub+0x98]; ldr [that+0x1d8]. The kext
++ * writes +0x98 in init(provider) (store at 0xfffffff004afc988) with the
++ * AppleEmbeddedUSBArbitrator. Parameterless init() leaves the slot NULL.
++ * k_usb18 data-aborted at 0xfffffff004afb9f0, far 0x1d8, lr 0xfffffff005062a88.
++ * The caller compares the +0x1d8 value with four globals and returns 0 when
++ * none match, so a zero field there does not fault once +0x98 is the arbitrator.
 + */
++static void
++su_embedded_arbitrator(IOService *nub, IOService *arbitrator)
++{
++	*reinterpret_cast<IOService **>(reinterpret_cast<uint8_t *>(nub) + 0x98) = arbitrator;
++	printf("SONGYUAN USB: embedded arbitrator field %d\n", arbitrator ? 1 : 0);
++}
++
 +static IOService *
-+su_embedded(IOService *platform, const char **why)
++su_embedded(IOService *platform, IOService *arbitrator, const char **why)
 +{
 +	const OSSymbol *name = OSSymbol::withCString("AppleEmbeddedUSBNub");
 +	const OSMetaClass *meta = name ? OSMetaClass::getMetaClassWithName(name) : NULL;
@@ -7573,12 +7588,17 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +		*why = "unexpected class size";
 +		return NULL;
 +	}
++	if (!arbitrator) {
++		*why = "no arbitrator";
++		return NULL;
++	}
 +	if (!(obj = meta->alloc()) || !(svc = OSDynamicCast(IOService, obj)) || !svc->init()
 +	    || !su_memory(svc) || !su_props(svc) || !su_interrupt(svc)) {
 +		*why = !sweet_gic_ready() ? "gic controller not ready" : "provider setup failed";
 +		OSSafeReleaseNULL(obj);
 +		return NULL;
 +	}
++	su_embedded_arbitrator(svc, arbitrator);
 +	if (!svc->attach(platform) || !svc->inPlane(gIOServicePlane)) {
 +		*why = "provider attach failed";
 +		OSSafeReleaseNULL(obj);
@@ -7612,12 +7632,11 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +		why = "unexpected class size";
 +	} else if (!platform) {
 +		why = "no platform";
-+	} else if (!(provider = su_embedded(platform, &why))) {
-+		/* su_embedded already set why */
 +	} else if (!(arm = su_arm_io(platform, &why))
 +	    || !(arb = su_class("AppleEmbeddedUSBArbitrator", SU_ARB_SIZE, arm, &why, true))
-+	    || !(phy = su_class("AppleUSBPhy", SU_PHY_SIZE, arb, &why, false))) {
-+		/* su_class already printed the class */
++	    || !(phy = su_class("AppleUSBPhy", SU_PHY_SIZE, arb, &why, false))
++	    || !(provider = su_embedded(platform, arb, &why))) {
++		/* su_arm_io, su_class, or su_embedded already set why */
 +	} else if (!(obj = meta->alloc()) || !(nub = OSDynamicCast(IOService, obj)) || !nub->init()) {
 +		why = "nub alloc failed";
 +	} else if (!su_props(nub) || !su_memory(nub) || !su_copy_irq(nub, provider)) {
