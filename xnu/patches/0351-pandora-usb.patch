@@ -7287,6 +7287,26 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +	return svc;
 +}
 +
++static void
++su_probe_arb(IOService *svc)
++{
++	OSObject *prop = svc->getProperty("phy-id");
++	OSData *data = OSDynamicCast(OSData, prop);
++	const uint8_t *bytes = NULL;
++	unsigned len = 0;
++
++	if (data) {
++		bytes = static_cast<const uint8_t *>(data->getBytesNoCopy());
++		len = data->getLength();
++	}
++	printf("SONGYUAN USB: arb state %#x %s phy-id %u %02x%02x%02x%02x\n",
++	    svc->getState(), svc->getMetaClass()->getClassName(), len,
++	    (bytes && len > 0) ? bytes[0] : 0,
++	    (bytes && len > 1) ? bytes[1] : 0,
++	    (bytes && len > 2) ? bytes[2] : 0,
++	    (bytes && len > 3) ? bytes[3] : 0);
++}
++
 +static IOService *
 +su_class(const char *cls, unsigned size, IOService *parent, const char **why,
 +    bool match_phy_id)
@@ -7342,6 +7362,9 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +		return NULL;
 +	}
 +	svc->registerService(kIOServiceSynchronous);
++	if (match_phy_id) {
++		su_probe_arb(svc);
++	}
 +	return svc;
 +}
 +
