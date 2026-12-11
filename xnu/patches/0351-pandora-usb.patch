@@ -7085,7 +7085,7 @@ new file mode 100644
 index 0000000000000000000000000000000000000000..0000000000000000000000000000000000000000
 --- /dev/null
 +++ b/iokit/Kernel/arm/SongyuanUsbNub.cpp
-@@ -0,0 +1,360 @@
+@@ -0,0 +1,391 @@
 +/*
 + * Publish Apple's AppleNubSynopsysOTGDevice (20H392) on this phone's DWC3.
 + *
@@ -7307,6 +7307,36 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +	    (bytes && len > 3) ? bytes[3] : 0);
 +}
 +
++/*
++ * Same lookup AppleUSBPhy::start uses, with a zero timeout. hit means this
++ * thread can see the arbitrator; miss means the waiter will sleep forever.
++ */
++static void
++su_self_match(IOService *svc)
++{
++	static const uint8_t zeros[4] = { 0, 0, 0, 0 };
++	OSDictionary *matching = IOService::serviceMatching("AppleEmbeddedUSBArbitrator");
++	const OSSymbol *key = OSSymbol::withCString("phy-id");
++	OSObject *prop = svc->getProperty("phy-id");
++	OSData *cur = OSDynamicCast(OSData, prop);
++	OSData *fresh = OSData::withBytes(zeros, sizeof(zeros));
++	IOService *found = NULL;
++	int equal = (fresh && cur && cur->isEqualTo(fresh)) ? 1 : 0;
++
++	if (matching && key && prop) {
++		IOService::propertyMatching(key, prop, matching);
++	}
++	if (matching) {
++		found = IOService::waitForMatchingService(matching, 0);
++	}
++	printf("SONGYUAN USB: self match %s equal %d\n",
++	    found ? "hit" : "miss", equal);
++	OSSafeReleaseNULL(found);
++	OSSafeReleaseNULL(fresh);
++	OSSafeReleaseNULL(key);
++	OSSafeReleaseNULL(matching);
++}
++
 +static IOService *
 +su_class(const char *cls, unsigned size, IOService *parent, const char **why,
 +    bool match_phy_id)
@@ -7373,6 +7403,7 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +	svc->registerService(kIOServiceSynchronous);
 +	if (match_phy_id) {
 +		su_probe_arb(svc);
++		su_self_match(svc);
 +	}
 +	return svc;
 +}
