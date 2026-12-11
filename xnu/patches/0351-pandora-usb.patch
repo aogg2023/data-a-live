@@ -6285,7 +6285,7 @@ new file mode 100644
 index 0000000000000000000000000000000000000000..0000000000000000000000000000000000000000
 --- /dev/null
 +++ b/bsd/dev/songyuan_usb_hw.c
-@@ -0,0 +1,785 @@
+@@ -0,0 +1,788 @@
 +/*
 + * songyuan USB hardware bring-up for boot-arg usb=1.
 + * Register values are this phone's Android contract (USB_PLAN.md section 2).
@@ -6877,12 +6877,15 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +		    su_rd(cb, 0), su_rd(cb, 0x30), su_rd(cb, 0x24), su_rd(cb, 0x20));
 +		return su_fail(6, "cfg");
 +	}
++	/* TLBSTATUS bit 0 is SACTIVE. ArmSmmu4KProgram.c treats 0 as complete.
++	 * The first usb=1 boot read 0 for the whole wait and stopped here. */
 +	su_wr(cb, 0x610, bank);
 +	su_wr(cb, 0x7f0, 0xffffffffu);
-+	for (n = 0; n < 100 && (su_rd(cb, 0x7f4) & 1u) == 0; n++) {
++	for (n = 0; n < 100 && (su_rd(cb, 0x7f4) & 1u) != 0; n++) {
 +		delay(1000);
 +	}
-+	if ((su_rd(cb, 0x7f4) & 1u) == 0) {
++	if (su_rd(cb, 0x7f4) & 1u) {
++		printf("SONGYUAN USB: smmu tlbi status %#x\n", su_rd(cb, 0x7f4));
 +		return su_fail(6, "tlbi");
 +	}
 +	su_wr(cb, 0x00, 0x0a5f0167u);
