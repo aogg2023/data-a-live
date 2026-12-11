@@ -6285,7 +6285,7 @@ new file mode 100644
 index 0000000000000000000000000000000000000000..0000000000000000000000000000000000000000
 --- /dev/null
 +++ b/bsd/dev/songyuan_usb_hw.c
-@@ -0,0 +1,788 @@
+@@ -0,0 +1,791 @@
 +/*
 + * songyuan USB hardware bring-up for boot-arg usb=1.
 + * Register values are this phone's Android contract (USB_PLAN.md section 2).
@@ -6958,9 +6958,12 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +	if (same) {
 +		return 0;
 +	}
++	/* APID 2257 is past the live chnls window (0x0c900000, 0x400000). Do not
++	 * invent a bus-1 channel. Leave the twelve bytes and keep going. */
 +	if (owner != 0 || (uint32_t)apid * 0x1000u + 0x1000u > SU_CHNLS_BYTES) {
-+		printf("SONGYUAN USB: repeater differs and write path is not ee0 in the channel window\n");
-+		return -1;
++		printf("SONGYUAN USB: repeater left as read; apid %u is outside the channel window\n",
++		    apid);
++		return 0;
 +	}
 +	{
 +		vm_offset_t chan = ml_io_map_unmappable(SU_CHNLS_PA + 0x1000u * apid, 0x1000, VM_WIMG_IO);
