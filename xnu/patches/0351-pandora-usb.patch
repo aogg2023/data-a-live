@@ -7085,7 +7085,7 @@ new file mode 100644
 index 0000000000000000000000000000000000000000..0000000000000000000000000000000000000000
 --- /dev/null
 +++ b/iokit/Kernel/arm/SongyuanUsbNub.cpp
-@@ -0,0 +1,351 @@
+@@ -0,0 +1,360 @@
 +/*
 + * Publish Apple's AppleNubSynopsysOTGDevice (20H392) on this phone's DWC3.
 + *
@@ -7346,6 +7346,15 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +		*why = "attach failed";
 +		OSSafeReleaseNULL(obj);
 +		return NULL;
++	}
++	/*
++	 * AppleEmbeddedUSBArbitrator::start calls registerService(0). That
++	 * sets NeedConfig and queues matching on another thread, so the
++	 * synchronous registerService below becomes a no-op and AppleUSBPhy
++	 * waits forever. Match on this thread first. phy-id stays 4 zero bytes.
++	 */
++	if (match_phy_id) {
++		svc->registerService(kIOServiceSynchronous);
 +	}
 +	if (!svc->start(parent)) {
 +		printf("SONGYUAN USB: %s start returned false\n", cls);
