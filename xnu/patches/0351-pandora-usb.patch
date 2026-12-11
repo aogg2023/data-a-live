@@ -7085,7 +7085,7 @@ new file mode 100644
 index 0000000000000000000000000000000000000000..0000000000000000000000000000000000000000
 --- /dev/null
 +++ b/iokit/Kernel/arm/SongyuanUsbNub.cpp
-@@ -0,0 +1,435 @@
+@@ -0,0 +1,445 @@
 +/*
 + * Publish Apple's AppleNubSynopsysOTGDevice (20H392) on this phone's DWC3.
 + *
@@ -7108,9 +7108,12 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 + * AppleUSBPhy::start calls serviceMatching("AppleEmbeddedUSBArbitrator") and,
 + * when the node has no phy-id, propertyMatching on a 4-byte zero OSData.
 + * waitForMatchingService is called with timeout UINT64_MAX, so the arbitrator
-+ * is registered first and already carries that phy-id. The usb-device nub
-+ * still has no phy-id; its own getProperty skips a null result. The OTG nub
-+ * is started only after both services are registered.
++ * is registered synchronously first and already carries that phy-id. The phy
++ * is registered with kIOServiceAsynchronous after its own start returns.
++ * registerService(0) would still match on this thread: the arbitrator's
++ * kIOServiceSynchronousState stays set, and the phy is attached to it.
++ * The nub's start waits for that matched AppleUSBPhy. The usb-device nub
++ * still has no phy-id; its own getProperty skips a null result.
 + */
 +#include <pexpert/arm64/board_config.h>
 +
@@ -7444,7 +7447,14 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +		OSSafeReleaseNULL(obj);
 +		return NULL;
 +	}
-+	svc->registerService(kIOServiceSynchronous);
++	/*
++	 * Passing 0 is still synchronous. startMatching ORs in the provider's
++	 * kIOServiceSynchronousState, and the arbitrator's bit is never cleared.
++	 * kIOServiceAsynchronous forces the phy's match onto the config thread.
++	 * This thread can then block in the nub's wait, which that match wakes.
++	 */
++	svc->registerService(match_phy_id ? kIOServiceSynchronous
++	    : kIOServiceAsynchronous);
 +	if (match_phy_id) {
 +		su_probe_arb(svc);
 +		su_self_match(svc);
