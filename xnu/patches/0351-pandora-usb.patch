@@ -7085,7 +7085,7 @@ new file mode 100644
 index 0000000000000000000000000000000000000000..0000000000000000000000000000000000000000
 --- /dev/null
 +++ b/iokit/Kernel/arm/SongyuanUsbNub.cpp
-@@ -0,0 +1,445 @@
+@@ -0,0 +1,547 @@
 +/*
 + * Publish Apple's AppleNubSynopsysOTGDevice (20H392) on this phone's DWC3.
 + *
@@ -7109,11 +7109,16 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 + * when the node has no phy-id, propertyMatching on a 4-byte zero OSData.
 + * waitForMatchingService is called with timeout UINT64_MAX, so the arbitrator
 + * is registered synchronously first and already carries that phy-id. The phy
-+ * is registered with kIOServiceAsynchronous after its own start returns.
-+ * registerService(0) would still match on this thread: the arbitrator's
-+ * kIOServiceSynchronousState stays set, and the phy is attached to it.
-+ * The nub's start waits for that matched AppleUSBPhy. The usb-device nub
-+ * still has no phy-id; its own getProperty skips a null result.
++ * carries that phy-id, and the phy gets the same 4 bytes on itself before
++ * start. After start returns, the phy is registered synchronously on this
++ * thread. The nub's client lookup then waits for that Matched AppleUSBPhy
++ * with timeout -1 (lck_mtx_sleep). An asynchronous register queues the match
++ * on the IOKit job and returns; the fifteenth boot still had no nub 300 s
++ * later, so that wait never woke. Do not call the nub's start unless a
++ * timeout-0 probe already sees the phy. Each silent return prints state,
++ * the matched bit, and the controller registers.
++ * The usb-device nub still has no phy-id; its own getProperty skips a null
++ * result.
 + */
 +#include <pexpert/arm64/board_config.h>
 +
@@ -7291,6 +7296,28 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +}
 +
 +static void
++su_log_state(const char *cls, const char *phase, IOService *svc)
++{
++	OSObject *prop = svc ? svc->getProperty("phy-id") : NULL;
++	OSData *data = OSDynamicCast(OSData, prop);
++	const uint8_t *bytes = NULL;
++	unsigned len = 0;
++
++	if (data) {
++		bytes = static_cast<const uint8_t *>(data->getBytesNoCopy());
++		len = data->getLength();
++	}
++	unsigned state = svc ? svc->getState() : 0;
++
++	printf("SONGYUAN USB: %s %s state %#x matched %u phy-id %u %02x%02x%02x%02x\n",
++	    cls, phase, state, (state & kIOServiceMatchedState) ? 1 : 0, len,
++	    (bytes && len > 0) ? bytes[0] : 0,
++	    (bytes && len > 1) ? bytes[1] : 0,
++	    (bytes && len > 2) ? bytes[2] : 0,
++	    (bytes && len > 3) ? bytes[3] : 0);
++}
++
++static void
 +su_probe_arb(IOService *svc)
 +{
 +	OSObject *prop = svc->getProperty("phy-id");
@@ -7432,7 +7459,20 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +	}
 +	if (!match_phy_id) {
 +		su_plane_phy_id(svc, parent);
++		/*
++		 * start() publishes this object's own phy-id and the nub waits
++		 * for that exact 4-byte 0. Write it before start, so the wait
++		 * does not depend on which branch inside start stored it.
++		 */
++		if (!su_arb_phy_id(svc)) {
++			printf("SONGYUAN USB: %s phy-id failed\n", cls);
++			svc->detach(parent);
++			*why = "phy-id";
++			OSSafeReleaseNULL(obj);
++			return NULL;
++		}
 +	}
++	printf("SONGYUAN USB: %s start\n", cls);
 +	if (!svc->start(parent)) {
 +		printf("SONGYUAN USB: %s start returned false\n", cls);
 +		svc->detach(parent);
@@ -7440,6 +7480,7 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +		OSSafeReleaseNULL(obj);
 +		return NULL;
 +	}
++	su_log_state(cls, "start returned", svc);
 +	if (match_phy_id && !su_arb_phy_id(svc)) {
 +		printf("SONGYUAN USB: %s phy-id failed\n", cls);
 +		svc->detach(parent);
@@ -7448,18 +7489,69 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +		return NULL;
 +	}
 +	/*
-+	 * Passing 0 is still synchronous. startMatching ORs in the provider's
-+	 * kIOServiceSynchronousState, and the arbitrator's bit is never cleared.
-+	 * kIOServiceAsynchronous forces the phy's match onto the config thread.
-+	 * This thread can then block in the nub's wait, which that match wakes.
++	 * The nub waits until this object is Matched. Do that on this thread
++	 * before returning, so the wait's copyExistingServices hits instead of
++	 * sleeping for a config-thread match that never prints.
 +	 */
-+	svc->registerService(match_phy_id ? kIOServiceSynchronous
-+	    : kIOServiceAsynchronous);
++	printf("SONGYUAN USB: %s registerService\n", cls);
++	svc->registerService(kIOServiceSynchronous);
++	su_log_state(cls, "registerService returned", svc);
 +	if (match_phy_id) {
 +		su_probe_arb(svc);
 +		su_self_match(svc);
 +	}
 +	return svc;
++}
++
++/*
++ * Same dictionary the nub's client lookup builds: class AppleUSBPhy plus the
++ * 4-byte phy-id. Timeout 0. A miss means nub->start would enter lck_mtx_sleep
++ * with timeout -1 and not return for the rest of the boot.
++ */
++static bool
++su_phy_visible(IOService *phy)
++{
++	OSDictionary *matching = IOService::serviceMatching("AppleUSBPhy");
++	const OSSymbol *key = OSSymbol::withCString("phy-id");
++	OSObject *prop = phy ? phy->getProperty("phy-id") : NULL;
++	IOService *found = NULL;
++	unsigned state = phy ? phy->getState() : 0;
++	bool hit;
++
++	if (matching && key && prop) {
++		IOService::propertyMatching(key, prop, matching);
++	}
++	if (matching) {
++		found = IOService::waitForMatchingService(matching, 0);
++	}
++	hit = found != NULL;
++	printf("SONGYUAN USB: phy wait %s state %#x matched %u\n",
++	    hit ? "hit" : "miss", state,
++	    (state & kIOServiceMatchedState) ? 1 : 0);
++	OSSafeReleaseNULL(found);
++	OSSafeReleaseNULL(key);
++	OSSafeReleaseNULL(matching);
++	return hit;
++}
++
++/* Controller window the apple stack reads. Printed before nub->start, which can sleep. */
++static void
++su_regs(IOService *svc, const char *when)
++{
++	IODeviceMemory *mem = svc ? svc->getDeviceMemoryWithIndex(0) : NULL;
++	IOMemoryMap *map = mem ? mem->map() : NULL;
++	volatile uint32_t *r;
++
++	if (!map) {
++		printf("SONGYUAN USB: regs %s unmapped\n", when);
++		return;
++	}
++	r = reinterpret_cast<volatile uint32_t *>(map->getVirtualAddress());
++	printf("SONGYUAN USB: regs %s GCTL %08x GUSB2PHYCFG %08x GUSB3PIPECTL %08x DCFG %08x DCTL %08x DSTS %08x\n",
++	    when,
++	    r[0xc110 / 4], r[0xc200 / 4], r[0xc2c0 / 4],
++	    r[0xc700 / 4], r[0xc704 / 4], r[0xc70c / 4]);
++	map->release();
 +}
 +
 +extern "C" int
@@ -7503,7 +7595,12 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +		why = "nub setup failed";
 +	} else if (!nub->attach(provider) || !nub->inPlane(gIOServicePlane)) {
 +		why = "nub attach failed";
-+	} else if (!nub->start(provider)) {
++	} else if (su_regs(provider, "before nub"), !su_phy_visible(phy)) {
++		why = "phy not matched";
++	} else if (su_log_state("AppleNubSynopsysOTGDevice", "nub start enter", phy),
++	    !nub->start(provider)) {
++		su_log_state("AppleNubSynopsysOTGDevice", "nub start returned false", phy);
++		su_regs(provider, "nub start false");
 +		nub->detach(provider);
 +		why = "start returned false";
 +	}
@@ -7519,8 +7616,13 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +	OSSafeReleaseNULL(phy);
 +	OSSafeReleaseNULL(arb);
 +	OSSafeReleaseNULL(arm);
++	printf("SONGYUAN USB: provider registerService\n");
 +	provider->registerService(kIOServiceSynchronous);
++	su_log_state("SongyuanUsbProvider", "registerService returned", provider);
++	printf("SONGYUAN USB: nub registerService\n");
 +	nub->registerService(kIOServiceSynchronous);
++	su_log_state("AppleNubSynopsysOTGDevice", "registerService returned", nub);
++	su_regs(provider, "published");
 +	printf("SONGYUAN USB: AppleNubSynopsysOTGDevice started\n");
 +	return 0;
 +}
