@@ -6285,7 +6285,7 @@ new file mode 100644
 index 0000000000000000000000000000000000000000..0000000000000000000000000000000000000000
 --- /dev/null
 +++ b/bsd/dev/songyuan_usb_hw.c
-@@ -0,0 +1,791 @@
+@@ -0,0 +1,794 @@
 +/*
 + * songyuan USB hardware bring-up for boot-arg usb=1.
 + * Register values are this phone's Android contract (USB_PLAN.md section 2).
@@ -6716,7 +6716,10 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +		}
 +		su_wr(base, off, val);
 +		got = su_rd(base, off);
-+		if (got != val) {
++		/* phy-msm-ssusb-qmp.ko stores each pair with writel_relaxed and does
++		 * not compare the read. Every value in the 166 pairs fits in one
++		 * byte. Offset 0x1000 read back 0xc0c0c0c0 after a store of 0xc0. */
++		if (got != val && (val > 0xffu || got != val * 0x01010101u)) {
 +			printf("SONGYUAN USB: qmp %#x wrote %#x read %#x\n", off, val, got);
 +			return -1;
 +		}
