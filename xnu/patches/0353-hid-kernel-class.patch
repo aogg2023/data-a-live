@@ -9,7 +9,7 @@ diff --git a/libkern/c++/OSMetaClass.cpp b/libkern/c++/OSMetaClass.cpp
 +			/* A skipped kernel-owned duplicate shares the name.
 +			 * Remove the dictionary entry only when it is this object.
 +			 */
-+			if (sAllClassesDict->getObject(className) == this) {
++			if ((const void *)sAllClassesDict->getObject(className) == (const void *)this) {
 +				sAllClassesDict->removeObject(className);
 +			}
  		} else {
@@ -17,7 +17,7 @@ diff --git a/libkern/c++/OSMetaClass.cpp b/libkern/c++/OSMetaClass.cpp
 +			OSObject * existing;
 +
 +			existing = sAllClassesDict->getObject((const char *)className);
-+			if (existing == this) {
++			if ((const void *)existing == (const void *)this) {
 +				sAllClassesDict->removeObject((const char *)className);
 +			}
  		}
