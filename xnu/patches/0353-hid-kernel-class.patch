@@ -1,0 +1,128 @@
+diff --git a/libkern/c++/OSMetaClass.cpp b/libkern/c++/OSMetaClass.cpp
+--- a/libkern/c++/OSMetaClass.cpp
++++ b/libkern/c++/OSMetaClass.cpp
+@@ -671,9 +671,19 @@ OSMetaClass::~OSMetaClass()
+ 	IOLockLock(sAllClassesLock);
+ 	if (sAllClassesDict) {
+ 		if (myKext) {
+-			sAllClassesDict->removeObject(className);
++			/* A skipped kernel-owned duplicate shares the name.
++			 * Remove the dictionary entry only when it is this object.
++			 */
++			if (sAllClassesDict->getObject(className) == this) {
++				sAllClassesDict->removeObject(className);
++			}
+ 		} else {
+-			sAllClassesDict->removeObject((const char *)className);
++			OSObject * existing;
++
++			existing = sAllClassesDict->getObject((const char *)className);
++			if (existing == this) {
++				sAllClassesDict->removeObject((const char *)className);
++			}
+ 		}
+ 	}
+ 	IOLockUnlock(sAllClassesLock);
+@@ -868,9 +878,10 @@ OSMetaClass::postModLoad(void * loadHandle)
+ 				break;
+ 			}
+ 
+-			/* First pass checking classes aren't already loaded. If any already
+-			 * exist, we don't register any, and so we don't technically have
+-			 * to do any C++ teardown.
++			/* First pass checking classes aren't already loaded. A name the
++			 * kernel already owns stays in the dictionary, and the rest of this
++			 * kext still registers. Any other owner rejects the whole list,
++			 * and nothing from this list is recorded.
+ 			 *
+ 			 * Hack alert: me->className has been a C string until now.
+ 			 * We only release the OSSymbol if we store the kext.
+@@ -882,20 +893,33 @@ OSMetaClass::postModLoad(void * loadHandle)
+ 				    sAllClassesDict->getObject((const char *)me->className));
+ 
+ 				if (orig) {
+-					/* Log this error here so we can include the class name.
+-					 * xxx - we should look up the other kext that defines the class
++					const char * owner = NULL;
++
++					if (orig->reserved && orig->reserved->kext) {
++						owner = ((OSKext *)orig->reserved->kext)->getIdentifierCString();
++					}
++					/* SweetHID already publishes IOHIDEventService and three
++					 * siblings under __kernel__. 20H392 IOHIDFamily defines
++					 * those names again. Keep the kernel class.
+ 					 */
++					if (owner && !strcmp(owner, kOSKextKernelIdentifier)) {
++						OSKextLog(myKext, kOSMetaClassLogSpec,
++						    "OSMetaClass: Kext %s class %s kept from kernel.",
++						    sStalled->kextIdentifier,
++						    (const char *)me->className);
++					} else {
+ #if defined(XNU_TARGET_OS_OSX)
+-					OSKextLog(myKext, kOSMetaClassLogSpec,
++						OSKextLog(myKext, kOSMetaClassLogSpec,
+ #else
+-					panic(
++						panic(
+ #endif /* defined(XNU_TARGET_OS_OSX) */
+-					    "OSMetaClass: Kext %s class %s is a duplicate;"
+-					    "kext %s already has a class by that name.",
+-					    sStalled->kextIdentifier, (const char *)me->className,
+-					    ((OSKext *)orig->reserved->kext)->getIdentifierCString());
+-					result = kOSMetaClassDuplicateClass;
+-					break;
++						    "OSMetaClass: Kext %s class %s is a duplicate;"
++						    "kext %s already has a class by that name.",
++						    sStalled->kextIdentifier, (const char *)me->className,
++						    owner ? owner : "");
++						result = kOSMetaClassDuplicateClass;
++						break;
++					}
+ 				}
+ 				unsigned int depth = 1;
+ 				while ((me = me->superClassLink)) {
+@@ -919,19 +943,38 @@ OSMetaClass::postModLoad(void * loadHandle)
+ 			for (i = 0; i < sStalled->count; i++) {
+ 			        OSMetaClass * me = sStalled->classes[i];
+ 
++			        const char * rawName = (const char *)me->className;
++			        OSMetaClass * orig = OSDynamicCast(OSMetaClass,
++			            sAllClassesDict->getObject(rawName));
++			        bool keepKernel = false;
++
++			        if (orig && orig->reserved && orig->reserved->kext) {
++			                const char * owner = ((OSKext *)orig->reserved->kext)->
++			                    getIdentifierCString();
++			                if (owner && !strcmp(owner, kOSKextKernelIdentifier)) {
++			                        keepKernel = true;
++			                }
++			        }
++
+ 			        /* Hack alert: me->className has been a C string until now.
+ 			         * We only release the OSSymbol in ~OSMetaClass()
+ 			         * if we set the reference to the kext.
+ 			         */
+-			        me->className =
+-			            OSSymbol::withCStringNoCopy((const char *)me->className);
+-
+-			        // xxx - I suppose if these fail we're going to panic soon....
+-			        sAllClassesDict->setObject(me->className, me);
++			        me->className = OSSymbol::withCStringNoCopy(rawName);
+ 
+-			        /* Do not retain the kext object here.
++			        /* Do not retain the kext object here. A kernel-owned name
++			         * stays in the dictionary. This metaclass still keeps the
++			         * symbol and the kext pointer: getClassName() has to work
++			         * for subclasses linked here, and the destructor must not
++			         * evict the kernel class.
+ 			         */
+ 			        me->reserved->kext = myKext;
++			        if (keepKernel) {
++			                continue;
++			        }
++
++			        // xxx - I suppose if these fail we're going to panic soon....
++			        sAllClassesDict->setObject(me->className, me);
+ 			        if (myKext) {
+ 			                result = myKext->addClass(me, sStalled->count);
+ 			                if (result != kOSReturnSuccess) {
