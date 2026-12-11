@@ -7085,7 +7085,7 @@ new file mode 100644
 index 0000000000000000000000000000000000000000..0000000000000000000000000000000000000000
 --- /dev/null
 +++ b/iokit/Kernel/arm/SongyuanUsbNub.cpp
-@@ -0,0 +1,294 @@
+@@ -0,0 +1,328 @@
 +/*
 + * Publish Apple's AppleNubSynopsysOTGDevice (20H392) on this phone's DWC3.
 + *
@@ -7258,6 +7258,36 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +}
 +
 +static IOService *
++su_arm_io(IOService *platform, const char **why)
++{
++	const OSSymbol *name = OSSymbol::withCString("AppleARMIODevice");
++	const OSMetaClass *meta = name ? OSMetaClass::getMetaClassWithName(name) : NULL;
++	OSObject *obj = NULL;
++	IOService *svc = NULL;
++
++	OSSafeReleaseNULL(name);
++	if (!meta) {
++		printf("SONGYUAN USB: no AppleARMIODevice class\n");
++		*why = "class missing";
++		return NULL;
++	}
++	if (!(obj = meta->alloc()) || !(svc = OSDynamicCast(IOService, obj)) || !svc->init()) {
++		printf("SONGYUAN USB: AppleARMIODevice alloc failed\n");
++		*why = "alloc failed";
++		OSSafeReleaseNULL(obj);
++		return NULL;
++	}
++	svc->setName("arm-io");
++	if (!svc->attach(platform) || !svc->inPlane(gIOServicePlane)) {
++		printf("SONGYUAN USB: AppleARMIODevice attach failed\n");
++		*why = "attach failed";
++		OSSafeReleaseNULL(obj);
++		return NULL;
++	}
++	return svc;
++}
++
++static IOService *
 +su_class(const char *cls, unsigned size, IOService *parent, const char **why,
 +    bool match_phy_id)
 +{
@@ -7322,6 +7352,7 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +	const OSMetaClass *meta = name ? OSMetaClass::getMetaClassWithName(name) : NULL;
 +	IOService *platform = IOService::getPlatform();
 +	SongyuanUsbProvider *provider = NULL;
++	IOService *arm = NULL;
 +	IOService *arb = NULL;
 +	IOService *phy = NULL;
 +	OSObject *obj = NULL;
@@ -7345,7 +7376,8 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +		    (!sweet_gic_ready() ? "gic controller not ready" : "provider setup failed");
 +	} else if (!provider->attach(platform) || !provider->inPlane(gIOServicePlane)) {
 +		why = "provider attach failed";
-+	} else if (!(arb = su_class("AppleEmbeddedUSBArbitrator", SU_ARB_SIZE, platform, &why, true))
++	} else if (!(arm = su_arm_io(platform, &why))
++	    || !(arb = su_class("AppleEmbeddedUSBArbitrator", SU_ARB_SIZE, arm, &why, true))
 +	    || !(phy = su_class("AppleUSBPhy", SU_PHY_SIZE, arb, &why, false))) {
 +		/* su_class already printed the class */
 +	} else if (!(obj = meta->alloc()) || !(nub = OSDynamicCast(IOService, obj)) || !nub->init()) {
@@ -7363,11 +7395,13 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +		OSSafeReleaseNULL(obj);
 +		OSSafeReleaseNULL(phy);
 +		OSSafeReleaseNULL(arb);
++		OSSafeReleaseNULL(arm);
 +		OSSafeReleaseNULL(provider);
 +		return -1;
 +	}
 +	OSSafeReleaseNULL(phy);
 +	OSSafeReleaseNULL(arb);
++	OSSafeReleaseNULL(arm);
 +	provider->registerService(kIOServiceSynchronous);
 +	nub->registerService(kIOServiceSynchronous);
 +	printf("SONGYUAN USB: AppleNubSynopsysOTGDevice started\n");
