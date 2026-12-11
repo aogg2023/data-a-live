@@ -7085,7 +7085,7 @@ new file mode 100644
 index 0000000000000000000000000000000000000000..0000000000000000000000000000000000000000
 --- /dev/null
 +++ b/iokit/Kernel/arm/SongyuanUsbNub.cpp
-@@ -0,0 +1,667 @@
+@@ -0,0 +1,761 @@
 +/*
 + * Publish Apple's AppleNubSynopsysOTGDevice (20H392) on this phone's DWC3.
 + *
@@ -7128,14 +7128,25 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +#include <IOKit/IODeviceMemory.h>
 +#include <IOKit/IODeviceTreeSupport.h>
 +#include <IOKit/IOPlatformExpert.h>
++#include <libkern/c++/OSArray.h>
 +#include <libkern/c++/OSData.h>
++#include <libkern/c++/OSDictionary.h>
 +#include <libkern/c++/OSMetaClass.h>
++#include <libkern/c++/OSNumber.h>
 +#include <libkern/c++/OSSymbol.h>
 +#include <pexpert/pexpert.h>
 +
 +#define SU_ARB_SIZE 496u
 +#define SU_PHY_SIZE 208u
 +#define SU_NUB_SIZE 0x438u
++#define SU_CFG_SIZE 0x88u
++/*
++ * IOUSBDeviceConfigurator's vtable in the k_usb21 prelink is
++ * 0xfffffff005e12480. The method that reads DeviceDescription and calls
++ * createUSBDevice is the pointer stored 0x2a8 bytes earlier
++ * (0xfffffff004cfaec4). A11 does not authenticate that pointer.
++ */
++#define SU_CFG_METHOD 0x2a8u
 +#define SU_EMB_SIZE 0xc0u
 +#define SU_DWC3_PA  0x0a600000ull
 +#define SU_DWC3_LEN 0x100000ull
@@ -7334,6 +7345,88 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +	    su_prop_kind(nub, "ConfigurationDescriptors"),
 +	    su_field_set(nub, 0x150),
 +	    su_field_set(nub, 0x158));
++}
++
++static OSDictionary *
++su_device_description(void)
++{
++	OSDictionary *desc = OSDictionary::withCapacity(4);
++	OSDictionary *one = OSDictionary::withCapacity(1);
++	OSArray *configs = OSArray::withCapacity(1);
++	OSNumber *vendor = OSNumber::withNumber(0x05acULL, 32);
++	OSNumber *product = OSNumber::withNumber(0x12a8ULL, 32);
++	bool ok = false;
++
++	if (desc && one && configs && vendor && product
++	    && configs->setObject(one)
++	    && desc->setObject("vendorID", vendor)
++	    && desc->setObject("productID", product)
++	    && desc->setObject("ConfigurationDescriptors", configs)) {
++		ok = true;
++	}
++	OSSafeReleaseNULL(vendor);
++	OSSafeReleaseNULL(product);
++	OSSafeReleaseNULL(one);
++	OSSafeReleaseNULL(configs);
++	if (!ok) {
++		OSSafeReleaseNULL(desc);
++	}
++	return desc;
++}
++
++/*
++ * One change: after start has built the holder at +0x150, run the
++ * configurator method so createUSBDevice can store +0x158. The cable
++ * callback already returned during start; this boot does not call it again.
++ */
++static void
++su_install_configuration(IOService *nub)
++{
++	const OSSymbol *name = OSSymbol::withCString("IOUSBDeviceConfigurator");
++	const OSMetaClass *meta = name ? OSMetaClass::getMetaClassWithName(name) : NULL;
++	OSObject *obj = NULL;
++	IOService *cfg = NULL;
++	OSDictionary *desc;
++	void **vt;
++	int (*fn)(IOService *, IOService *);
++	int result;
++
++	OSSafeReleaseNULL(name);
++	if (!meta || meta->getClassSize() != SU_CFG_SIZE) {
++		printf("SONGYUAN USB: cfg class %d\n",
++		    meta ? (int)meta->getClassSize() : 0);
++		return;
++	}
++	desc = su_device_description();
++	if (!desc || !(obj = meta->alloc()) || !(cfg = OSDynamicCast(IOService, obj))
++	    || !cfg->init() || !cfg->setProperty("DeviceDescription", desc)) {
++		printf("SONGYUAN USB: cfg setup failed\n");
++		OSSafeReleaseNULL(desc);
++		OSSafeReleaseNULL(obj);
++		return;
++	}
++	OSSafeReleaseNULL(desc);
++	vt = *reinterpret_cast<void ***>(cfg);
++	if (!vt) {
++		printf("SONGYUAN USB: cfg vtable missing\n");
++		OSSafeReleaseNULL(obj);
++		return;
++	}
++	fn = *reinterpret_cast<int (**)(IOService *, IOService *)>(
++	    reinterpret_cast<uint8_t *>(vt) - SU_CFG_METHOD);
++	if (!fn) {
++		printf("SONGYUAN USB: cfg method missing\n");
++		OSSafeReleaseNULL(obj);
++		return;
++	}
++	printf("SONGYUAN USB: cfg enter\n");
++	result = fn(cfg, nub);
++	printf("SONGYUAN USB: cfg result %d slot %d aux %d box %d\n",
++	    result,
++	    su_field_set(nub, 0x158),
++	    su_field_set(nub, 0x160),
++	    su_field_set(nub, 0x168));
++	OSSafeReleaseNULL(obj);
 +}
 +
 +static void
@@ -7736,6 +7829,7 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +	OSSafeReleaseNULL(arb);
 +	OSSafeReleaseNULL(arm);
 +	su_probe_cfg("after", nub);
++	su_install_configuration(nub);
 +	printf("SONGYUAN USB: provider registerService\n");
 +	provider->registerService(kIOServiceSynchronous);
 +	su_log_state("AppleEmbeddedUSBNub", "registerService returned", provider);
