@@ -7085,7 +7085,7 @@ new file mode 100644
 index 0000000000000000000000000000000000000000..0000000000000000000000000000000000000000
 --- /dev/null
 +++ b/iokit/Kernel/arm/SongyuanUsbNub.cpp
-@@ -0,0 +1,619 @@
+@@ -0,0 +1,667 @@
 +/*
 + * Publish Apple's AppleNubSynopsysOTGDevice (20H392) on this phone's DWC3.
 + *
@@ -7289,6 +7289,51 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +		return NULL;
 +	}
 +	return svc;
++}
++
++static int
++su_prop_kind(IOService *svc, const char *key)
++{
++	OSObject *obj = svc ? svc->getProperty(key) : NULL;
++	OSData *data;
++
++	if (!obj) {
++		return 0;
++	}
++	data = OSDynamicCast(OSData, obj);
++	if (data) {
++		return (int)data->getLength();
++	}
++	return -1;
++}
++
++static int
++su_field_set(IOService *svc, unsigned offset)
++{
++	void *slot;
++
++	if (!svc) {
++		return 0;
++	}
++	slot = *reinterpret_cast<void **>(reinterpret_cast<uint8_t *>(svc) + offset);
++	return slot ? 1 : 0;
++}
++
++/*
++ * Read only. createUSBDevice (booted 0xfffffff004cf54c0) stores the
++ * configuration at +0x158. The cable callback found that slot empty.
++ * These two lines say whether start filled it, and whether the two
++ * property names exist on this nub.
++ */
++static void
++su_probe_cfg(const char *when, IOService *nub)
++{
++	printf("SONGYUAN USB: PROBE cfg %s devdesc %d conf %d hold %d slot %d\n",
++	    when,
++	    su_prop_kind(nub, "DeviceDescription"),
++	    su_prop_kind(nub, "ConfigurationDescriptors"),
++	    su_field_set(nub, 0x150),
++	    su_field_set(nub, 0x158));
 +}
 +
 +static void
@@ -7669,8 +7714,10 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +		why = "nub attach failed";
 +	} else if (su_regs(provider, "before nub"), !su_phy_visible(phy)) {
 +		why = "phy not matched";
-+	} else if (su_log_state("AppleNubSynopsysOTGDevice", "nub start enter", phy),
++	} else if (su_probe_cfg("before", nub),
++	    su_log_state("AppleNubSynopsysOTGDevice", "nub start enter", phy),
 +	    !nub->start(provider)) {
++		su_probe_cfg("after-false", nub);
 +		su_log_state("AppleNubSynopsysOTGDevice", "nub start returned false", phy);
 +		su_regs(provider, "nub start false");
 +		nub->detach(provider);
@@ -7688,6 +7735,7 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +	OSSafeReleaseNULL(phy);
 +	OSSafeReleaseNULL(arb);
 +	OSSafeReleaseNULL(arm);
++	su_probe_cfg("after", nub);
 +	printf("SONGYUAN USB: provider registerService\n");
 +	provider->registerService(kIOServiceSynchronous);
 +	su_log_state("AppleEmbeddedUSBNub", "registerService returned", provider);
