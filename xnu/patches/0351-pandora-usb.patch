@@ -6285,7 +6285,7 @@ new file mode 100644
 index 0000000000000000000000000000000000000000..0000000000000000000000000000000000000000
 --- /dev/null
 +++ b/bsd/dev/songyuan_usb_hw.c
-@@ -0,0 +1,919 @@
+@@ -0,0 +1,936 @@
 +/*
 + * songyuan USB hardware bring-up for boot-arg usb=1.
 + * Register values are this phone's Android contract (USB_PLAN.md section 2).
@@ -7129,6 +7129,23 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +	}
 +	if (su_usb30_bcr()) {
 +		return su_fail(5, "usb30 bcr");
++	}
++	/*
++	 * The controller reset clears the device-mode VBUS override.
++	 * k_usb35 later cleared 0xf8810 and set it again at run time.
++	 * Set bit 20 and bit 28 here, after that reset and before the
++	 * PHY tables. Do not clear the register.
++	 */
++	{
++		uint32_t before = su_rd(su_dwc, 0xf8810);
++		uint32_t hs;
++
++		su_wr(su_dwc, 0xf8810, before | (1u << 20) | (1u << 28));
++		hs = su_rd(su_dwc, 0xf8810);
++		printf("SONGYUAN USB: vbus override before %#x after %#x\n", before, hs);
++		if ((hs & ((1u << 20) | (1u << 28))) != ((1u << 20) | (1u << 28))) {
++			return su_fail(5, "vbus");
++		}
 +	}
 +	pipe = su_rd(su_dwc, 0xc2c0);
 +	pipe &= ~(1u << 27);
