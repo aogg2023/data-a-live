@@ -7134,7 +7134,7 @@ new file mode 100644
 index 0000000000000000000000000000000000000000..0000000000000000000000000000000000000000
 --- /dev/null
 +++ b/iokit/Kernel/arm/SongyuanUsbNub.cpp
-@@ -0,0 +1,920 @@
+@@ -0,0 +1,924 @@
 +/*
 + * Publish Apple's AppleNubSynopsysOTGDevice (20H392) on this phone's DWC3.
 + *
@@ -7592,11 +7592,12 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +}
 +
 +/*
-+ * The pipe is already suspended by bring-up. Do not write GUSB3PIPECTL.
-+ * The QSCRATCH session bits were already 1, and dropping them did not
-+ * connect the link, so this path does not touch them. Soft-reset the
-+ * device controller, then clear the speed field and set the run bit.
-+ * DCTL bit 30 is the device soft reset; it clears itself when finished.
++ * The pipe is already suspended by bring-up. The QSCRATCH session bits
++ * were already 1, and dropping them did not connect the link, so this
++ * path does not touch them. A device soft reset does not finish while
++ * GUSB3PIPECTL bit 17 is set. Clear only that bit, wait for DCTL bit 30
++ * to clear itself, then set bit 17 again. After that, clear the speed
++ * field and set the run bit. Do not write any other PIPE bit.
 + */
 +static void
 +su_hs_run(IOService *svc)
@@ -7613,6 +7614,8 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +		return;
 +	}
 +	r = reinterpret_cast<volatile uint32_t *>(map->getVirtualAddress());
++	r[0xc2c0 / 4] = r[0xc2c0 / 4] & ~(1u << 17);
++	IOSleep(1);
 +	dctl = r[0xc704 / 4] | 0x40000000u;
 +	r[0xc704 / 4] = dctl;
 +	for (n = 0; n < 1000; n++) {
@@ -7624,6 +7627,7 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +	dctl = r[0xc704 / 4];
 +	printf("SONGYUAN USB: device soft reset polls %u DCTL %08x PIPE %08x DSTS %08x\n",
 +	    n, dctl, r[0xc2c0 / 4], r[0xc70c / 4]);
++	r[0xc2c0 / 4] = r[0xc2c0 / 4] | (1u << 17);
 +	if ((dctl & 0x40000000u) == 0) {
 +		dcfg = r[0xc700 / 4] & ~7u;
 +		r[0xc700 / 4] = dcfg;
