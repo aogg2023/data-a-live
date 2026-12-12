@@ -7134,7 +7134,7 @@ new file mode 100644
 index 0000000000000000000000000000000000000000..0000000000000000000000000000000000000000
 --- /dev/null
 +++ b/iokit/Kernel/arm/SongyuanUsbNub.cpp
-@@ -0,0 +1,904 @@
+@@ -0,0 +1,920 @@
 +/*
 + * Publish Apple's AppleNubSynopsysOTGDevice (20H392) on this phone's DWC3.
 + *
@@ -7593,7 +7593,9 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +
 +/*
 + * The pipe is already suspended by bring-up. Do not write GUSB3PIPECTL.
-+ * Clear the device-speed field and set the run bit.
++ * Clear the device-speed field, set the run bit, then drop and raise the
++ * QSCRATCH session bits. Those two bits were already 1, so the link never
++ * saw VBUS become valid. Leave every other bit in that word alone.
 + */
 +static void
 +su_hs_run(IOService *svc)
@@ -7601,8 +7603,13 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +	IODeviceMemory *mem = svc ? svc->getDeviceMemoryWithIndex(0) : NULL;
 +	IOMemoryMap *map = mem ? mem->map() : NULL;
 +	volatile uint32_t *r;
++	volatile uint32_t *hs;
 +	uint32_t dcfg;
 +	uint32_t dctl;
++	uint32_t before;
++	uint32_t dropped;
++	uint32_t risen;
++	const uint32_t vbus = (1u << 20) | (1u << 28);
 +
 +	if (!map) {
 +		printf("SONGYUAN USB: hs unmapped\n");
@@ -7613,6 +7620,15 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +	r[0xc700 / 4] = dcfg;
 +	dctl = r[0xc704 / 4] | 0x80000000u;
 +	r[0xc704 / 4] = dctl;
++	hs = r + (0xf8810 / 4);
++	before = *hs;
++	*hs = before & ~vbus;
++	dropped = *hs;
++	IOSleep(10);
++	*hs = dropped | vbus;
++	risen = *hs;
++	printf("SONGYUAN USB: vbus edge before %08x low %08x high %08x\n",
++	    before, dropped, risen);
 +	printf("SONGYUAN USB: hs run PIPE %08x DCFG %08x DCTL %08x DSTS %08x\n",
 +	    r[0xc2c0 / 4], r[0xc700 / 4], r[0xc704 / 4], r[0xc70c / 4]);
 +	map->release();
