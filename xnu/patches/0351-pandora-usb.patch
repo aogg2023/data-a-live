@@ -7085,7 +7085,7 @@ new file mode 100644
 index 0000000000000000000000000000000000000000..0000000000000000000000000000000000000000
 --- /dev/null
 +++ b/iokit/Kernel/arm/SongyuanUsbNub.cpp
-@@ -0,0 +1,874 @@
+@@ -0,0 +1,907 @@
 +/*
 + * Publish Apple's AppleNubSynopsysOTGDevice (20H392) on this phone's DWC3.
 + *
@@ -7468,6 +7468,37 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +	    su_field_set(nub, 0x88));
 +}
 +
++/*
++ * k_usb30: the provider window at +0x10 stayed 0x0118ffc5 across both
++ * failed resets, so the write of 1 did not hit that mapping. Read the
++ * pointer doCoreInit actually uses.
++ */
++static void
++su_probe_core(const char *when, IOService *nub)
++{
++	volatile uint32_t *core;
++	IODeviceMemory *mem;
++	IOMemoryMap *map;
++	uintptr_t mapped = 0;
++	uint32_t w10 = 0;
++	uint32_t w804 = 0;
++
++	core = *reinterpret_cast<volatile uint32_t **>(
++	    reinterpret_cast<uint8_t *>(nub) + 0x2e0);
++	if (core) {
++		w10 = core[0x10 / 4];
++		w804 = core[0x804 / 4];
++	}
++	mem = nub ? nub->getDeviceMemoryWithIndex(0) : NULL;
++	map = mem ? mem->map() : NULL;
++	if (map) {
++		mapped = map->getVirtualAddress();
++		map->release();
++	}
++	printf("SONGYUAN USB: PROBE core %s va %p mapped %p w10 %08x w804 %08x\n",
++	    when, (void *)core, (void *)mapped, w10, w804);
++}
++
 +static void
 +su_cable_again(IOService *nub)
 +{
@@ -7497,6 +7528,7 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +	    su_obj_count(nub, 0x160));
 +	printf("SONGYUAN USB: cable again\n");
 +	su_probe_link("before", nub);
++	su_probe_core("before", nub);
 +	/*
 +	 * k_usb28 read byte +0x1d0 as 1 before this call, and the call
 +	 * returned in the same millisecond. connect(1) returns at once
@@ -7506,6 +7538,7 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +	printf("SONGYUAN USB: connect latch cleared\n");
 +	fn(nub);
 +	su_probe_link("after", nub);
++	su_probe_core("after", nub);
 +	printf("SONGYUAN USB: cable again returned\n");
 +}
 +
