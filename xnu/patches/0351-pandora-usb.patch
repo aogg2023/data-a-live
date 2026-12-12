@@ -7085,7 +7085,7 @@ new file mode 100644
 index 0000000000000000000000000000000000000000..0000000000000000000000000000000000000000
 --- /dev/null
 +++ b/iokit/Kernel/arm/SongyuanUsbNub.cpp
-@@ -0,0 +1,839 @@
+@@ -0,0 +1,841 @@
 +/*
 + * Publish Apple's AppleNubSynopsysOTGDevice (20H392) on this phone's DWC3.
 + *
@@ -7478,9 +7478,10 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +}
 +
 +/*
-+ * k_usb25: configuration counts are 1, DCFG low 3 bits stay 4, DCTL run stays
-+ * clear, and the host never sees 05ac:12a8. DEVSPD 4 is SuperSpeed. Force
-+ * high-speed, then set the run bit. Run was already clear, so DCFG can change.
++ * k_usb26 stuck the run bit (DCTL 90f00000) and DCFG low 3 bits at 0, but
++ * DSTS low 3 bits became 1 and the host still listed no 05ac. Android with
++ * high-speed already up has GUSB3PIPECTL 0x030c1002. Write that, then the
++ * same high-speed DCFG and run bit.
 + */
 +static void
 +su_hs_run(IOService *svc)
@@ -7496,12 +7497,13 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +		return;
 +	}
 +	r = reinterpret_cast<volatile uint32_t *>(map->getVirtualAddress());
++	r[0xc2c0 / 4] = 0x030c1002u;
 +	dcfg = r[0xc700 / 4] & ~7u;
 +	r[0xc700 / 4] = dcfg;
 +	dctl = r[0xc704 / 4] | 0x80000000u;
 +	r[0xc704 / 4] = dctl;
-+	printf("SONGYUAN USB: hs run DCFG %08x DCTL %08x DSTS %08x\n",
-+	    r[0xc700 / 4], r[0xc704 / 4], r[0xc70c / 4]);
++	printf("SONGYUAN USB: hs run PIPE %08x DCFG %08x DCTL %08x DSTS %08x\n",
++	    r[0xc2c0 / 4], r[0xc700 / 4], r[0xc704 / 4], r[0xc70c / 4]);
 +	map->release();
 +}
 +
