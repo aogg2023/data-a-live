@@ -6285,7 +6285,7 @@ new file mode 100644
 index 0000000000000000000000000000000000000000..0000000000000000000000000000000000000000
 --- /dev/null
 +++ b/bsd/dev/songyuan_usb_hw.c
-@@ -0,0 +1,894 @@
+@@ -0,0 +1,904 @@
 +/*
 + * songyuan USB hardware bring-up for boot-arg usb=1.
 + * Register values are this phone's Android contract (USB_PLAN.md section 2).
@@ -7026,6 +7026,7 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +	uint32_t gctl;
 +	uint32_t pipe;
 +	uint32_t id;
++	unsigned n;
 +
 +	if (!su_gcc || !su_dwc) {
 +		printf("SONGYUAN USB: usb30 bcr unmapped\n");
@@ -7042,9 +7043,18 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +	delay(1000);
 +	su_wr(su_gcc, 0x39000, 0);
 +	bcr = su_rd(su_gcc, 0x39000);
++	/*
++	 * The first read after release can be 0 while the core is still
++	 * leaving reset. k_usb41 saw GSNPSID 0 and GCTL 0, then GCTL
++	 * 0x00102004 in the same millisecond. Wait, then program and run.
++	 */
 +	id = su_rd(su_dwc, 0xc120);
-+	printf("SONGYUAN USB: usb30 bcr released %#x GSNPSID %#x GCTL %#x PIPE %#x PHYCFG %#x DCTL %#x DSTS %#x\n",
-+	    bcr, id, su_rd(su_dwc, 0xc110), su_rd(su_dwc, 0xc2c0),
++	for (n = 0; id != 0x33313130u && n < 20; n++) {
++		delay(1000);
++		id = su_rd(su_dwc, 0xc120);
++	}
++	printf("SONGYUAN USB: usb30 bcr released %#x GSNPSID %#x polls %u GCTL %#x PIPE %#x PHYCFG %#x DCTL %#x DSTS %#x\n",
++	    bcr, id, n, su_rd(su_dwc, 0xc110), su_rd(su_dwc, 0xc2c0),
 +	    su_rd(su_dwc, 0xc200), su_rd(su_dwc, 0xc704), su_rd(su_dwc, 0xc70c));
 +	if (bcr != 0 || id != 0x33313130u) {
 +		return -1;
