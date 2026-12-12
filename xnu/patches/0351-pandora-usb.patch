@@ -6285,7 +6285,7 @@ new file mode 100644
 index 0000000000000000000000000000000000000000..0000000000000000000000000000000000000000
 --- /dev/null
 +++ b/bsd/dev/songyuan_usb_hw.c
-@@ -0,0 +1,900 @@
+@@ -0,0 +1,919 @@
 +/*
 + * songyuan USB hardware bring-up for boot-arg usb=1.
 + * Register values are this phone's Android contract (USB_PLAN.md section 2).
@@ -7058,15 +7058,34 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +int
 +songyuan_usb_ext_reset(void)
 +{
++	uint32_t ss;
++	uint32_t dsts;
++	unsigned wrote;
++
 +	if (!su_dwc) {
 +		printf("SONGYUAN USB: usb30 bcr unmapped\n");
 +		return -1;
 +	}
 +	/* Run only. The controller reset already happened at stage 5. */
 +	su_wr(su_dwc, 0xc704, (su_rd(su_dwc, 0xc704) & ~(1u << 30)) | (1u << 31));
++	dsts = su_rd(su_dwc, 0xc70c);
++	ss = su_rd(su_dwc, 0xf8830);
 +	printf("SONGYUAN USB: hs run GCTL %#x PIPE %#x PHYCFG %#x DCFG %#x DCTL %#x DSTS %#x\n",
 +	    su_rd(su_dwc, 0xc110), su_rd(su_dwc, 0xc2c0), su_rd(su_dwc, 0xc200),
-+	    su_rd(su_dwc, 0xc700), su_rd(su_dwc, 0xc704), su_rd(su_dwc, 0xc70c));
++	    su_rd(su_dwc, 0xc700), su_rd(su_dwc, 0xc704), dsts);
++	/*
++	 * Stage 10 already required 0xf8830 bit 24 to read back as 1.
++	 * k_usb43 did not print it again after RUN. If the speed code is 4
++	 * and the bit is clear, set only that bit.
++	 */
++	wrote = 0;
++	if ((dsts & 7u) == 4u && (ss & (1u << 24)) == 0) {
++		su_wr(su_dwc, 0xf8830, ss | (1u << 24));
++		ss = su_rd(su_dwc, 0xf8830);
++		wrote = 1;
++	}
++	printf("SONGYUAN USB: ss phy ctrl %#x wrote %u DSTS %#x\n",
++	    ss, wrote, su_rd(su_dwc, 0xc70c));
 +	return 0;
 +}
 +
