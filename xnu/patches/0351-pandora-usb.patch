@@ -7642,7 +7642,7 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +	printf("SONGYUAN USB: cable again returned\n");
 +}
 +
-+extern int songyuan_usb_ext_reset(void);
++extern "C" int songyuan_usb_ext_reset(void);
 +
 +/*
 + * USB30's BCR was already released at handoff and was never pulsed.
