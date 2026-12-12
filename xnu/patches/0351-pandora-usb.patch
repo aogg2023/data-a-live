@@ -6285,7 +6285,7 @@ new file mode 100644
 index 0000000000000000000000000000000000000000..0000000000000000000000000000000000000000
 --- /dev/null
 +++ b/bsd/dev/songyuan_usb_hw.c
-@@ -0,0 +1,834 @@
+@@ -0,0 +1,843 @@
 +/*
 + * songyuan USB hardware bring-up for boot-arg usb=1.
 + * Register values are this phone's Android contract (USB_PLAN.md section 2).
@@ -7116,6 +7116,15 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +		printf("SONGYUAN USB: GSNPSID %#x\n", su_rd(su_dwc, 0xc120));
 +		return su_fail(11, "gsnpsid");
 +	}
++	/* Init is finished. A live SuperSpeed pipe has no lane on this port, and
++	 * the link stays disconnected. Suspend that pipe; leave every other bit. */
++	pipe = su_rd(su_dwc, 0xc2c0) | (1u << 17);
++	su_wr(su_dwc, 0xc2c0, pipe);
++	pipe = su_rd(su_dwc, 0xc2c0);
++	printf("SONGYUAN USB: pipe suspended %#x\n", pipe);
++	if ((pipe & (1u << 17)) == 0 || (pipe & ((1u << 31) | (1u << 27))) != 0) {
++		return su_fail(11, "pipe suspend");
++	}
 +	printf("SONGYUAN USB: hw ready stage 11; device class is not published\n");
 +	return 0;
 +}
@@ -7125,7 +7134,7 @@ new file mode 100644
 index 0000000000000000000000000000000000000000..0000000000000000000000000000000000000000
 --- /dev/null
 +++ b/iokit/Kernel/arm/SongyuanUsbNub.cpp
-@@ -0,0 +1,907 @@
+@@ -0,0 +1,904 @@
 +/*
 + * Publish Apple's AppleNubSynopsysOTGDevice (20H392) on this phone's DWC3.
 + *
@@ -7583,10 +7592,8 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +}
 +
 +/*
-+ * k_usb26 stuck the run bit (DCTL 90f00000) and DCFG low 3 bits at 0, but
-+ * DSTS low 3 bits became 1 and the host still listed no 05ac. Android with
-+ * high-speed already up has GUSB3PIPECTL 0x030c1002. Write that, then the
-+ * same high-speed DCFG and run bit.
++ * The pipe is already suspended by bring-up. Do not write GUSB3PIPECTL.
++ * Clear the device-speed field and set the run bit.
 + */
 +static void
 +su_hs_run(IOService *svc)
@@ -7602,7 +7609,6 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +		return;
 +	}
 +	r = reinterpret_cast<volatile uint32_t *>(map->getVirtualAddress());
-+	r[0xc2c0 / 4] = 0x030c1002u;
 +	dcfg = r[0xc700 / 4] & ~7u;
 +	r[0xc700 / 4] = dcfg;
 +	dctl = r[0xc704 / 4] | 0x80000000u;
