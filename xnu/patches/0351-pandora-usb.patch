@@ -6285,7 +6285,7 @@ new file mode 100644
 index 0000000000000000000000000000000000000000..0000000000000000000000000000000000000000
 --- /dev/null
 +++ b/bsd/dev/songyuan_usb_hw.c
-@@ -0,0 +1,843 @@
+@@ -0,0 +1,894 @@
 +/*
 + * songyuan USB hardware bring-up for boot-arg usb=1.
 + * Register values are this phone's Android contract (USB_PLAN.md section 2).
@@ -6295,6 +6295,12 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +#if !defined(PANDORA)
 +int
 +songyuan_usb_bringup(void)
++{
++	return 0;
++}
++
++int
++songyuan_usb_ext_reset(void)
 +{
 +	return 0;
 +}
@@ -7014,6 +7020,51 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +}
 +
 +int
++songyuan_usb_ext_reset(void)
++{
++	uint32_t bcr;
++	uint32_t gctl;
++	uint32_t pipe;
++	uint32_t id;
++
++	if (!su_gcc || !su_dwc) {
++		printf("SONGYUAN USB: usb30 bcr unmapped\n");
++		return -1;
++	}
++	/* Halt the device controller. Do not set DCTL bit 30. */
++	su_wr(su_dwc, 0xc704, su_rd(su_dwc, 0xc704) & ~(1u << 31));
++	bcr = su_rd(su_gcc, 0x39000);
++	printf("SONGYUAN USB: usb30 bcr before %#x\n", bcr);
++	if (bcr != 0 && bcr != 1) {
++		return -1;
++	}
++	su_wr(su_gcc, 0x39000, 1);
++	delay(1000);
++	su_wr(su_gcc, 0x39000, 0);
++	bcr = su_rd(su_gcc, 0x39000);
++	id = su_rd(su_dwc, 0xc120);
++	printf("SONGYUAN USB: usb30 bcr released %#x GSNPSID %#x GCTL %#x PIPE %#x PHYCFG %#x DCTL %#x DSTS %#x\n",
++	    bcr, id, su_rd(su_dwc, 0xc110), su_rd(su_dwc, 0xc2c0),
++	    su_rd(su_dwc, 0xc200), su_rd(su_dwc, 0xc704), su_rd(su_dwc, 0xc70c));
++	if (bcr != 0 || id != 0x33313130u) {
++		return -1;
++	}
++	gctl = su_rd(su_dwc, 0xc110) & ~((3u << 12) | (1u << 11));
++	su_wr(su_dwc, 0xc110, gctl | (2u << 12));
++	pipe = su_rd(su_dwc, 0xc2c0) & ~((1u << 31) | (1u << 27));
++	su_wr(su_dwc, 0xc2c0, pipe);
++	su_wr(su_dwc, 0xc200, su_rd(su_dwc, 0xc200) & ~(1u << 31));
++	su_wr(su_dwc, 0xf8810, su_rd(su_dwc, 0xf8810) | (1u << 20) | (1u << 28));
++	su_wr(su_dwc, 0xf8830, su_rd(su_dwc, 0xf8830) | (1u << 24));
++	su_wr(su_dwc, 0xc700, su_rd(su_dwc, 0xc700) & ~7u);
++	su_wr(su_dwc, 0xc704, (su_rd(su_dwc, 0xc704) & ~(1u << 30)) | (1u << 31));
++	printf("SONGYUAN USB: hs run GCTL %#x PIPE %#x PHYCFG %#x DCFG %#x DCTL %#x DSTS %#x\n",
++	    su_rd(su_dwc, 0xc110), su_rd(su_dwc, 0xc2c0), su_rd(su_dwc, 0xc200),
++	    su_rd(su_dwc, 0xc700), su_rd(su_dwc, 0xc704), su_rd(su_dwc, 0xc70c));
++	return 0;
++}
++
++int
 +songyuan_usb_bringup(void)
 +{
 +	uint32_t pipe, gdscr, reg54;
@@ -7134,7 +7185,7 @@ new file mode 100644
 index 0000000000000000000000000000000000000000..0000000000000000000000000000000000000000
 --- /dev/null
 +++ b/iokit/Kernel/arm/SongyuanUsbNub.cpp
-@@ -0,0 +1,910 @@
+@@ -0,0 +1,905 @@
 +/*
 + * Publish Apple's AppleNubSynopsysOTGDevice (20H392) on this phone's DWC3.
 + *
@@ -7591,11 +7642,13 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +	printf("SONGYUAN USB: cable again returned\n");
 +}
 +
++extern int songyuan_usb_ext_reset(void);
++
 +/*
-+ * The pipe is already suspended by bring-up. Do not write GUSB3PIPECTL.
-+ * DCTL bit 30 stays set once written and never reads back clear, so this
-+ * path does not touch it. Pulse GUSB2PHYCFG bit 31, then clear the speed
-+ * field and set the run bit. Do not touch the QSCRATCH session bits.
++ * USB30's BCR was already released at handoff and was never pulsed.
++ * Pulse it only after createUSBDevice returns. The helper reprograms
++ * device mode and sets the run bit. It does not set GCTL bit 11 or
++ * DCTL bit 30.
 + */
 +static void
 +su_hs_run(IOService *svc)
@@ -7603,22 +7656,15 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +	IODeviceMemory *mem = svc ? svc->getDeviceMemoryWithIndex(0) : NULL;
 +	IOMemoryMap *map = mem ? mem->map() : NULL;
 +	volatile uint32_t *r;
-+	uint32_t dcfg;
-+	uint32_t dctl;
 +
 +	if (!map) {
 +		printf("SONGYUAN USB: hs unmapped\n");
 +		return;
 +	}
++	if (songyuan_usb_ext_reset()) {
++		printf("SONGYUAN USB: usb30 bcr failed\n");
++	}
 +	r = reinterpret_cast<volatile uint32_t *>(map->getVirtualAddress());
-+	r[0xc200 / 4] = r[0xc200 / 4] | 0x80000000u;
-+	IOSleep(1);
-+	r[0xc200 / 4] = r[0xc200 / 4] & ~0x80000000u;
-+	printf("SONGYUAN USB: usb2 phy reset %08x\n", r[0xc200 / 4]);
-+	dcfg = r[0xc700 / 4] & ~7u;
-+	r[0xc700 / 4] = dcfg;
-+	dctl = r[0xc704 / 4] | 0x80000000u;
-+	r[0xc704 / 4] = dctl;
 +	printf("SONGYUAN USB: hs run PIPE %08x DCFG %08x DCTL %08x DSTS %08x\n",
 +	    r[0xc2c0 / 4], r[0xc700 / 4], r[0xc704 / 4], r[0xc70c / 4]);
 +	map->release();
