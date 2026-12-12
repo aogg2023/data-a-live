@@ -6285,7 +6285,7 @@ new file mode 100644
 index 0000000000000000000000000000000000000000..0000000000000000000000000000000000000000
 --- /dev/null
 +++ b/bsd/dev/songyuan_usb_hw.c
-@@ -0,0 +1,794 @@
+@@ -0,0 +1,807 @@
 +/*
 + * songyuan USB hardware bring-up for boot-arg usb=1.
 + * Register values are this phone's Android contract (USB_PLAN.md section 2).
@@ -6756,7 +6756,7 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +	for (i = 0; i < 1000; i++) {
 +		uint32_t st = su_rd(chan, 8);
 +		if (st & 1u) {
-+			return (st & 0x0eu) == 0;
++			return (st & 0x7eu) == 0;
 +		}
 +		delay(1);
 +	}
@@ -6961,18 +6961,31 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +	if (same) {
 +		return 0;
 +	}
-+	/* APID 2257 is past the live chnls window (0x0c900000, 0x400000). Do not
-+	 * invent a bus-1 channel. Leave the twelve bytes and keep going. */
-+	if (owner != 0 || (uint32_t)apid * 0x1000u + 0x1000u > SU_CHNLS_BYTES) {
-+		printf("SONGYUAN USB: repeater left as read; apid %u is outside the channel window\n",
-+		    apid);
-+		return 0;
-+	}
-+	{
-+		vm_offset_t chan = ml_io_map_unmappable(SU_CHNLS_PA + 0x1000u * apid, 0x1000, VM_WIMG_IO);
-+		if (!chan) {
++	/* The working SPMI writer addresses a channel as 0x0c900000 + 0x200 * apid.
++	 * 0x1000 * 2257 falls past 0x400000; 0x200 * 2257 does not. Bus 1 owner
++	 * is at 0x0c43b000, not the bus 0 table that left owner as 7. */
++	if ((uint32_t)apid >= bus0) {
++		vm_offset_t own1 = ml_io_map_unmappable(0x0c43b000u, 0x8000, VM_WIMG_IO);
++		if (!own1) {
++			printf("SONGYUAN USB: repeater bus1 owner not mapped\n");
 +			return -1;
 +		}
++		owner = su_rd(own1, 4u * ((uint32_t)apid - bus0)) & 7u;
++	}
++	{
++		uint32_t chan_pa = SU_CHNLS_PA + 0x200u * (uint32_t)apid;
++		vm_offset_t page, chan;
++		printf("SONGYUAN USB: repeater owner %u channel %#x\n", owner, chan_pa);
++		if (owner != 0 || chan_pa < SU_CHNLS_PA ||
++		    chan_pa + 0x200u > SU_CHNLS_PA + SU_CHNLS_BYTES) {
++			printf("SONGYUAN USB: repeater left as read\n");
++			return 0;
++		}
++		page = ml_io_map_unmappable(chan_pa & ~0xfffu, 0x1000, VM_WIMG_IO);
++		if (!page) {
++			return -1;
++		}
++		chan = page + (chan_pa & 0xfffu);
 +		for (i = 0; i < 12; i++) {
 +			uint8_t back = 0;
 +			if (!su_spmi_write(chan, (uint8_t)(0x50 + i), su_rep[i]) ||
