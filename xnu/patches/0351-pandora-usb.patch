@@ -6285,7 +6285,7 @@ new file mode 100644
 index 0000000000000000000000000000000000000000..0000000000000000000000000000000000000000
 --- /dev/null
 +++ b/bsd/dev/songyuan_usb_hw.c
-@@ -0,0 +1,807 @@
+@@ -0,0 +1,834 @@
 +/*
 + * songyuan USB hardware bring-up for boot-arg usb=1.
 + * Register values are this phone's Android contract (USB_PLAN.md section 2).
@@ -6657,6 +6657,20 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +	}
 +	printf("SONGYUAN USB: clock %#x stays off (%#x)\n", off, su_rd(su_gcc, off));
 +	return -1;
++}
++
++static void
++su_core_release(void)
++{
++	unsigned n;
++	uint32_t gctl = su_rd(su_dwc, 0xc110) & ~(1u << 11);
++
++	su_wr(su_dwc, 0xc110, gctl);
++	for (n = 0; n < 200 && (su_rd(su_dwc, 0xc110) & (1u << 11)); n++) {
++		delay(100);
++	}
++	printf("SONGYUAN USB: core soft reset released GCTL %#x PIPE %#x\n",
++	    su_rd(su_dwc, 0xc110), su_rd(su_dwc, 0xc2c0));
 +}
 +
 +static int
@@ -7058,24 +7072,37 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +	    su_note(0x0c278000u, "eud-c278000", 8)) {
 +		return -8;
 +	}
++	/* The PHY reset is only seen by the core while GCTL bit 11 is set.
++	 * The bit latches; software clears it after the tables. */
++	su_wr(su_dwc, 0xc110, su_rd(su_dwc, 0xc110) | (1u << 11));
++	printf("SONGYUAN USB: core soft reset held GCTL %#x\n", su_rd(su_dwc, 0xc110));
 +	if (su_pulse(0x12000) || su_rmw_tab(su_m31_init, 4)) {
++		su_core_release();
 +		return su_fail(8, "m31 init");
 +	}
 +	if (su_rmw_one(su_hs, (struct su_rmw){0x54, 0x70, 6})) {
++		su_core_release();
 +		return su_fail(8, "fsel");
 +	}
 +	if (su_rmw_tab(su_m31_ov, 5) || su_rmw_tab(su_m31_rst, 8)) {
++		su_core_release();
 +		return su_fail(8, "m31 tables");
 +	}
 +	reg54 = su_rd(su_hs, 0x54);
 +	if ((reg54 & 1u) == 0 || ((reg54 & 0x70) >> 4) != 6) {
 +		printf("SONGYUAN USB: 0x54=%#x\n", reg54);
++		su_core_release();
 +		return su_fail(8, "0x54");
 +	}
 +	if (su_pulse(0x50000) || su_pulse(0x50008) ||
 +	    su_words(su_qmp_va, su_qmp, sizeof(su_qmp) / sizeof(su_qmp[0])) ||
 +	    su_words(su_qmp_va, su_eye, 2)) {
++		su_core_release();
 +		return su_fail(9, "qmp");
++	}
++	su_core_release();
++	if (su_rd(su_dwc, 0xc110) & (1u << 11)) {
++		return su_fail(8, "core reset");
 +	}
 +	su_wr(su_dwc, 0xf8810, su_rd(su_dwc, 0xf8810) | (1u << 20) | (1u << 28));
 +	su_wr(su_dwc, 0xf8830, su_rd(su_dwc, 0xf8830) | (1u << 24));
