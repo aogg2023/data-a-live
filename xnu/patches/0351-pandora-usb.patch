@@ -6285,7 +6285,7 @@ new file mode 100644
 index 0000000000000000000000000000000000000000..0000000000000000000000000000000000000000
 --- /dev/null
 +++ b/bsd/dev/songyuan_usb_hw.c
-@@ -0,0 +1,937 @@
+@@ -0,0 +1,924 @@
 +/*
 + * songyuan USB hardware bring-up for boot-arg usb=1.
 + * Register values are this phone's Android contract (USB_PLAN.md section 2).
@@ -7070,33 +7070,20 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +			    su_rd(su_qmp_va, 0x1e00), su_rd(su_qmp_va, 0x1e14),
 +			    su_rd(su_qmp_va, 0x1e40), su_rd(su_qmp_va, 0x1e44),
 +			    su_rd(su_qmp_va, 0x2108), su_rd(su_qmp_va, 0x2114));
-+			{
-+				uint32_t ss = su_rd(su_dwc, 0xf8830);
-+				uint32_t low;
-+				uint32_t high;
-+				uint32_t s1, s10, s100, s1000;
-+
-+				su_wr(su_dwc, 0xf8830, ss & ~(1u << 24));
-+				low = su_rd(su_dwc, 0xf8830);
-+				delay(10000);
-+				su_wr(su_dwc, 0xf8830, low | (1u << 24));
-+				high = su_rd(su_dwc, 0xf8830);
-+				printf("SONGYUAN USB: lane pulse before %#x low %#x high %#x\n",
-+				    ss, low, high);
-+				if ((low & (1u << 24)) != 0 || high != 0x01000000u) {
-+					return -1;
-+				}
-+				delay(1000);
-+				s1 = su_rd(su_dwc, 0xc70c);
-+				delay(9000);
-+				s10 = su_rd(su_dwc, 0xc70c);
-+				delay(90000);
-+				s100 = su_rd(su_dwc, 0xc70c);
-+				delay(900000);
-+				s1000 = su_rd(su_dwc, 0xc70c);
-+				printf("SONGYUAN USB: dsts 1ms %#x 10ms %#x 100ms %#x 1s %#x\n",
-+				    s1, s10, s100, s1000);
-+			}
++			/*
++			 * SM8750 qmp_combo_offsets_v8: PCS 0x1e00, PCS_USB 0x2100.
++			 * Read only. Names are QPHY_V8_PCS_* and QPHY_V8_PCS_USB_*.
++			 */
++			printf("SONGYUAN USB: qmp pcs rcvr p1u2l %#x p1u2h %#x u3l %#x u3h %#x\n",
++			    su_rd(su_qmp_va, 0x1f90), su_rd(su_qmp_va, 0x1f94),
++			    su_rd(su_qmp_va, 0x2140), su_rd(su_qmp_va, 0x2144));
++			printf("SONGYUAN USB: qmp pcs lock c1 %#x c2 %#x c3 %#x c6 %#x status1 %#x\n",
++			    su_rd(su_qmp_va, 0x1ec4), su_rd(su_qmp_va, 0x1ec8),
++			    su_rd(su_qmp_va, 0x1ecc), su_rd(su_qmp_va, 0x1ed8),
++			    su_rd(su_qmp_va, 0x1e14));
++			printf("SONGYUAN USB: qmp pcs lfps high %#x auto %#x rxterm %#x\n",
++			    su_rd(su_qmp_va, 0x2118), su_rd(su_qmp_va, 0x2108),
++			    su_rd(su_qmp_va, 0x2110));
 +			return 0;
 +		}
 +	}
