@@ -6285,7 +6285,7 @@ new file mode 100644
 index 0000000000000000000000000000000000000000..0000000000000000000000000000000000000000
 --- /dev/null
 +++ b/bsd/dev/songyuan_usb_hw.c
-@@ -0,0 +1,976 @@
+@@ -0,0 +1,898 @@
 +/*
 + * songyuan USB hardware bring-up for boot-arg usb=1.
 + * Register values are this phone's Android contract (USB_PLAN.md section 2).
@@ -6375,7 +6375,7 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +	0x00, 0x0f, 0x07, 0x07, 0x01, 0x03, 0x03, 0x05, 0x02, 0x03, 0x01, 0x02
 +};
 +static const uint32_t su_clk[] = {
-+	0x39018, 0x39090, 0x39094, 0x3902c, 0x39028, 0x39068, 0x3906c, 0x39070
++	0x39018, 0x39090, 0x39094, 0x3902c, 0x39028, 0x39068, 0x3906c
 +};
 +static const uint32_t su_qmp[][2] = {
 +	{0x1000, 0xc0}, {0x1004, 0x1}, {0x1010, 0x2}, {0x1014, 0x16},
@@ -6665,18 +6665,26 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +	return -1;
 +}
 +
-+static void
-+su_core_release(void)
++static int
++su_csftrst(void)
 +{
++	uint32_t dctl;
 +	unsigned n;
-+	uint32_t gctl = su_rd(su_dwc, 0xc110) & ~(1u << 11);
 +
-+	su_wr(su_dwc, 0xc110, gctl);
-+	for (n = 0; n < 200 && (su_rd(su_dwc, 0xc110) & (1u << 11)); n++) {
-+		delay(100);
++	dctl = su_rd(su_dwc, 0xc704);
++	su_wr(su_dwc, 0xc704, dctl | (1u << 30));
++	for (n = 0; n < 10; n++) {
++		delay(20000);
++		dctl = su_rd(su_dwc, 0xc704);
++		if ((dctl & (1u << 30)) == 0) {
++			printf("SONGYUAN USB: csftrst clear polls %u DCTL %#x\n",
++			    n + 1, dctl);
++			delay(50000);
++			return 0;
++		}
 +	}
-+	printf("SONGYUAN USB: core soft reset released GCTL %#x PIPE %#x\n",
-+	    su_rd(su_dwc, 0xc110), su_rd(su_dwc, 0xc2c0));
++	printf("SONGYUAN USB: csftrst stuck polls 10 DCTL %#x\n", dctl);
++	return -1;
 +}
 +
 +static int
@@ -7025,108 +7033,37 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 + * RUN was set, and the link stayed disconnected. Do not pulse it again
 + * on that later path.
 + */
-+static int
-+su_usb30_bcr(void)
-+{
-+	uint32_t bcr;
-+	uint32_t id;
-+	unsigned n;
-+
-+	bcr = su_rd(su_gcc, 0x39000);
-+	printf("SONGYUAN USB: usb30 bcr before %#x\n", bcr);
-+	if (bcr != 0 && bcr != 1) {
-+		return -1;
-+	}
-+	su_wr(su_gcc, 0x39000, 1);
-+	delay(1000);
-+	su_wr(su_gcc, 0x39000, 0);
-+	bcr = su_rd(su_gcc, 0x39000);
-+	id = su_rd(su_dwc, 0xc120);
-+	for (n = 0; id != 0x33313130u && n < 20; n++) {
-+		delay(1000);
-+		id = su_rd(su_dwc, 0xc120);
-+	}
-+	printf("SONGYUAN USB: usb30 bcr released %#x GSNPSID %#x polls %u GCTL %#x PIPE %#x PHYCFG %#x DCTL %#x DSTS %#x\n",
-+	    bcr, id, n, su_rd(su_dwc, 0xc110), su_rd(su_dwc, 0xc2c0),
-+	    su_rd(su_dwc, 0xc200), su_rd(su_dwc, 0xc704), su_rd(su_dwc, 0xc70c));
-+	if (bcr != 0 || id != 0x33313130u) {
-+		return -1;
-+	}
-+	return 0;
-+}
-+
 +int
 +songyuan_usb_ext_reset(void)
 +{
-+	uint32_t ss;
++	uint32_t dctl;
 +	uint32_t dsts;
-+	unsigned wrote;
++	unsigned n;
 +
 +	if (!su_dwc) {
-+		printf("SONGYUAN USB: usb30 bcr unmapped\n");
++		printf("SONGYUAN USB: run unmapped\n");
 +		return -1;
 +	}
-+	/* Run only. The controller reset already happened at stage 5. */
-+	su_wr(su_dwc, 0xc704, (su_rd(su_dwc, 0xc704) & ~(1u << 30)) | (1u << 31));
-+	dsts = su_rd(su_dwc, 0xc70c);
-+	ss = su_rd(su_dwc, 0xf8830);
-+	printf("SONGYUAN USB: hs run GCTL %#x PIPE %#x PHYCFG %#x DCFG %#x DCTL %#x DSTS %#x\n",
-+	    su_rd(su_dwc, 0xc110), su_rd(su_dwc, 0xc2c0), su_rd(su_dwc, 0xc200),
-+	    su_rd(su_dwc, 0xc700), su_rd(su_dwc, 0xc704), dsts);
-+	/*
-+	 * Stage 10 already required 0xf8830 bit 24 to read back as 1.
-+	 * k_usb43 did not print it again after RUN. If the speed code is 4
-+	 * and the bit is clear, set only that bit.
-+	 */
-+	wrote = 0;
-+	if ((dsts & 7u) == 4u && (ss & (1u << 24)) == 0) {
-+		su_wr(su_dwc, 0xf8830, ss | (1u << 24));
-+		ss = su_rd(su_dwc, 0xf8830);
-+		wrote = 1;
++	dctl = su_rd(su_dwc, 0xc704);
++	if (dctl & (1u << 30)) {
++		printf("SONGYUAN USB: run refused DCTL %#x\n", dctl);
++		return -1;
 +	}
-+	printf("SONGYUAN USB: ss phy ctrl %#x wrote %u DSTS %#x\n",
-+	    ss, wrote, su_rd(su_dwc, 0xc70c));
-+	/*
-+	 * RUN is already set. Bit 20 rose while the core was halted, so the
-+	 * running LTSSM has not seen that edge. Drop only bit 20, wait 1 ms,
-+	 * and set it again. Leave bit 28 as read.
-+	 */
-+	{
-+		uint32_t hs = su_rd(su_dwc, 0xf8810);
-+		uint32_t low;
-+		uint32_t high;
-+
-+		su_wr(su_dwc, 0xf8810, hs & ~(1u << 20));
-+		low = su_rd(su_dwc, 0xf8810);
-+		delay(1000);
-+		su_wr(su_dwc, 0xf8810, low | (1u << 20));
-+		high = su_rd(su_dwc, 0xf8810);
-+		printf("SONGYUAN USB: vbus run edge before %#x low %#x high %#x DSTS %#x\n",
-+		    hs, low, high, su_rd(su_dwc, 0xc70c));
-+		if ((low & (1u << 20)) != 0 || (high & (1u << 20)) == 0 ||
-+		    (low & (1u << 28)) != (hs & (1u << 28)) ||
-+		    (high & (1u << 28)) != (hs & (1u << 28))) {
-+			return -1;
++	su_wr(su_dwc, 0xc704, dctl | (1u << 31));
++	for (n = 0; n < 10; n++) {
++		delay(20000);
++		dsts = su_rd(su_dwc, 0xc70c);
++		dctl = su_rd(su_dwc, 0xc704);
++		if ((dsts & (1u << 22)) == 0 && (dctl & (1u << 31)) != 0 &&
++		    (dctl & (1u << 30)) == 0) {
++			printf("SONGYUAN USB: run DCTL %#x DSTS %#x polls %u\n",
++			    dctl, dsts, n + 1);
++			return 0;
 +		}
 +	}
-+	/*
-+	 * After the USB30 reset this register reads 0x00102500. The contract
-+	 * value is 0x00102400. Clear only bit 8. Leave every other bit.
-+	 */
-+	{
-+		uint32_t phy = su_rd(su_dwc, 0xc200);
-+		uint32_t back;
-+
-+		su_wr(su_dwc, 0xc200, phy & ~(1u << 8));
-+		back = su_rd(su_dwc, 0xc200);
-+		printf("SONGYUAN USB: phycfg bit8 before %#x after %#x DSTS %#x\n",
-+		    phy, back, su_rd(su_dwc, 0xc70c));
-+		if ((back & (1u << 8)) != 0 ||
-+		    (back & ~(1u << 8)) != (phy & ~(1u << 8))) {
-+			return -1;
-+		}
-+	}
-+	return 0;
++	printf("SONGYUAN USB: run halted DCTL %#x DSTS %#x\n",
++	    su_rd(su_dwc, 0xc704), su_rd(su_dwc, 0xc70c));
++	return -1;
 +}
 +
 +int
@@ -7167,15 +7104,37 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +			return su_fail(5, "clock");
 +		}
 +	}
-+	if (su_usb30_bcr()) {
-+		return su_fail(5, "usb30 bcr");
++	if (su_smmu()) {
++		return -6;
++	}
++	if (su_repeater()) {
++		return su_fail(7, "repeater");
++	}
++	if (su_note(0x088e2000u, "eud-88e2000", 8) ||
++	    su_note(0x0c278000u, "eud-c278000", 8)) {
++		return -8;
 +	}
 +	/*
-+	 * The controller reset clears the device-mode VBUS override.
-+	 * k_usb35 later cleared 0xf8810 and set it again at run time.
-+	 * Set bit 20 and bit 28 here, after that reset and before the
-+	 * PHY tables. Do not clear the register.
++	 * USB2 device role before any DWC3 core register. This phone's M31
++	 * module has no mode register. The device-mode bytes are the repeater
++	 * table already written above. The M31 table follows, still before
++	 * GCTL, DCTL, GUSB2PHYCFG, or GUSB3PIPECTL.
 +	 */
++	if (su_pulse(0x12000) || su_rmw_tab(su_m31_init, 4)) {
++		return su_fail(8, "m31 init");
++	}
++	if (su_rmw_one(su_hs, (struct su_rmw){0x54, 0x70, 6})) {
++		return su_fail(8, "fsel");
++	}
++	if (su_rmw_tab(su_m31_ov, 5) || su_rmw_tab(su_m31_rst, 8)) {
++		return su_fail(8, "m31 tables");
++	}
++	reg54 = su_rd(su_hs, 0x54);
++	if ((reg54 & 1u) == 0 || ((reg54 & 0x70) >> 4) != 6) {
++		printf("SONGYUAN USB: 0x54=%#x\n", reg54);
++		return su_fail(8, "0x54");
++	}
++	printf("SONGYUAN USB: usb2 role device reg54 %#x\n", reg54);
 +	{
 +		uint32_t before = su_rd(su_dwc, 0xf8810);
 +		uint32_t hs;
@@ -7187,76 +7146,39 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +			return su_fail(5, "vbus");
 +		}
 +	}
-+	pipe = su_rd(su_dwc, 0xc2c0);
-+	pipe &= ~(1u << 27);
++	if (su_csftrst()) {
++		return su_fail(5, "csftrst");
++	}
++	if ((su_rd(su_dwc, 0xf8810) & ((1u << 20) | (1u << 28))) !=
++	    ((1u << 20) | (1u << 28))) {
++		printf("SONGYUAN USB: vbus lost %#x\n", su_rd(su_dwc, 0xf8810));
++		return su_fail(5, "vbus");
++	}
++	if (su_clock(0x39070) || su_pulse(0x50000) || su_pulse(0x50008) ||
++	    su_words(su_qmp_va, su_qmp, sizeof(su_qmp) / sizeof(su_qmp[0])) ||
++	    su_words(su_qmp_va, su_eye, 2)) {
++		return su_fail(9, "qmp");
++	}
++	pipe = su_rd(su_dwc, 0xc2c0) & ~(1u << 27);
 +	su_wr(su_dwc, 0xc2c0, pipe);
 +	pipe = su_rd(su_dwc, 0xc2c0);
 +	printf("SONGYUAN USB: GUSB3PIPECTL %#x\n", pipe);
-+	if ((pipe & ((1u << 31) | (1u << 27) | (1u << 17))) != 0) {
++	if ((pipe & (1u << 27)) != 0 || (pipe & (1u << 17)) != 0) {
 +		return su_fail(5, "pipectl");
 +	}
-+	if (su_smmu()) {
-+		return -6;
-+	}
-+	if (su_repeater()) {
-+		return su_fail(7, "repeater");
-+	}
-+	if (su_note(0x088e2000u, "eud-88e2000", 8) ||
-+	    su_note(0x0c278000u, "eud-c278000", 8)) {
-+		return -8;
-+	}
-+	/* The PHY reset is only seen by the core while GCTL bit 11 is set.
-+	 * The bit latches; software clears it after the tables. */
-+	su_wr(su_dwc, 0xc110, su_rd(su_dwc, 0xc110) | (1u << 11));
-+	printf("SONGYUAN USB: core soft reset held GCTL %#x\n", su_rd(su_dwc, 0xc110));
-+	if (su_pulse(0x12000) || su_rmw_tab(su_m31_init, 4)) {
-+		su_core_release();
-+		return su_fail(8, "m31 init");
-+	}
-+	if (su_rmw_one(su_hs, (struct su_rmw){0x54, 0x70, 6})) {
-+		su_core_release();
-+		return su_fail(8, "fsel");
-+	}
-+	if (su_rmw_tab(su_m31_ov, 5) || su_rmw_tab(su_m31_rst, 8)) {
-+		su_core_release();
-+		return su_fail(8, "m31 tables");
-+	}
-+	reg54 = su_rd(su_hs, 0x54);
-+	if ((reg54 & 1u) == 0 || ((reg54 & 0x70) >> 4) != 6) {
-+		printf("SONGYUAN USB: 0x54=%#x\n", reg54);
-+		su_core_release();
-+		return su_fail(8, "0x54");
-+	}
-+	if (su_pulse(0x50000) || su_pulse(0x50008) ||
-+	    su_words(su_qmp_va, su_qmp, sizeof(su_qmp) / sizeof(su_qmp[0])) ||
-+	    su_words(su_qmp_va, su_eye, 2)) {
-+		su_core_release();
-+		return su_fail(9, "qmp");
-+	}
-+	su_core_release();
-+	if (su_rd(su_dwc, 0xc110) & (1u << 11)) {
-+		return su_fail(8, "core reset");
-+	}
-+	su_wr(su_dwc, 0xf8810, su_rd(su_dwc, 0xf8810) | (1u << 20) | (1u << 28));
-+	su_wr(su_dwc, 0xf8830, su_rd(su_dwc, 0xf8830) | (1u << 24));
-+	if ((su_rd(su_dwc, 0xf8810) & ((1u << 20) | (1u << 28))) != ((1u << 20) | (1u << 28)) ||
-+	    (su_rd(su_dwc, 0xf8830) & (1u << 24)) == 0) {
-+		printf("SONGYUAN USB: qscratch hs=%#x ss=%#x\n",
-+		    su_rd(su_dwc, 0xf8810), su_rd(su_dwc, 0xf8830));
-+		return su_fail(10, "qscratch");
++	{
++		uint32_t ss = su_rd(su_dwc, 0xf8830);
++
++		su_wr(su_dwc, 0xf8830, ss | (1u << 24));
++		ss = su_rd(su_dwc, 0xf8830);
++		printf("SONGYUAN USB: lane pwr %#x\n", ss);
++		if ((ss & (1u << 24)) == 0) {
++			return su_fail(10, "qscratch");
++		}
 +	}
 +	if (su_rd(su_dwc, 0xc120) != 0x33313130u) {
 +		printf("SONGYUAN USB: GSNPSID %#x\n", su_rd(su_dwc, 0xc120));
 +		return su_fail(11, "gsnpsid");
-+	}
-+	/* Init is finished. A live SuperSpeed pipe has no lane on this port, and
-+	 * the link stays disconnected. Suspend that pipe; leave every other bit. */
-+	pipe = su_rd(su_dwc, 0xc2c0) | (1u << 17);
-+	su_wr(su_dwc, 0xc2c0, pipe);
-+	pipe = su_rd(su_dwc, 0xc2c0);
-+	printf("SONGYUAN USB: pipe suspended %#x\n", pipe);
-+	if ((pipe & (1u << 17)) == 0 || (pipe & ((1u << 31) | (1u << 27))) != 0) {
-+		return su_fail(11, "pipe suspend");
 +	}
 +	printf("SONGYUAN USB: hw ready stage 11; device class is not published\n");
 +	return 0;
@@ -7267,7 +7189,7 @@ new file mode 100644
 index 0000000000000000000000000000000000000000..0000000000000000000000000000000000000000
 --- /dev/null
 +++ b/iokit/Kernel/arm/SongyuanUsbNub.cpp
-@@ -0,0 +1,904 @@
+@@ -0,0 +1,902 @@
 +/*
 + * Publish Apple's AppleNubSynopsysOTGDevice (20H392) on this phone's DWC3.
 + *
@@ -7727,9 +7649,7 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +extern "C" int songyuan_usb_ext_reset(void);
 +
 +/*
-+ * The USB30 reset is stage 5, before the PHY tables. This only sets
-+ * the run bit on the core createUSBDevice already programmed. It does
-+ * not pulse BCR again, and it does not set GCTL bit 11 or DCTL bit 30.
++ * RUN_STOP is set before start(). This only reads the core afterwards.
 + */
 +static void
 +su_hs_run(IOService *svc)
@@ -7741,9 +7661,6 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +	if (!map) {
 +		printf("SONGYUAN USB: hs unmapped\n");
 +		return;
-+	}
-+	if (songyuan_usb_ext_reset()) {
-+		printf("SONGYUAN USB: usb30 bcr failed\n");
 +	}
 +	r = reinterpret_cast<volatile uint32_t *>(map->getVirtualAddress());
 +	printf("SONGYUAN USB: hs run PIPE %08x DCFG %08x DCTL %08x DSTS %08x\n",
@@ -8130,6 +8047,9 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +		why = "nub attach failed";
 +	} else if (su_regs(provider, "before nub"), !su_phy_visible(phy)) {
 +		why = "phy not matched";
++	} else if (songyuan_usb_ext_reset()) {
++		su_regs(provider, "run refused");
++		why = "run";
 +	} else if (su_probe_cfg("before", nub),
 +	    su_log_state("AppleNubSynopsysOTGDevice", "nub start enter", phy),
 +	    !nub->start(provider)) {
