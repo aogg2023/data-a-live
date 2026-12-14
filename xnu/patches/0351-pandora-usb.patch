@@ -6285,7 +6285,7 @@ new file mode 100644
 index 0000000000000000000000000000000000000000..0000000000000000000000000000000000000000
 --- /dev/null
 +++ b/bsd/dev/songyuan_usb_hw.c
-@@ -0,0 +1,1012 @@
+@@ -0,0 +1,971 @@
 +/*
 + * songyuan USB hardware bring-up for boot-arg usb=1.
 + * Register values are this phone's Android contract (USB_PLAN.md section 2).
@@ -7116,65 +7116,24 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +	return su_rd(su_qmp_va, off) & 0xffu;
 +}
 +
++/*
++ * Read only. phy-qcom-qmp-dp-com-v3.h offsets from the COM base:
++ * PHY_MODE 0x00, SW_RESET 0x04, POWER_DOWN_CTRL 0x08, SWI 0x0c,
++ * TYPEC 0x10, TYPEC_PWRDN 0x14, RESET_OVRD 0x1c.
++ * gcc-canoe.c: aux branch 0x39068, com aux 0x3906c, both BRANCH_HALT.
++ * Aux source cmd_rcgr is 0x39078. The next word is its config.
++ */
 +static int
 +su_pcs_start(void)
 +{
-+	uint32_t before, after, start, st;
-+	unsigned n;
-+	uint32_t mask;
-+
-+	before = su_qmp8(0x1e40);
-+	printf("SONGYUAN USB: pcs pwrdn before %#x\n", before);
++	printf("SONGYUAN USB: com pd %#x swrst %#x mode %#x ovrd %#x typec %#x tpwrdn %#x swi %#x\n",
++	    su_qmp8(0x08), su_qmp8(0x04), su_qmp8(0x00), su_qmp8(0x1c),
++	    su_qmp8(0x10), su_qmp8(0x14), su_qmp8(0x0c));
++	printf("SONGYUAN USB: aux clk %#x comaux %#x rcg %#x %#x\n",
++	    su_rd(su_gcc, 0x39068), su_rd(su_gcc, 0x3906c),
++	    su_rd(su_gcc, 0x39078), su_rd(su_gcc, 0x3907c));
 +	(void)pandora_log_sync();
-+	printf("SONGYUAN USB: pcs pwrdn sync\n");
-+	(void)pandora_log_sync();
-+	su_wr(su_qmp_va, 0x1e40, before | SU_SW_PWRDN);
-+	after = su_qmp8(0x1e40);
-+	printf("SONGYUAN USB: pcs pwrdn after %#x\n", after);
-+	if ((after & SU_SW_PWRDN) == 0) {
-+		return -1;
-+	}
-+	before = su_qmp8(0x1e00);
-+	if ((before & SU_SW_RESET) != 0) {
-+		su_wr(su_qmp_va, 0x1e00, before & ~SU_SW_RESET);
-+	}
-+	after = su_qmp8(0x1e00);
-+	printf("SONGYUAN USB: pcs reset before %#x after %#x\n", before, after);
-+	if ((after & SU_SW_RESET) != 0) {
-+		return -1;
-+	}
-+	mask = SU_SERDES_START | SU_PCS_START;
-+	start = su_qmp8(0x1e44);
-+	if ((start & mask) != mask) {
-+		start |= mask;
-+		su_wr(su_qmp_va, 0x1e44, start);
-+		printf("SONGYUAN USB: pcs start wrote %#x\n", start);
-+	} else {
-+		printf("SONGYUAN USB: pcs start kept %#x\n", start);
-+	}
-+	st = 0;
-+	for (n = 0; n <= 50; n++) {
-+		st = su_qmp8(0x1e14);
-+		if ((st & SU_PHYSTATUS) == 0) {
-+			printf("SONGYUAN USB: pcs status clear %#x polls %u\n", st, n + 1);
-+			break;
-+		}
-+		if (n == 50) {
-+			printf("SONGYUAN USB: pcs status stuck %#x\n", st);
-+			return -1;
-+		}
-+		delay(20000);
-+	}
-+	mask = SU_ARCVR_DTCT_EN | SU_ALFPS_DTCT_EN | SU_ARCVR_DTCT_EVENT_SEL;
-+	before = su_qmp8(0x2108);
-+	su_wr(su_qmp_va, 0x2108, before | mask);
-+	after = su_qmp8(0x2108);
-+	printf("SONGYUAN USB: pcs auto before %#x after %#x\n", before, after);
-+	if ((after & mask) != mask) {
-+		return -1;
-+	}
-+	printf("SONGYUAN USB: pcs dsts %#x\n", su_rd(su_dwc, 0xc70c));
-+	return 0;
++	return -1;
 +}
 +
 +int
