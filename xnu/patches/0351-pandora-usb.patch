@@ -6285,7 +6285,7 @@ new file mode 100644
 index 0000000000000000000000000000000000000000..0000000000000000000000000000000000000000
 --- /dev/null
 +++ b/bsd/dev/songyuan_usb_hw.c
-@@ -0,0 +1,918 @@
+@@ -0,0 +1,908 @@
 +/*
 + * songyuan USB hardware bring-up for boot-arg usb=1.
 + * Register values are this phone's Android contract (USB_PLAN.md section 2).
@@ -7027,7 +7027,7 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +	return 0;
 +}
 +
-+/* Set RUN_STOP. After halt clears, pulse only 0xf8810 bit 20. */
++/* Set RUN_STOP. After halt clears, only read QSCRATCH and QMP. */
 +int
 +songyuan_usb_ext_reset(void)
 +{
@@ -7035,7 +7035,7 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +	uint32_t dsts;
 +	unsigned n;
 +
-+	if (!su_dwc) {
++	if (!su_dwc || !su_qmp_va) {
 +		printf("SONGYUAN USB: run unmapped\n");
 +		return -1;
 +	}
@@ -7051,33 +7051,23 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +		dctl = su_rd(su_dwc, 0xc704);
 +		if ((dsts & (1u << 22)) == 0 && (dctl & (1u << 31)) != 0 &&
 +		    (dctl & (1u << 30)) == 0) {
-+			uint32_t hs = su_rd(su_dwc, 0xf8810);
-+			uint32_t low;
-+			uint32_t high;
-+			uint32_t s1, s10, s100, s1000;
-+
 +			printf("SONGYUAN USB: run DCTL %#x DSTS %#x polls %u\n",
 +			    dctl, dsts, n + 1);
-+			su_wr(su_dwc, 0xf8810, hs & ~(1u << 20));
-+			low = su_rd(su_dwc, 0xf8810);
-+			delay(10000);
-+			su_wr(su_dwc, 0xf8810, low | (1u << 20));
-+			high = su_rd(su_dwc, 0xf8810);
-+			printf("SONGYUAN USB: vbus run edge before %#x low %#x high %#x\n",
-+			    hs, low, high);
-+			if (low != 0x10000000u || high != 0x10100000u) {
-+				return -1;
-+			}
-+			delay(1000);
-+			s1 = su_rd(su_dwc, 0xc70c);
-+			delay(9000);
-+			s10 = su_rd(su_dwc, 0xc70c);
-+			delay(90000);
-+			s100 = su_rd(su_dwc, 0xc70c);
-+			delay(900000);
-+			s1000 = su_rd(su_dwc, 0xc70c);
-+			printf("SONGYUAN USB: dsts 1ms %#x 10ms %#x 100ms %#x 1s %#x\n",
-+			    s1, s10, s100, s1000);
++			/*
++			 * qmp-phy-reg-offset.bin, 13 big-endian words, 0xffff skipped.
++			 * This phone's dump has no force_vbusvalid name. Read only.
++			 */
++			printf("SONGYUAN USB: qscratch ro cfg %#x hs %#x ss %#x\n",
++			    su_rd(su_dwc, 0xf8808), su_rd(su_dwc, 0xf8810),
++			    su_rd(su_dwc, 0xf8830));
++			printf("SONGYUAN USB: qmp ro 0 %#x 4 %#x 8 %#x 10 %#x 1c %#x 2000 %#x\n",
++			    su_rd(su_qmp_va, 0x0), su_rd(su_qmp_va, 0x4),
++			    su_rd(su_qmp_va, 0x8), su_rd(su_qmp_va, 0x10),
++			    su_rd(su_qmp_va, 0x1c), su_rd(su_qmp_va, 0x2000));
++			printf("SONGYUAN USB: qmp ro 1e00 %#x 1e14 %#x 1e40 %#x 1e44 %#x 2108 %#x 2114 %#x\n",
++			    su_rd(su_qmp_va, 0x1e00), su_rd(su_qmp_va, 0x1e14),
++			    su_rd(su_qmp_va, 0x1e40), su_rd(su_qmp_va, 0x1e44),
++			    su_rd(su_qmp_va, 0x2108), su_rd(su_qmp_va, 0x2114));
 +			return 0;
 +		}
 +	}
