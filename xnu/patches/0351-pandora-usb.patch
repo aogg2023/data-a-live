@@ -6285,7 +6285,7 @@ new file mode 100644
 index 0000000000000000000000000000000000000000..0000000000000000000000000000000000000000
 --- /dev/null
 +++ b/bsd/dev/songyuan_usb_hw.c
-@@ -0,0 +1,1024 @@
+@@ -0,0 +1,1040 @@
 +/*
 + * songyuan USB hardware bring-up for boot-arg usb=1.
 + * Register values are this phone's Android contract (USB_PLAN.md section 2).
@@ -7156,6 +7156,16 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +	if ((aux & SU_CLK_OFF) != 0 || (comaux & SU_CLK_OFF) != 0) {
 +		return -1;
 +	}
++	before = su_qmp8(0x1e40);
++	printf("SONGYUAN USB: pcs pwrdn before %#x\n", before);
++	(void)pandora_log_sync();
++	su_wr(su_qmp_va, 0x1e40, before | SU_SW_PWRDN);
++	after = su_qmp8(0x1e40);
++	printf("SONGYUAN USB: pcs pwrdn after %#x\n", after);
++	(void)pandora_log_sync();
++	if ((after & SU_SW_PWRDN) == 0) {
++		return -1;
++	}
 +	before = su_qmp8(0x1e00);
 +	if ((before & SU_SW_RESET) != 0) {
 +		su_wr(su_qmp_va, 0x1e00, before & ~SU_SW_RESET);
@@ -7178,7 +7188,13 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +		st = su_qmp8(0x1e14);
 +		if ((st & SU_PHYSTATUS) == 0) {
 +			printf("SONGYUAN USB: pcs status clear %#x polls %u\n", st, n + 1);
-+			return 0;
++			mask = SU_ARCVR_DTCT_EN | SU_ALFPS_DTCT_EN | SU_ARCVR_DTCT_EVENT_SEL;
++			before = su_qmp8(0x2108);
++			su_wr(su_qmp_va, 0x2108, before | mask);
++			after = su_qmp8(0x2108);
++			printf("SONGYUAN USB: pcs auto before %#x after %#x\n", before, after);
++			printf("SONGYUAN USB: pcs dsts %#x\n", su_rd(su_dwc, 0xc70c));
++			return -1;
 +		}
 +		if (n == 50) {
 +			printf("SONGYUAN USB: pcs status stuck %#x\n", st);
