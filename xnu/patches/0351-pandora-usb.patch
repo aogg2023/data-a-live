@@ -6285,7 +6285,7 @@ new file mode 100644
 index 0000000000000000000000000000000000000000..0000000000000000000000000000000000000000
 --- /dev/null
 +++ b/bsd/dev/songyuan_usb_hw.c
-@@ -0,0 +1,1007 @@
+@@ -0,0 +1,1012 @@
 +/*
 + * songyuan USB hardware bring-up for boot-arg usb=1.
 + * Register values are this phone's Android contract (USB_PLAN.md section 2).
@@ -6317,6 +6317,7 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +extern vm_offset_t ml_io_map_unmappable(vm_offset_t, vm_size_t, unsigned);
 +extern void ml_io_unmap(vm_offset_t, vm_size_t);
 +extern ppnum_t pmap_find_phys(pmap_t, addr64_t);
++extern bool pandora_log_sync(void);
 +
 +#define SU_GCC_PA	0x00100000u
 +#define SU_GCC_SIZE	0x00052000u
@@ -7123,9 +7124,13 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +	uint32_t mask;
 +
 +	before = su_qmp8(0x1e40);
++	printf("SONGYUAN USB: pcs pwrdn before %#x\n", before);
++	(void)pandora_log_sync();
++	printf("SONGYUAN USB: pcs pwrdn sync\n");
++	(void)pandora_log_sync();
 +	su_wr(su_qmp_va, 0x1e40, before | SU_SW_PWRDN);
 +	after = su_qmp8(0x1e40);
-+	printf("SONGYUAN USB: pcs pwrdn before %#x after %#x\n", before, after);
++	printf("SONGYUAN USB: pcs pwrdn after %#x\n", after);
 +	if ((after & SU_SW_PWRDN) == 0) {
 +		return -1;
 +	}
