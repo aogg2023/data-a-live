@@ -6285,7 +6285,7 @@ new file mode 100644
 index 0000000000000000000000000000000000000000..0000000000000000000000000000000000000000
 --- /dev/null
 +++ b/bsd/dev/songyuan_usb_hw.c
-@@ -0,0 +1,908 @@
+@@ -0,0 +1,910 @@
 +/*
 + * songyuan USB hardware bring-up for boot-arg usb=1.
 + * Register values are this phone's Android contract (USB_PLAN.md section 2).
@@ -7035,7 +7035,7 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +	uint32_t dsts;
 +	unsigned n;
 +
-+	if (!su_dwc || !su_qmp_va) {
++	if (!su_dwc || !su_qmp_va || !su_gcc) {
 +		printf("SONGYUAN USB: run unmapped\n");
 +		return -1;
 +	}
@@ -7053,6 +7053,8 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +		    (dctl & (1u << 30)) == 0) {
 +			printf("SONGYUAN USB: run DCTL %#x DSTS %#x polls %u\n",
 +			    dctl, dsts, n + 1);
++			printf("SONGYUAN USB: pipectl ro %#x\n", su_rd(su_dwc, 0xc2c0));
++			printf("SONGYUAN USB: pipe clk %#x\n", su_rd(su_gcc, 0x39070));
 +			/*
 +			 * qmp-phy-reg-offset.bin, 13 big-endian words, 0xffff skipped.
 +			 * This phone's dump has no force_vbusvalid name. Read only.
