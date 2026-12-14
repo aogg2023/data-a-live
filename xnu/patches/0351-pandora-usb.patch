@@ -6285,7 +6285,7 @@ new file mode 100644
 index 0000000000000000000000000000000000000000..0000000000000000000000000000000000000000
 --- /dev/null
 +++ b/bsd/dev/songyuan_usb_hw.c
-@@ -0,0 +1,959 @@
+@@ -0,0 +1,976 @@
 +/*
 + * songyuan USB hardware bring-up for boot-arg usb=1.
 + * Register values are this phone's Android contract (USB_PLAN.md section 2).
@@ -7106,6 +7106,23 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +		if ((low & (1u << 20)) != 0 || (high & (1u << 20)) == 0 ||
 +		    (low & (1u << 28)) != (hs & (1u << 28)) ||
 +		    (high & (1u << 28)) != (hs & (1u << 28))) {
++			return -1;
++		}
++	}
++	/*
++	 * After the USB30 reset this register reads 0x00102500. The contract
++	 * value is 0x00102400. Clear only bit 8. Leave every other bit.
++	 */
++	{
++		uint32_t phy = su_rd(su_dwc, 0xc200);
++		uint32_t back;
++
++		su_wr(su_dwc, 0xc200, phy & ~(1u << 8));
++		back = su_rd(su_dwc, 0xc200);
++		printf("SONGYUAN USB: phycfg bit8 before %#x after %#x DSTS %#x\n",
++		    phy, back, su_rd(su_dwc, 0xc70c));
++		if ((back & (1u << 8)) != 0 ||
++		    (back & ~(1u << 8)) != (phy & ~(1u << 8))) {
 +			return -1;
 +		}
 +	}
