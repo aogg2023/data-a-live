@@ -6285,7 +6285,7 @@ new file mode 100644
 index 0000000000000000000000000000000000000000..0000000000000000000000000000000000000000
 --- /dev/null
 +++ b/bsd/dev/songyuan_usb_hw.c
-@@ -0,0 +1,990 @@
+@@ -0,0 +1,1007 @@
 +/*
 + * songyuan USB hardware bring-up for boot-arg usb=1.
 + * Register values are this phone's Android contract (USB_PLAN.md section 2).
@@ -7095,10 +7095,12 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +/*
 + * phy-qcom-qmp.h: SW_RESET bit 0, SERDES_START bit 0, PCS_START bit 1,
 + * PHYSTATUS bit 6, ARCVR_DTCT_EN bit 0, ALFPS_DTCT_EN bit 1,
-+ * ARCVR_DTCT_EVENT_SEL bit 4. PCS is QMP + 0x1e00. Autonomous is 0x2108.
++ * ARCVR_DTCT_EVENT_SEL bit 4. SW_PWRDN is bit 0 and active-low.
++ * PCS is QMP + 0x1e00. POWER_DOWN_CONTROL is 0x1e40. Autonomous is 0x2108.
 + */
 +enum {
 +	SU_SW_RESET = 1u << 0,
++	SU_SW_PWRDN = 1u << 0,
 +	SU_SERDES_START = 1u << 0,
 +	SU_PCS_START = 1u << 1,
 +	SU_PHYSTATUS = 1u << 6,
@@ -7120,16 +7122,31 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +	unsigned n;
 +	uint32_t mask;
 +
++	before = su_qmp8(0x1e40);
++	su_wr(su_qmp_va, 0x1e40, before | SU_SW_PWRDN);
++	after = su_qmp8(0x1e40);
++	printf("SONGYUAN USB: pcs pwrdn before %#x after %#x\n", before, after);
++	if ((after & SU_SW_PWRDN) == 0) {
++		return -1;
++	}
 +	before = su_qmp8(0x1e00);
-+	su_wr(su_qmp_va, 0x1e00, before & ~SU_SW_RESET);
++	if ((before & SU_SW_RESET) != 0) {
++		su_wr(su_qmp_va, 0x1e00, before & ~SU_SW_RESET);
++	}
 +	after = su_qmp8(0x1e00);
 +	printf("SONGYUAN USB: pcs reset before %#x after %#x\n", before, after);
 +	if ((after & SU_SW_RESET) != 0) {
 +		return -1;
 +	}
-+	start = su_qmp8(0x1e44) | SU_SERDES_START | SU_PCS_START;
-+	su_wr(su_qmp_va, 0x1e44, start);
-+	printf("SONGYUAN USB: pcs start wrote %#x\n", start);
++	mask = SU_SERDES_START | SU_PCS_START;
++	start = su_qmp8(0x1e44);
++	if ((start & mask) != mask) {
++		start |= mask;
++		su_wr(su_qmp_va, 0x1e44, start);
++		printf("SONGYUAN USB: pcs start wrote %#x\n", start);
++	} else {
++		printf("SONGYUAN USB: pcs start kept %#x\n", start);
++	}
 +	st = 0;
 +	for (n = 0; n <= 50; n++) {
 +		st = su_qmp8(0x1e14);
