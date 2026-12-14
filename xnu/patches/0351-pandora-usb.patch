@@ -6285,7 +6285,7 @@ new file mode 100644
 index 0000000000000000000000000000000000000000..0000000000000000000000000000000000000000
 --- /dev/null
 +++ b/bsd/dev/songyuan_usb_hw.c
-@@ -0,0 +1,1075 @@
+@@ -0,0 +1,1111 @@
 +/*
 + * songyuan USB hardware bring-up for boot-arg usb=1.
 + * Register values are this phone's Android contract (USB_PLAN.md section 2).
@@ -7045,6 +7045,23 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +		printf("SONGYUAN USB: run refused DCTL %#x\n", dctl);
 +		return -1;
 +	}
++	{
++		vm_offset_t tcsr = ml_io_map_unmappable(0x01fd5000u, 0x1000, VM_WIMG_IO);
++		uint32_t before = 0, after = 0;
++
++		if (!tcsr) {
++			printf("SONGYUAN USB: usb3ref map fail\n");
++		} else {
++			before = su_rd(tcsr, 0x8);
++			printf("SONGYUAN USB: usb3ref before %#x\n", before);
++			(void)pandora_log_sync();
++			su_wr(tcsr, 0x8, before | 1u);
++			after = su_rd(tcsr, 0x8);
++			printf("SONGYUAN USB: usb3ref after %#x\n", after);
++			ml_io_unmap(tcsr, 0x1000);
++			(void)pandora_log_sync();
++		}
++	}
 +	su_wr(su_dwc, 0xc704, dctl | (1u << 31));
 +	for (n = 0; n < 10; n++) {
 +		delay(20000);
@@ -7228,8 +7245,16 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +			su_wr(su_qmp_va, 0x2108, before | mask);
 +			after = su_qmp8(0x2108);
 +			printf("SONGYUAN USB: pcs auto before %#x after %#x\n", before, after);
++			if ((after & mask) != mask) {
++				return -1;
++			}
++			/*
++			 * QSERDES_V8_COM_C_READY_STATUS is 0x2f0 in the USB serdes
++			 * at 0x1000. combo.c polls that bit 0 as QPHY_COM_C_READY_STATUS.
++			 */
++			printf("SONGYUAN USB: com cready %#x\n", su_qmp8(0x12f0));
 +			printf("SONGYUAN USB: pcs dsts %#x\n", su_rd(su_dwc, 0xc70c));
-+			return -1;
++			return 0;
 +		}
 +		if (n == 50) {
 +			printf("SONGYUAN USB: pcs status stuck %#x\n", st);
@@ -7335,6 +7360,17 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +	}
 +	if (su_pcs_start()) {
 +		return su_fail(9, "pcs");
++	}
++	{
++		uint32_t before = su_rd(su_dwc, 0xf8810);
++		uint32_t hs;
++
++		su_wr(su_dwc, 0xf8810, before | (1u << 20) | (1u << 28));
++		hs = su_rd(su_dwc, 0xf8810);
++		printf("SONGYUAN USB: vbus override before %#x after %#x\n", before, hs);
++		if ((hs & ((1u << 20) | (1u << 28))) != ((1u << 20) | (1u << 28))) {
++			return su_fail(5, "vbus");
++		}
 +	}
 +	pipe = su_rd(su_dwc, 0xc2c0) & ~(1u << 27);
 +	su_wr(su_dwc, 0xc2c0, pipe);
