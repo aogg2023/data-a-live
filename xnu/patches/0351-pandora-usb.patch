@@ -6285,7 +6285,7 @@ new file mode 100644
 index 0000000000000000000000000000000000000000..0000000000000000000000000000000000000000
 --- /dev/null
 +++ b/bsd/dev/songyuan_usb_hw.c
-@@ -0,0 +1,1306 @@
+@@ -0,0 +1,1604 @@
 +/*
 + * songyuan USB hardware bring-up for boot-arg usb=1.
 + * Register values are this phone's Android contract (USB_PLAN.md section 2).
@@ -6313,6 +6313,7 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +#include <vm/pmap.h>
 +#include <vm/memory_types.h>
 +#include <arm/caches_internal.h>
++#include <mach/boolean.h>
 +
 +extern vm_offset_t ml_io_map_unmappable(vm_offset_t, vm_size_t, unsigned);
 +extern void ml_io_unmap(vm_offset_t, vm_size_t);
@@ -7334,6 +7335,303 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +	return -1;
 +}
 +
++/*
++ * startEp0Out is 0xfffffff005070428 in the prelinked kext.
++ * Three branches replace one instruction each and then perform that
++ * instruction themselves:
++ *   0x704428 sub sp, sp, #0x70
++ *   0x704458 tbnz w9, #31, 0x70560
++ *   0x704e4  str w0, [x8, #0xb14]
++ * Nothing is written to a USB register except that original store.
++ */
++#define SU_EP0_ENTER	0xfffffff005070428ull
++#define SU_EP0_LDR	0xfffffff005070454ull
++#define SU_EP0_B00	0xfffffff005070458ull
++#define SU_EP0_STR	0xfffffff0050704e4ull
++#define SU_EP0_WORD_ENTER	0xd101c3ffu
++#define SU_EP0_WORD_LDR		0xb94b0109u
++#define SU_EP0_WORD_B00		0x37f80849u
++#define SU_EP0_WORD_STR		0xb90b1500u
++
++static uint32_t su_ep0_enter_n, su_ep0_b00_n, su_ep0_str_n;
++
++static void
++su_ep0_regs(uint64_t core, uint32_t *b00, uint32_t *b14)
++{
++	*b00 = 0;
++	*b14 = 0;
++	if (core == 0) {
++		return;
++	}
++	*b00 = *(volatile uint32_t *)(core + 0xb00);
++	*b14 = *(volatile uint32_t *)(core + 0xb14);
++}
++
++static void __attribute__((used))
++su_ep0_log_enter(uint64_t obj, uint64_t lr)
++{
++	uint64_t core = 0;
++	uint32_t b00, b14, n;
++
++	if (obj != 0) {
++		core = *(volatile uint64_t *)(obj + 0x2e0);
++	}
++	su_ep0_regs(core, &b00, &b14);
++	n = ++su_ep0_enter_n;
++	printf("SONGYUAN USB: EP0 path enter n=%u lr=%016llx "
++	    "core=%016llx b00=%08x bit31=%u b14=%08x\n",
++	    n, (unsigned long long)lr, (unsigned long long)core,
++	    b00, b00 >> 31, b14);
++	(void)pandora_log_sync();
++}
++
++static void __attribute__((used))
++su_ep0_log_b00(uint64_t obj, uint64_t w9, uint64_t lr, uint64_t x8)
++{
++	uint64_t field = 0;
++	uint32_t b14, n;
++	uint32_t loaded = (uint32_t)w9;
++
++	if (obj != 0) {
++		field = *(volatile uint64_t *)(obj + 0x2e0);
++	}
++	b14 = 0;
++	if (x8 != 0) {
++		b14 = *(volatile uint32_t *)(x8 + 0xb14);
++	}
++	n = ++su_ep0_b00_n;
++	printf("SONGYUAN USB: EP0 path b00 n=%u lr=%016llx "
++	    "core=%016llx field=%016llx "
++	    "b00=%08x bit31=%u b14=%08x\n",
++	    n, (unsigned long long)lr, (unsigned long long)x8,
++	    (unsigned long long)field, loaded, loaded >> 31, b14);
++	(void)pandora_log_sync();
++}
++
++static void __attribute__((used))
++su_ep0_log_str(uint64_t obj, uint64_t x8, uint64_t w0, uint64_t lr)
++{
++	uint32_t b00, b14, n;
++
++	su_ep0_regs(x8, &b00, &b14);
++	n = ++su_ep0_str_n;
++	printf("SONGYUAN USB: EP0 path str n=%u lr=%016llx "
++	    "core=%016llx obj=%016llx w0=%08x "
++	    "b00=%08x bit31=%u b14=%08x\n",
++	    n, (unsigned long long)lr, (unsigned long long)x8,
++	    (unsigned long long)obj, (uint32_t)w0, b00, b00 >> 31, b14);
++	(void)pandora_log_sync();
++}
++
++__attribute__((naked, used)) void
++su_ep0_enter_gate(void)
++{
++	__asm__ volatile(
++		"stp x0, x1, [sp, #-160]!\n"
++		"stp x2, x3, [sp, #16]\n"
++		"stp x4, x5, [sp, #32]\n"
++		"stp x6, x7, [sp, #48]\n"
++		"stp x8, x9, [sp, #64]\n"
++		"stp x10, x11, [sp, #80]\n"
++		"stp x12, x13, [sp, #96]\n"
++		"stp x14, x15, [sp, #112]\n"
++		"stp x16, x17, [sp, #128]\n"
++		"stp x29, x30, [sp, #144]\n"
++		"mov x1, x30\n"
++		"bl _su_ep0_log_enter\n"
++		"ldp x29, x30, [sp, #144]\n"
++		"ldp x16, x17, [sp, #128]\n"
++		"ldp x14, x15, [sp, #112]\n"
++		"ldp x12, x13, [sp, #96]\n"
++		"ldp x10, x11, [sp, #80]\n"
++		"ldp x8, x9, [sp, #64]\n"
++		"ldp x6, x7, [sp, #48]\n"
++		"ldp x4, x5, [sp, #32]\n"
++		"ldp x2, x3, [sp, #16]\n"
++		"ldp x0, x1, [sp], #160\n"
++		"sub sp, sp, #0x70\n"
++		"ldr x16, 1f\n"
++		"br x16\n"
++		".p2align 3\n"
++		"1:\n"
++		".quad 0xfffffff00507042c\n");
++}
++
++__attribute__((naked, used)) void
++su_ep0_b00_gate(void)
++{
++	__asm__ volatile(
++		"stp x0, x1, [sp, #-160]!\n"
++		"stp x2, x3, [sp, #16]\n"
++		"stp x4, x5, [sp, #32]\n"
++		"stp x6, x7, [sp, #48]\n"
++		"stp x8, x9, [sp, #64]\n"
++		"stp x10, x11, [sp, #80]\n"
++		"stp x12, x13, [sp, #96]\n"
++		"stp x14, x15, [sp, #112]\n"
++		"stp x16, x17, [sp, #128]\n"
++		"stp x29, x30, [sp, #144]\n"
++		"mov x1, x9\n"
++		"mov x2, x30\n"
++		"mov x3, x8\n"
++		"bl _su_ep0_log_b00\n"
++		"ldp x29, x30, [sp, #144]\n"
++		"ldp x16, x17, [sp, #128]\n"
++		"ldp x14, x15, [sp, #112]\n"
++		"ldp x12, x13, [sp, #96]\n"
++		"ldp x10, x11, [sp, #80]\n"
++		"ldp x8, x9, [sp, #64]\n"
++		"ldp x6, x7, [sp, #48]\n"
++		"ldp x4, x5, [sp, #32]\n"
++		"ldp x2, x3, [sp, #16]\n"
++		"ldp x0, x1, [sp], #160\n"
++		"tbz w9, #31, 2f\n"
++		"ldr x16, 3f\n"
++		"br x16\n"
++		"2:\n"
++		"ldr x16, 4f\n"
++		"br x16\n"
++		".p2align 3\n"
++		"3:\n"
++		".quad 0xfffffff005070560\n"
++		"4:\n"
++		".quad 0xfffffff00507045c\n");
++}
++
++__attribute__((naked, used)) void
++su_ep0_str_gate(void)
++{
++	__asm__ volatile(
++		"str w0, [x8, #0xb14]\n"
++		"stp x0, x1, [sp, #-160]!\n"
++		"stp x2, x3, [sp, #16]\n"
++		"stp x4, x5, [sp, #32]\n"
++		"stp x6, x7, [sp, #48]\n"
++		"stp x8, x9, [sp, #64]\n"
++		"stp x10, x11, [sp, #80]\n"
++		"stp x12, x13, [sp, #96]\n"
++		"stp x14, x15, [sp, #112]\n"
++		"stp x16, x17, [sp, #128]\n"
++		"stp x29, x30, [sp, #144]\n"
++		"mov x2, x0\n"
++		"mov x3, x30\n"
++		"mov x0, x19\n"
++		"mov x1, x8\n"
++		"bl _su_ep0_log_str\n"
++		"ldp x29, x30, [sp, #144]\n"
++		"ldp x16, x17, [sp, #128]\n"
++		"ldp x14, x15, [sp, #112]\n"
++		"ldp x12, x13, [sp, #96]\n"
++		"ldp x10, x11, [sp, #80]\n"
++		"ldp x8, x9, [sp, #64]\n"
++		"ldp x6, x7, [sp, #48]\n"
++		"ldp x4, x5, [sp, #32]\n"
++		"ldp x2, x3, [sp, #16]\n"
++		"ldp x0, x1, [sp], #160\n"
++		"ldr x16, 1f\n"
++		"br x16\n"
++		".p2align 3\n"
++		"1:\n"
++		".quad 0xfffffff0050704e8\n");
++}
++
++extern vm_offset_t phystokv(uint64_t pa);
++typedef void (*su_bcast_fn)(void *);
++extern unsigned int cpu_broadcast_xcall_simple(boolean_t, su_bcast_fn, void *);
++
++static void
++su_ep0_icache(void *unused)
++{
++	uint64_t line;
++
++	(void)unused;
++	line = SU_EP0_ENTER & ~63ull;
++	invalidate_icache64(line, 64, 0);
++	line = SU_EP0_STR & ~63ull;
++	invalidate_icache64(line, 64, 0);
++	__asm__ volatile("dsb ish\nisb" ::: "memory");
++}
++
++static int
++su_ep0_patch(uint64_t site, uint32_t expect, void *gate)
++{
++	ppnum_t ppn;
++	uint64_t pa;
++	uint32_t *slot;
++	int64_t imm;
++	uint32_t insn, got;
++	vm_offset_t line;
++
++	if (*(volatile uint32_t *)site != expect) {
++		return -1;
++	}
++	imm = ((int64_t)(uint64_t)gate - (int64_t)site) >> 2;
++	if (imm < -(1 << 25) || imm >= (1 << 25)) {
++		return -2;
++	}
++	insn = 0x14000000u | ((uint32_t)imm & 0x03ffffffu);
++	ppn = pmap_find_phys(kernel_pmap, site);
++	if (ppn == 0) {
++		return -3;
++	}
++	pa = ptoa_64(ppn) | (site & (uint64_t)PAGE_MASK);
++	slot = (uint32_t *)phystokv(pa);
++	*slot = insn;
++	line = (vm_offset_t)slot & ~63ull;
++	flush_dcache64(line, 64, 0);
++	return (*(volatile uint32_t *)site == insn) ? 0 : -4;
++}
++
++void
++songyuan_usb_ep0_path_hook(void)
++{
++	static int done;
++	int er, br, sr;
++	uint32_t ldr;
++
++	if (done) {
++		return;
++	}
++	done = 1;
++	ldr = *(volatile uint32_t *)SU_EP0_LDR;
++	if (ldr != SU_EP0_WORD_LDR ||
++	    *(volatile uint32_t *)SU_EP0_ENTER != SU_EP0_WORD_ENTER ||
++	    *(volatile uint32_t *)SU_EP0_B00 != SU_EP0_WORD_B00 ||
++	    *(volatile uint32_t *)SU_EP0_STR != SU_EP0_WORD_STR) {
++		printf("SONGYUAN USB: EP0 path hook mismatch "
++		    "enter=%08x ldr=%08x b00=%08x str=%08x\n",
++		    *(volatile uint32_t *)SU_EP0_ENTER, ldr,
++		    *(volatile uint32_t *)SU_EP0_B00,
++		    *(volatile uint32_t *)SU_EP0_STR);
++		(void)pandora_log_sync();
++		return;
++	}
++	er = su_ep0_patch(SU_EP0_ENTER, SU_EP0_WORD_ENTER, su_ep0_enter_gate);
++	br = su_ep0_patch(SU_EP0_B00, SU_EP0_WORD_B00, su_ep0_b00_gate);
++	sr = su_ep0_patch(SU_EP0_STR, SU_EP0_WORD_STR, su_ep0_str_gate);
++	if (er || br || sr) {
++		printf("SONGYUAN USB: EP0 path hook fail enter=%d b00=%d str=%d\n",
++		    er, br, sr);
++		(void)pandora_log_sync();
++		return;
++	}
++	(void)cpu_broadcast_xcall_simple(TRUE, su_ep0_icache, NULL);
++	printf("SONGYUAN USB: EP0 path hook on "
++	    "enter=%08x b00=%08x str=%08x\n",
++	    *(volatile uint32_t *)SU_EP0_ENTER,
++	    *(volatile uint32_t *)SU_EP0_B00,
++	    *(volatile uint32_t *)SU_EP0_STR);
++	(void)pandora_log_sync();
++}
++
++void
++songyuan_usb_ep0_path_totals(const char *when)
++{
++	printf("SONGYUAN USB: EP0 path totals %s enter=%u b00=%u str=%u\n",
++	    when, su_ep0_enter_n, su_ep0_b00_n, su_ep0_str_n);
++	(void)pandora_log_sync();
++}
++
 +void
 +songyuan_usb_event_probe(const char *when)
 +{
@@ -7597,7 +7895,7 @@ new file mode 100644
 index 0000000000000000000000000000000000000000..0000000000000000000000000000000000000000
 --- /dev/null
 +++ b/iokit/Kernel/arm/SongyuanUsbNub.cpp
-@@ -0,0 +1,972 @@
+@@ -0,0 +1,978 @@
 +/*
 + * Publish Apple's AppleNubSynopsysOTGDevice (20H392) on this phone's DWC3.
 + *
@@ -7669,6 +7967,8 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +extern "C" int songyuan_usb_publish(void);
 +extern "C" void songyuan_usb_event_probe(const char *);
 +extern "C" void songyuan_usb_dma_probe(const char *, uint64_t, uint64_t, uint32_t);
++extern "C" void songyuan_usb_ep0_path_hook(void);
++extern "C" void songyuan_usb_ep0_path_totals(const char *);
 +
 +static bool
 +su_set_data(IOService *svc, const char *key, const void *bytes, unsigned len)
@@ -8522,9 +8822,10 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +	} else if (songyuan_usb_ext_reset()) {
 +		su_regs(provider, "run refused");
 +		why = "run";
-+	} else if (su_probe_cfg("before", nub),
++	} else if (songyuan_usb_ep0_path_hook(), su_probe_cfg("before", nub),
 +	    su_log_state("AppleNubSynopsysOTGDevice", "nub start enter", phy),
 +	    !nub->start(provider)) {
++		songyuan_usb_ep0_path_totals("start-false");
 +		su_probe_cfg("after-false", nub);
 +		su_log_state("AppleNubSynopsysOTGDevice", "nub start returned false", phy);
 +		su_regs(provider, "nub start false");
@@ -8545,11 +8846,14 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +	OSSafeReleaseNULL(arm);
 +	su_probe_link("after-start", nub);
 +	su_dma_verify("after-start", nub);
++	songyuan_usb_ep0_path_totals("after-start");
 +	su_probe_cfg("after", nub);
 +	su_install_configuration(nub);
 +	su_dma_verify("after-configurator", nub);
++	songyuan_usb_ep0_path_totals("after-configurator");
 +	su_cable_again(nub);
 +	su_dma_verify("after-cable", nub);
++	songyuan_usb_ep0_path_totals("after-cable");
 +	su_hs_run(provider);
 +	songyuan_usb_event_probe("after-cable");
 +	printf("SONGYUAN USB: provider registerService\n");
