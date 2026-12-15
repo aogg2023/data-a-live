@@ -6285,7 +6285,7 @@ new file mode 100644
 index 0000000000000000000000000000000000000000..0000000000000000000000000000000000000000
 --- /dev/null
 +++ b/bsd/dev/songyuan_usb_hw.c
-@@ -0,0 +1,1120 @@
+@@ -0,0 +1,1156 @@
 +/*
 + * songyuan USB hardware bring-up for boot-arg usb=1.
 + * Register values are this phone's Android contract (USB_PLAN.md section 2).
@@ -7071,6 +7071,42 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +	    su_rd(su_dwc, 0xc408), su_rd(su_dwc, 0xc40c),
 +	    su_rd(su_dwc, 0xc708));
 +	(void)pandora_log_sync();
++	/*
++	 * Address is 0 and the size is already programmed. One page, physical
++	 * address at or above 0x100000000, inside the 64 GiB identity map.
++	 * GEVNTSIZ and DEVTEN stay as read.
++	 */
++	if (su_rd(su_dwc, 0xc400) == 0 && su_rd(su_dwc, 0xc404) == 0) {
++		static vm_offset_t ev;
++		kern_return_t kr;
++		uint64_t pa;
++		uint32_t lo, hi;
++
++		if (!ev) {
++			kr = kmem_alloc(kernel_map, &ev, 0x1000,
++			    KMA_DATA | KMA_ZERO | KMA_NOPAGEWAIT, VM_KERN_MEMORY_IOKIT);
++			if (kr != KERN_SUCCESS || !ev) {
++				printf("SONGYUAN USB: gevnt alloc %d\n", kr);
++				return -1;
++			}
++		}
++		pa = su_pa(ev);
++		if (pa < 0x100000000ull || (pa & 0xfffu) != 0 ||
++		    pa + 0x1000ull > (64ull << 30)) {
++			printf("SONGYUAN USB: gevnt pa %#llx\n", pa);
++			return -1;
++		}
++		flush_dcache64(pa, 0x1000, 1);
++		su_wr(su_dwc, 0xc400, (uint32_t)pa);
++		su_wr(su_dwc, 0xc404, (uint32_t)(pa >> 32));
++		lo = su_rd(su_dwc, 0xc400);
++		hi = su_rd(su_dwc, 0xc404);
++		printf("SONGYUAN USB: gevnt wrote %#x %#x\n", lo, hi);
++		(void)pandora_log_sync();
++		if (lo != (uint32_t)pa || hi != (uint32_t)(pa >> 32)) {
++			return -1;
++		}
++	}
 +	su_wr(su_dwc, 0xc704, dctl | (1u << 31));
 +	for (n = 0; n < 10; n++) {
 +		delay(20000);
