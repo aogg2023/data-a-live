@@ -6297,7 +6297,7 @@ new file mode 100644
 index 0000000000000000000000000000000000000000..0000000000000000000000000000000000000000
 --- /dev/null
 +++ b/bsd/dev/songyuan_usb_hw.c
-@@ -0,0 +1,1643 @@
+@@ -0,0 +1,1889 @@
 +/*
 + * songyuan USB hardware bring-up for boot-arg usb=1.
 + * Register values are this phone's Android contract (USB_PLAN.md section 2).
@@ -6448,6 +6448,12 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +
 +static vm_offset_t su_gcc, su_dwc, su_hs, su_qmp_va;
 +static vm_offset_t su_ev;
++static vm_offset_t su_trb;
++static uint64_t su_trb_pa;
++static uint32_t su_ev_off;
++static unsigned su_evt_n;
++static unsigned su_setup_seen;
++static unsigned su_ep0_active;
 +static vm_offset_t su_pt, su_cb;
 +static vm_offset_t su_rsc, su_db;
 +
@@ -7821,6 +7827,246 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +	return 0;
 +}
 +
++static int
++su_dma_page(vm_offset_t *va, uint64_t *pa_out, const char *name)
++{
++	kern_return_t kr;
++	uint64_t pa;
++
++	if (!*va) {
++		kr = kmem_alloc(kernel_map, va, 0x1000,
++		    KMA_DATA | KMA_ZERO | KMA_NOPAGEWAIT, VM_KERN_MEMORY_IOKIT);
++		if (kr != KERN_SUCCESS || !*va) {
++			printf("SONGYUAN DWC3: %s alloc %d\n", name, kr);
++			(void)pandora_log_sync();
++			return -1;
++		}
++	}
++	pa = su_pa(*va);
++	if (pa < 0x100000000ull || (pa & 0xfffu) != 0 ||
++	    pa + 0x1000ull > (64ull << 30)) {
++		printf("SONGYUAN DWC3: %s pa %llx\n", name, pa);
++		(void)pandora_log_sync();
++		return -1;
++	}
++	*pa_out = pa;
++	return 0;
++}
++
++static int
++su_ep0_modify(unsigned ep)
++{
++	uint32_t p0 = (64u << 3) | (2u << 30);
++	uint32_t p1 = (1u << 8) | (1u << 10) | (ep << 25);
++
++	if (ep & 1u) {
++		p0 |= (ep >> 1) << 17;
++	}
++	return su_ep_cmd(ep, 1u, p0, p1, 0);
++}
++
++static int
++su_ep0_arm_setup(void)
++{
++	volatile uint32_t *t = (volatile uint32_t *)su_trb;
++	uint64_t data = su_trb_pa + 64u;
++	int ret;
++
++	t[0] = (uint32_t)data;
++	t[1] = (uint32_t)(data >> 32);
++	t[2] = 8u;
++	t[3] = (2u << 4) | 1u | 2u | (1u << 10) | (1u << 11);
++	__asm__ volatile("dsb sy" ::: "memory");
++	flush_dcache64(su_trb_pa, 128, 1);
++	printf("SONGYUAN DWC3: SETUP_TRB lo=%08x hi=%08x data_lo=%08x data_hi=%08x\n",
++	    (uint32_t)su_trb_pa, (uint32_t)(su_trb_pa >> 32),
++	    (uint32_t)data, (uint32_t)(data >> 32));
++	(void)pandora_log_sync();
++	ret = su_ep_cmd(0, 6u, (uint32_t)(su_trb_pa >> 32), (uint32_t)su_trb_pa, 0);
++	su_ep0_active = ret == 0;
++	return ret;
++}
++
++static void
++su_on_reset(void)
++{
++	uint32_t dcfg, pena;
++
++	su_ep0_active = 0;
++	su_wr(su_dwc, 0xc720, 3u);
++	pena = su_rd(su_dwc, 0xc720);
++	dcfg = su_rd(su_dwc, 0xc700);
++	su_wr(su_dwc, 0xc700, dcfg & ~(0x7fu << 3));
++	dcfg = su_rd(su_dwc, 0xc700);
++	printf("SONGYUAN DWC3: USBRST dalepena=%08x dcfg=%08x\n", pena, dcfg);
++	(void)pandora_log_sync();
++}
++
++static void
++su_on_connect(void)
++{
++	uint32_t dsts = su_rd(su_dwc, 0xc70c);
++	unsigned spd = dsts & 7u;
++
++	printf("SONGYUAN DWC3: CONNECTDONE dsts=%08x spd=%u\n", dsts, spd);
++	(void)pandora_log_sync();
++	if (spd != 0u && spd != 1u && spd != 3u) {
++		return;
++	}
++	if (su_ep0_modify(0) || su_ep0_modify(1)) {
++		return;
++	}
++	if (su_ep0_active) {
++		printf("SONGYUAN DWC3: SETUP_BUSY\n");
++		(void)pandora_log_sync();
++		return;
++	}
++	(void)su_ep0_arm_setup();
++}
++
++static void
++su_on_complete(unsigned ep, unsigned status)
++{
++	volatile uint32_t *t;
++	volatile uint8_t *b;
++	uint32_t size, ctrl;
++	unsigned i;
++
++	if (ep != 0) {
++		printf("SONGYUAN DWC3: XFER ep=%u status=%u\n", ep, status);
++		(void)pandora_log_sync();
++		return;
++	}
++	flush_dcache64(su_trb_pa, 128, 1);
++	__asm__ volatile("dsb sy" ::: "memory");
++	t = (volatile uint32_t *)su_trb;
++	size = t[2];
++	ctrl = t[3];
++	b = (volatile uint8_t *)su_trb + 64;
++	printf("SONGYUAN DWC3: SETUP hwo=%u trbsts=%u size=%08x ctrl=%08x status=%u bytes",
++	    ctrl & 1u, (size >> 28) & 15u, size, ctrl, status);
++	for (i = 0; i < 8u; i++) {
++		printf(" %02x", (unsigned)b[i]);
++	}
++	printf("\n");
++	(void)pandora_log_sync();
++	su_ep0_active = 0;
++	if ((ctrl & 1u) == 0) {
++		su_setup_seen = 1;
++	}
++}
++
++static int
++su_drain_events(void)
++{
++	uint32_t count = su_rd(su_dwc, 0xc40c) & 0xfffcu;
++	unsigned n = 0;
++
++	if (count > 0x1000u) {
++		printf("SONGYUAN DWC3: EVT overflow count=%08x\n", count);
++		(void)pandora_log_sync();
++		return -1;
++	}
++	while (count >= 4u && n < 16u) {
++		uint64_t line = (su_pa(su_ev) + su_ev_off) & ~63ull;
++		volatile uint8_t *p = (volatile uint8_t *)su_ev + su_ev_off;
++		uint32_t event;
++
++		flush_dcache64(line, 64, 1);
++		__asm__ volatile("dsb sy" ::: "memory");
++		event = (uint32_t)p[0] | ((uint32_t)p[1] << 8) |
++		    ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
++		if (su_evt_n < 24u) {
++			printf("SONGYUAN DWC3: EVT raw=%08x\n", event);
++			(void)pandora_log_sync();
++		} else if (su_evt_n == 24u) {
++			printf("SONGYUAN DWC3: EVT capped\n");
++			(void)pandora_log_sync();
++		}
++		su_evt_n++;
++		su_ev_off = (su_ev_off + 4u) % 0x1000u;
++		if (event & 1u) {
++			if (((event >> 1) & 127u) == 0) {
++				unsigned type = (event >> 8) & 15u;
++
++				if (type == 1u) {
++					su_on_reset();
++				} else if (type == 2u) {
++					su_on_connect();
++				}
++			}
++		} else {
++			unsigned ep = (event >> 1) & 31u;
++			unsigned type = (event >> 6) & 15u;
++			unsigned status = (event >> 12) & 15u;
++
++			if (type == 1u && ep < 2u) {
++				su_on_complete(ep, status);
++			}
++		}
++		su_wr(su_dwc, 0xc40c, 4u);
++		count = su_rd(su_dwc, 0xc40c) & 0xfffcu;
++		n++;
++	}
++	return 0;
++}
++
++static int
++su_ep0_listen(void)
++{
++	uint32_t devten, siz, dctl, dsts = 0;
++	unsigned pass, n;
++
++	if (su_dma_page(&su_trb, &su_trb_pa, "TRB")) {
++		return -1;
++	}
++	bzero((void *)su_trb, 0x1000);
++	su_ev_off = 0;
++	su_evt_n = 0;
++	su_setup_seen = 0;
++	su_ep0_active = 0;
++	if (su_drain_events()) {
++		return -1;
++	}
++	su_wr(su_dwc, 0xc708, 1u | 2u | 4u | (1u << 9) | (1u << 11));
++	devten = su_rd(su_dwc, 0xc708);
++	siz = su_rd(su_dwc, 0xc408);
++	printf("SONGYUAN DWC3: DEVTEN wrote=00000a07 read=%08x siz=%08x\n",
++	    devten, siz);
++	(void)pandora_log_sync();
++	if (devten != (1u | 2u | 4u | (1u << 9) | (1u << 11)) ||
++	    (siz & (1u << 31)) == 0) {
++		return -1;
++	}
++	dctl = su_rd(su_dwc, 0xc704);
++	su_wr(su_dwc, 0xc704, dctl | (1u << 31));
++	for (n = 0; n < 50u; n++) {
++		delay(20000);
++		dctl = su_rd(su_dwc, 0xc704);
++		dsts = su_rd(su_dwc, 0xc70c);
++		if ((dctl & (1u << 31)) != 0 && (dsts & (1u << 22)) == 0) {
++			break;
++		}
++	}
++	printf("SONGYUAN DWC3: RUN dctl=%08x dsts=%08x polls=%u\n",
++	    dctl, dsts, n == 50u ? n : n + 1u);
++	(void)pandora_log_sync();
++	if (n == 50u) {
++		return -1;
++	}
++	for (pass = 0; pass < 20000u && !su_setup_seen; pass++) {
++		if (su_drain_events()) {
++			return -1;
++		}
++		delay(1000);
++	}
++	printf("SONGYUAN DWC3: POLL events=%u setup=%u cnt=%08x dctl=%08x dsts=%08x\n",
++	    su_evt_n, su_setup_seen, su_rd(su_dwc, 0xc40c),
++	    su_rd(su_dwc, 0xc704), su_rd(su_dwc, 0xc70c));
++	(void)pandora_log_sync();
++	return 0;
++}
++
 +int
 +songyuan_dwc3_device_init(void)
 +{
@@ -7923,7 +8169,7 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +	}
 +	printf("SONGYUAN DWC3: DEVICE_INIT_OK\n");
 +	(void)pandora_log_sync();
-+	return 0;
++	return su_ep0_listen();
 +}
 +
 +void
