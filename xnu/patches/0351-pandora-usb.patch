@@ -6297,7 +6297,7 @@ new file mode 100644
 index 0000000000000000000000000000000000000000..0000000000000000000000000000000000000000
 --- /dev/null
 +++ b/bsd/dev/songyuan_usb_hw.c
-@@ -0,0 +1,1889 @@
+@@ -0,0 +1,2134 @@
 +/*
 + * songyuan USB hardware bring-up for boot-arg usb=1.
 + * Register values are this phone's Android contract (USB_PLAN.md section 2).
@@ -6454,6 +6454,13 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +static unsigned su_evt_n;
 +static unsigned su_setup_seen;
 +static unsigned su_ep0_active;
++static unsigned su_ctrl;
++static unsigned su_in_active;
++static unsigned su_status_active;
++static unsigned su_status_done;
++static unsigned su_rearm_n;
++static unsigned su_in_len;
++static unsigned su_nr_log;
 +static vm_offset_t su_pt, su_cb;
 +static vm_offset_t su_rsc, su_db;
 +
@@ -7884,7 +7891,131 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +	(void)pandora_log_sync();
 +	ret = su_ep_cmd(0, 6u, (uint32_t)(su_trb_pa >> 32), (uint32_t)su_trb_pa, 0);
 +	su_ep0_active = ret == 0;
++	su_ctrl = 0;
 +	return ret;
++}
++
++static void
++su_log_trb(const char *tag, uint32_t off)
++{
++	volatile uint32_t *t = (volatile uint32_t *)(su_trb + off);
++
++	printf("SONGYUAN DWC3: %s bpl=%08x bph=%08x size=%08x ctrl=%08x\n",
++	    tag, t[0], t[1], t[2], t[3]);
++	(void)pandora_log_sync();
++}
++
++/*
++ * 18-byte device descriptor for the nub description in SongyuanUsbNub.cpp:
++ * vendor 0x05ac, product 0x12a8, one configuration, class and strings absent.
++ * bMaxPacketSize0 is 64, the EP0 size su_ep0_config already programmed.
++ * bcdUSB 0x0200 is the high-speed link (DCFG speed 0, CONNECTSPD 0).
++ * bcdDevice is 0 because that description has no version key.
++ */
++static int
++songyuan_ep0_send_device_descriptor(void)
++{
++	static const uint8_t desc[18] = {
++		18, 1, 0x00, 0x02, 0, 0, 0, 64,
++		0xac, 0x05, 0xa8, 0x12, 0x00, 0x00, 0, 0, 0, 1
++	};
++	volatile uint8_t *dst = (volatile uint8_t *)su_trb + 192u;
++	volatile uint32_t *t = (volatile uint32_t *)(su_trb + 128u);
++	uint64_t data = su_trb_pa + 192u;
++	uint64_t trb = su_trb_pa + 128u;
++	unsigned i, n = su_in_len;
++	int ret;
++
++	if (n == 0u || n > sizeof(desc)) {
++		return -1;
++	}
++	if ((data >> 32) == 0 || data + n > su_trb_pa + 0x1000ull ||
++	    trb + 16u > su_trb_pa + 0x1000ull) {
++		printf("SONGYUAN DWC3: DESC_DMA reject data=%08x%08x trb=%08x%08x\n",
++		    (uint32_t)(data >> 32), (uint32_t)data,
++		    (uint32_t)(trb >> 32), (uint32_t)trb);
++		(void)pandora_log_sync();
++		return -1;
++	}
++	for (i = 0; i < n; i++) {
++		dst[i] = desc[i];
++	}
++	t[0] = (uint32_t)data;
++	t[1] = (uint32_t)(data >> 32);
++	t[2] = n;
++	t[3] = (5u << 4) | 1u | 2u | (1u << 10) | (1u << 11);
++	__asm__ volatile("dsb sy" ::: "memory");
++	flush_dcache64(trb, 64, 1);
++	flush_dcache64(data, 64, 1);
++	printf("SONGYUAN DWC3: DESC_DMA lo=%08x hi=%08x len=%u bytes",
++	    (uint32_t)data, (uint32_t)(data >> 32), n);
++	for (i = 0; i < sizeof(desc); i++) {
++		printf(" %02x", (unsigned)desc[i]);
++	}
++	printf("\n");
++	(void)pandora_log_sync();
++	su_log_trb("EP0_IN_TRB before", 128u);
++	ret = su_ep_cmd(1u, 6u, (uint32_t)(trb >> 32), (uint32_t)trb, 0);
++	flush_dcache64(trb, 64, 1);
++	__asm__ volatile("dsb sy" ::: "memory");
++	su_log_trb("EP0_IN_TRB after", 128u);
++	printf("SONGYUAN DWC3: EP0_IN_START par0=%08x par1=%08x cmd=%08x ret=%d\n",
++	    (uint32_t)(trb >> 32), (uint32_t)trb, 0x406u, ret);
++	(void)pandora_log_sync();
++	if (ret == 0) {
++		su_in_active = 1;
++		su_ctrl = 2;
++	}
++	return ret;
++}
++
++static int
++su_ep0_status_out(void)
++{
++	volatile uint32_t *t = (volatile uint32_t *)(su_trb + 256u);
++	uint64_t data = su_trb_pa + 320u;
++	uint64_t trb = su_trb_pa + 256u;
++	int ret;
++
++	if ((data >> 32) == 0 || trb + 16u > su_trb_pa + 0x1000ull) {
++		return -1;
++	}
++	t[0] = (uint32_t)data;
++	t[1] = (uint32_t)(data >> 32);
++	t[2] = 0;
++	t[3] = (4u << 4) | 1u | 2u | (1u << 10) | (1u << 11);
++	__asm__ volatile("dsb sy" ::: "memory");
++	flush_dcache64(trb, 64, 1);
++	su_log_trb("EP0_STATUS_TRB before", 256u);
++	ret = su_ep_cmd(0, 6u, (uint32_t)(trb >> 32), (uint32_t)trb, 0);
++	flush_dcache64(trb, 64, 1);
++	__asm__ volatile("dsb sy" ::: "memory");
++	su_log_trb("EP0_STATUS_TRB after", 256u);
++	printf("SONGYUAN DWC3: EP0_STATUS_OUT arm ret=%d par0=%08x par1=%08x len=0\n",
++	    ret, (uint32_t)(trb >> 32), (uint32_t)trb);
++	(void)pandora_log_sync();
++	if (ret == 0) {
++		su_status_active = 1;
++		su_ctrl = 4;
++	}
++	return ret;
++}
++
++static void
++su_ep0_rearm(const char *why)
++{
++	int ret;
++
++	su_in_active = 0;
++	su_status_active = 0;
++	su_in_len = 0;
++	su_ctrl = 0;
++	ret = su_ep0_arm_setup();
++	if (ret == 0) {
++		su_rearm_n++;
++	}
++	printf("SONGYUAN DWC3: EP0_SETUP_REARM why=%s ret=%d\n", why, ret);
++	(void)pandora_log_sync();
 +}
 +
 +static void
@@ -7893,6 +8024,10 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +	uint32_t dcfg, pena;
 +
 +	su_ep0_active = 0;
++	su_in_active = 0;
++	su_status_active = 0;
++	su_in_len = 0;
++	su_ctrl = 0;
 +	su_wr(su_dwc, 0xc720, 3u);
 +	pena = su_rd(su_dwc, 0xc720);
 +	dcfg = su_rd(su_dwc, 0xc700);
@@ -7925,34 +8060,132 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +}
 +
 +static void
-+su_on_complete(unsigned ep, unsigned status)
++su_decode_setup(volatile uint8_t *b)
 +{
-+	volatile uint32_t *t;
-+	volatile uint8_t *b;
-+	uint32_t size, ctrl;
++	unsigned bm = b[0];
++	unsigned req = b[1];
++	unsigned value = (unsigned)b[2] | ((unsigned)b[3] << 8);
++	unsigned index = (unsigned)b[4] | ((unsigned)b[5] << 8);
++	unsigned length = (unsigned)b[6] | ((unsigned)b[7] << 8);
++	unsigned match = bm == 0x80u && req == 0x06u && value == 0x0100u &&
++	    index == 0u && length != 0u;
 +	unsigned i;
 +
-+	if (ep != 0) {
-+		printf("SONGYUAN DWC3: XFER ep=%u status=%u\n", ep, status);
++	if (su_setup_seen < 8u) {
++		printf("SONGYUAN DWC3: SETUP_DECODE bytes");
++		for (i = 0; i < 8u; i++) {
++			printf(" %02x", (unsigned)b[i]);
++		}
++		printf(" bm=%02x req=%02x value=%04x index=%04x length=%u match=%u\n",
++		    bm, req, value, index, length, match);
 +		(void)pandora_log_sync();
++	}
++	su_setup_seen++;
++	su_in_active = 0;
++	su_status_active = 0;
++	su_in_len = 0;
++	if (!match) {
++		su_ctrl = 0;
 +		return;
 +	}
-+	flush_dcache64(su_trb_pa, 128, 1);
++	su_in_len = length < 18u ? length : 18u;
++	su_ctrl = 1;
++}
++
++static void
++su_on_complete(unsigned ep, unsigned status, uint32_t event)
++{
++	uint32_t off = ep == 1u ? 128u : (su_ctrl == 4u ? 256u : 0u);
++	volatile uint32_t *t;
++	uint32_t size, ctrl;
++	unsigned trbsts, remain;
++
++	flush_dcache64(su_trb_pa + off, 64, 1);
 +	__asm__ volatile("dsb sy" ::: "memory");
-+	t = (volatile uint32_t *)su_trb;
++	t = (volatile uint32_t *)(su_trb + off);
 +	size = t[2];
 +	ctrl = t[3];
-+	b = (volatile uint8_t *)su_trb + 64;
-+	printf("SONGYUAN DWC3: SETUP hwo=%u trbsts=%u size=%08x ctrl=%08x status=%u bytes",
-+	    ctrl & 1u, (size >> 28) & 15u, size, ctrl, status);
-+	for (i = 0; i < 8u; i++) {
-+		printf(" %02x", (unsigned)b[i]);
++	trbsts = (size >> 28) & 15u;
++	remain = size & 0x00ffffffu;
++	if (trbsts == 2u) {
++		printf("SONGYUAN DWC3: EP0_SETUP_PENDING ep=%u event=%08x\n", ep, event);
++		(void)pandora_log_sync();
++		su_ep0_rearm("pending");
++		return;
 +	}
-+	printf("\n");
++	if (ep == 1u && su_ctrl == 2u && su_in_active) {
++		su_in_active = 0;
++		printf("SONGYUAN DWC3: EP0_IN_COMPLETE event=%08x hwo=%u trbsts=%u "
++		    "size=%08x ctrl=%08x status=%u\n",
++		    event, ctrl & 1u, trbsts, size, ctrl, status);
++		(void)pandora_log_sync();
++		if ((ctrl & 1u) == 0 && trbsts == 0u && remain == 0u &&
++		    (status & 1u) == 0) {
++			su_ctrl = 3;
++		}
++		return;
++	}
++	if (ep == 0u && su_ctrl == 4u && su_status_active) {
++		su_status_active = 0;
++		printf("SONGYUAN DWC3: EP0_STATUS_OUT done hwo=%u trbsts=%u "
++		    "size=%08x ctrl=%08x status=%u\n",
++		    ctrl & 1u, trbsts, size, ctrl, status);
++		(void)pandora_log_sync();
++		if ((ctrl & 1u) == 0 && trbsts == 0u && (status & 1u) == 0) {
++			su_status_done++;
++			su_ep0_rearm("status");
++		}
++		return;
++	}
++	if (ep == 0u && su_ctrl == 0u) {
++		volatile uint8_t *b = (volatile uint8_t *)su_trb + 64u;
++		unsigned i;
++
++		flush_dcache64(su_trb_pa + 64u, 64, 1);
++		__asm__ volatile("dsb sy" ::: "memory");
++		printf("SONGYUAN DWC3: SETUP hwo=%u trbsts=%u size=%08x ctrl=%08x status=%u bytes",
++		    ctrl & 1u, trbsts, size, ctrl, status);
++		for (i = 0; i < 8u; i++) {
++			printf(" %02x", (unsigned)b[i]);
++		}
++		printf("\n");
++		(void)pandora_log_sync();
++		su_ep0_active = 0;
++		if ((ctrl & 1u) == 0) {
++			su_decode_setup(b);
++		}
++		return;
++	}
++	printf("SONGYUAN DWC3: XFER ep=%u event=%08x status=%u ctrl_state=%u\n",
++	    ep, event, status, su_ctrl);
 +	(void)pandora_log_sync();
-+	su_ep0_active = 0;
-+	if ((ctrl & 1u) == 0) {
-+		su_setup_seen = 1;
++}
++
++static void
++su_on_not_ready(unsigned ep, unsigned status, uint32_t event)
++{
++	if (ep == 1u) {
++		if (su_nr_log < 8u ||
++		    (status == 1u && su_ctrl == 1u && !su_in_active)) {
++			printf("SONGYUAN DWC3: EP0_IN_NOT_READY ep=%u event=%08x status=%u ctrl=%u\n",
++			    ep, event, status, su_ctrl);
++			(void)pandora_log_sync();
++			su_nr_log++;
++		}
++		if (status == 1u && su_ctrl == 1u && !su_in_active) {
++			(void)songyuan_ep0_send_device_descriptor();
++		}
++		return;
++	}
++	if (ep == 0u && status == 2u && su_ctrl == 3u && !su_status_active) {
++		(void)su_ep0_status_out();
++		return;
++	}
++	if (su_nr_log < 8u) {
++		printf("SONGYUAN DWC3: EP0_NR ep=%u event=%08x status=%u ctrl=%u\n",
++		    ep, event, status, su_ctrl);
++		(void)pandora_log_sync();
++		su_nr_log++;
 +	}
 +}
 +
@@ -7971,20 +8204,13 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +		uint64_t line = (su_pa(su_ev) + su_ev_off) & ~63ull;
 +		volatile uint8_t *p = (volatile uint8_t *)su_ev + su_ev_off;
 +		uint32_t event;
++		uint32_t off = su_ev_off;
 +
 +		flush_dcache64(line, 64, 1);
 +		__asm__ volatile("dsb sy" ::: "memory");
 +		event = (uint32_t)p[0] | ((uint32_t)p[1] << 8) |
 +		    ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
-+		if (su_evt_n < 24u) {
-+			printf("SONGYUAN DWC3: EVT raw=%08x\n", event);
-+			(void)pandora_log_sync();
-+		} else if (su_evt_n == 24u) {
-+			printf("SONGYUAN DWC3: EVT capped\n");
-+			(void)pandora_log_sync();
-+		}
-+		su_evt_n++;
-+		su_ev_off = (su_ev_off + 4u) % 0x1000u;
++		su_ev_off = (off + 4u) % 0x1000u;
 +		if (event & 1u) {
 +			if (((event >> 1) & 127u) == 0) {
 +				unsigned type = (event >> 8) & 15u;
@@ -8001,11 +8227,22 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +			unsigned status = (event >> 12) & 15u;
 +
 +			if (type == 1u && ep < 2u) {
-+				su_on_complete(ep, status);
++				su_on_complete(ep, status, event);
++			} else if (type == 3u && ep < 2u) {
++				su_on_not_ready(ep, status, event);
 +			}
 +		}
 +		su_wr(su_dwc, 0xc40c, 4u);
 +		count = su_rd(su_dwc, 0xc40c) & 0xfffcu;
++		if (su_evt_n < 32u) {
++			printf("SONGYUAN DWC3: EVT cons raw=%08x off=%03x next=%03x ack=4 cnt=%08x\n",
++			    event, off, su_ev_off, count);
++			(void)pandora_log_sync();
++		} else if (su_evt_n == 32u) {
++			printf("SONGYUAN DWC3: EVT capped\n");
++			(void)pandora_log_sync();
++		}
++		su_evt_n++;
 +		n++;
 +	}
 +	return 0;
@@ -8025,6 +8262,13 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +	su_evt_n = 0;
 +	su_setup_seen = 0;
 +	su_ep0_active = 0;
++	su_ctrl = 0;
++	su_in_active = 0;
++	su_status_active = 0;
++	su_status_done = 0;
++	su_rearm_n = 0;
++	su_in_len = 0;
++	su_nr_log = 0;
 +	if (su_drain_events()) {
 +		return -1;
 +	}
@@ -8054,15 +8298,16 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +	if (n == 50u) {
 +		return -1;
 +	}
-+	for (pass = 0; pass < 20000u && !su_setup_seen; pass++) {
++	for (pass = 0; pass < 20000u; pass++) {
 +		if (su_drain_events()) {
 +			return -1;
 +		}
 +		delay(1000);
 +	}
-+	printf("SONGYUAN DWC3: POLL events=%u setup=%u cnt=%08x dctl=%08x dsts=%08x\n",
-+	    su_evt_n, su_setup_seen, su_rd(su_dwc, 0xc40c),
-+	    su_rd(su_dwc, 0xc704), su_rd(su_dwc, 0xc70c));
++	printf("SONGYUAN DWC3: POLL events=%u setup=%u status=%u rearm=%u off=%03x "
++	    "cnt=%08x dctl=%08x dsts=%08x\n",
++	    su_evt_n, su_setup_seen, su_status_done, su_rearm_n, su_ev_off,
++	    su_rd(su_dwc, 0xc40c), su_rd(su_dwc, 0xc704), su_rd(su_dwc, 0xc70c));
 +	(void)pandora_log_sync();
 +	return 0;
 +}
