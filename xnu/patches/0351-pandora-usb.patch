@@ -6285,7 +6285,7 @@ new file mode 100644
 index 0000000000000000000000000000000000000000..0000000000000000000000000000000000000000
 --- /dev/null
 +++ b/bsd/dev/songyuan_usb_hw.c
-@@ -0,0 +1,1177 @@
+@@ -0,0 +1,1209 @@
 +/*
 + * songyuan USB hardware bring-up for boot-arg usb=1.
 + * Register values are this phone's Android contract (USB_PLAN.md section 2).
@@ -6434,6 +6434,7 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +};
 +
 +static vm_offset_t su_gcc, su_dwc, su_hs, su_qmp_va;
++static vm_offset_t su_ev;
 +static vm_offset_t su_rsc, su_db;
 +
 +static uint32_t
@@ -7076,20 +7077,19 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +	 * GEVNTSIZ and DEVTEN stay as read.
 +	 */
 +	if (su_rd(su_dwc, 0xc400) == 0 && su_rd(su_dwc, 0xc404) == 0) {
-+		static vm_offset_t ev;
 +		kern_return_t kr;
 +		uint64_t pa;
 +		uint32_t lo, hi;
 +
-+		if (!ev) {
-+			kr = kmem_alloc(kernel_map, &ev, 0x1000,
++		if (!su_ev) {
++			kr = kmem_alloc(kernel_map, &su_ev, 0x1000,
 +			    KMA_DATA | KMA_ZERO | KMA_NOPAGEWAIT, VM_KERN_MEMORY_IOKIT);
-+			if (kr != KERN_SUCCESS || !ev) {
++			if (kr != KERN_SUCCESS || !su_ev) {
 +				printf("SONGYUAN USB: gevnt alloc %d\n", kr);
 +				return -1;
 +			}
 +		}
-+		pa = su_pa(ev);
++		pa = su_pa(su_ev);
 +		if (pa < 0x100000000ull || (pa & 0xfffu) != 0 ||
 +		    pa + 0x1000ull > (64ull << 30)) {
 +			printf("SONGYUAN USB: gevnt pa %#llx\n", pa);
@@ -7331,6 +7331,38 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +	return -1;
 +}
 +
++void
++songyuan_usb_event_probe(const char *when)
++{
++	volatile uint8_t *p;
++	uint32_t count;
++	unsigned i;
++
++	if (!su_dwc || !su_ev) {
++		printf("SONGYUAN USB: event %s unavailable dwc=%d ev=%d\n",
++		    when, su_dwc ? 1 : 0, su_ev ? 1 : 0);
++		return;
++	}
++	count = su_rd(su_dwc, 0xc40c);
++	printf("SONGYUAN USB: event %s count=%08x "
++	    "siz=%08x devten=%08x geventen=%08x dalepena=%08x\n",
++	    when,
++	    count,
++	    su_rd(su_dwc, 0xc408),
++	    su_rd(su_dwc, 0xc708),
++	    su_rd(su_dwc, 0xc114),
++	    su_rd(su_dwc, 0xc720));
++	p = (volatile uint8_t *)su_ev;
++	printf("SONGYUAN USB: event %s bytes", when);
++	for (i = 0; i < 20; i++) {
++		printf(" %02x", (unsigned)p[i]);
++	}
++	printf("\n");
++	(void)pandora_log_sync();
++	printf("SONGYUAN USB: event %s count-after=%08x\n",
++	    when, su_rd(su_dwc, 0xc40c));
++}
++
 +int
 +songyuan_usb_bringup(void)
 +{
@@ -7468,7 +7500,7 @@ new file mode 100644
 index 0000000000000000000000000000000000000000..0000000000000000000000000000000000000000
 --- /dev/null
 +++ b/iokit/Kernel/arm/SongyuanUsbNub.cpp
-@@ -0,0 +1,905 @@
+@@ -0,0 +1,952 @@
 +/*
 + * Publish Apple's AppleNubSynopsysOTGDevice (20H392) on this phone's DWC3.
 + *
@@ -7538,6 +7570,7 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +extern "C" bool sweet_gic_ready(void);
 +extern "C" bool pandora_log_sync(void);
 +extern "C" int songyuan_usb_publish(void);
++extern "C" void songyuan_usb_event_probe(const char *);
 +
 +static bool
 +su_set_data(IOService *svc, const char *key, const void *bytes, unsigned len)
@@ -7802,12 +7835,21 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +		return;
 +	}
 +	printf("SONGYUAN USB: cfg enter\n");
++	printf("SONGYUAN USB: cfg before call slot=%d holder=%d\n",
++	    su_field_set(nub, 0x158),
++	    su_field_set(nub, 0x150));
 +	result = fn(cfg, nub);
++	printf("SONGYUAN USB: cfg after call result=%d "
++	    "slot=%d holder=%d\n",
++	    result,
++	    su_field_set(nub, 0x158),
++	    su_field_set(nub, 0x150));
 +	printf("SONGYUAN USB: cfg result %d slot %d aux %d box %d\n",
 +	    result,
 +	    su_field_set(nub, 0x158),
 +	    su_field_set(nub, 0x160),
 +	    su_field_set(nub, 0x168));
++	su_probe_cfg("after-configurator", nub);
 +	OSSafeReleaseNULL(obj);
 +}
 +
@@ -7850,6 +7892,40 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +	    su_field_set(nub, 0x418),
 +	    su_field_set(nub, 0x298),
 +	    su_field_set(nub, 0x88));
++	{
++		uint64_t ep0_slot =
++		    *reinterpret_cast<volatile uint64_t *>(b + 0x200);
++		uint64_t mapper =
++		    *reinterpret_cast<volatile uint64_t *>(b + 0x1e0);
++		uint32_t dma_options =
++		    *reinterpret_cast<volatile uint32_t *>(b + 0x280);
++		uint64_t ep0_alt =
++		    *reinterpret_cast<volatile uint64_t *>(b + 0x1f8);
++
++		printf("SONGYUAN USB: EP0 %s slot=%016llx alt=%016llx "
++		    "mapper=%016llx options=%08x\n",
++		    when,
++		    (unsigned long long)ep0_slot,
++		    (unsigned long long)ep0_alt,
++		    (unsigned long long)mapper,
++		    dma_options);
++		if (ep0_slot) {
++			uint8_t *ep = reinterpret_cast<uint8_t *>(ep0_slot);
++			uint64_t memory =
++			    *reinterpret_cast<volatile uint64_t *>(ep + 0x78);
++			uint64_t command =
++			    *reinterpret_cast<volatile uint64_t *>(ep + 0x80);
++			uint64_t dma =
++			    *reinterpret_cast<volatile uint64_t *>(ep + 0x88);
++
++			printf("SONGYUAN USB: EP0 %s memory=%016llx "
++			    "command=%016llx dma=%016llx\n",
++			    when,
++			    (unsigned long long)memory,
++			    (unsigned long long)command,
++			    (unsigned long long)dma);
++		}
++	}
 +}
 +
 +/*
@@ -8353,16 +8429,19 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +	OSSafeReleaseNULL(phy);
 +	OSSafeReleaseNULL(arb);
 +	OSSafeReleaseNULL(arm);
++	su_probe_link("after-start", nub);
 +	su_probe_cfg("after", nub);
 +	su_install_configuration(nub);
 +	su_cable_again(nub);
 +	su_hs_run(provider);
++	songyuan_usb_event_probe("after-cable");
 +	printf("SONGYUAN USB: provider registerService\n");
 +	provider->registerService(kIOServiceSynchronous);
 +	su_log_state("AppleEmbeddedUSBNub", "registerService returned", provider);
 +	printf("SONGYUAN USB: nub registerService\n");
 +	nub->registerService(kIOServiceSynchronous);
 +	su_log_state("AppleNubSynopsysOTGDevice", "registerService returned", nub);
++	songyuan_usb_event_probe("after-register");
 +	su_regs(provider, "published");
 +	printf("SONGYUAN USB: AppleNubSynopsysOTGDevice started\n");
 +	return 0;
