@@ -5952,7 +5952,7 @@ new file mode 100644
 index 0000000000000000000000000000000000000000..0000000000000000000000000000000000000000
 --- /dev/null
 +++ b/bsd/dev/pandora_usb.c
-@@ -0,0 +1,327 @@
+@@ -0,0 +1,339 @@
 +/*
 + * PANDORA USB. pandora_usb=2 (with qcom-usb-debug=1): the console log as a USB serial port (CDC
 + * ACM; Windows binds usbser, a COM port) through QcomXnuUsbDebug (bsd/dev/qcomusb, from
@@ -5994,7 +5994,8 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +#include "qcomusb/include/QcomXnuUsbDebug.h"
 +
 +extern int songyuan_usb_bringup(void);
-+extern int songyuan_usb_publish(void);
++extern int songyuan_dwc3_device_init(void);
++extern void songyuan_dwc3_owner_check(const char *when);
 +extern kern_return_t thread_terminate(thread_t);
 +extern uint32_t sweet_log_copy(uint64_t *pos, char *out, uint32_t max);
 +/* osfmk's, not in the headers BSD code sees (kern/processor.h, kern/sched_prim.h); master_processor
@@ -6240,13 +6241,24 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +	if (songyuan_usb_bringup() != 0) {
 +		goto out;
 +	}
++	/*
++	 * Native DWC3 device-mode initialization. Uses the mapping and DMA
++	 * context songyuan_usb_bringup() already established. Runs before the
++	 * Apple kexts load, and this boot does not call songyuan_usb_publish().
++	 */
++	if (songyuan_dwc3_device_init() != 0) {
++		printf("SONGYUAN USB: native DWC3 device init failed\n");
++		goto out;
++	}
 +	for (i = 0; i < sizeof(ids) / sizeof(ids[0]); i++) {
 +		if (pu_kext(ids[i])) {
 +			printf("SONGYUAN USB: stage 12 fail: %s\n", ids[i]);
++			songyuan_dwc3_owner_check("kext-fail");
 +			goto out;
 +		}
 +	}
-+	(void)songyuan_usb_publish();
++	songyuan_dwc3_owner_check("after-kext");
++	/* Do not call songyuan_usb_publish() in this mode. */
 +out:
 +	(void)thread_terminate(current_thread());
 +	thread_block(THREAD_CONTINUE_NULL);
@@ -6285,7 +6297,7 @@ new file mode 100644
 index 0000000000000000000000000000000000000000..0000000000000000000000000000000000000000
 --- /dev/null
 +++ b/bsd/dev/songyuan_usb_hw.c
-@@ -0,0 +1,1414 @@
+@@ -0,0 +1,1643 @@
 +/*
 + * songyuan USB hardware bring-up for boot-arg usb=1.
 + * Register values are this phone's Android contract (USB_PLAN.md section 2).
@@ -7698,6 +7710,235 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +	}
 +	printf("SONGYUAN USB: hw ready stage 11; device class is not published\n");
 +	return 0;
++}
++
++/*
++ * Device-mode core and EP0 only. Uses su_dwc from bring-up. Does not map the
++ * controller again, does not install another SMMU domain, and does not issue
++ * RUN_STOP, STARTTRANSFER, or any command for endpoints 3, 4, or 5.
++ * DEVTEN stays 0 and GEVNTSIZ bit 31 stays set: no event source is enabled
++ * until a consumer exists. GEVNTCOUNT is not written.
++ * Bit positions match qcomusb/usb/Dwc3Regs.h.
++ */
++static int
++su_ep_cmd(unsigned ep, uint32_t cmd, uint32_t p0, uint32_t p1, uint32_t p2)
++{
++	uint32_t base = 0xc800u + ep * 0x10u;
++	uint32_t before, wrote, after = 0;
++	unsigned n;
++	int ret = 0;
++
++	before = su_rd(su_dwc, base + 0xcu);
++	su_wr(su_dwc, base + 0x8u, p0);
++	su_wr(su_dwc, base + 0x4u, p1);
++	su_wr(su_dwc, base, p2);
++	wrote = (cmd & 15u) | (1u << 10);
++	su_wr(su_dwc, base + 0xcu, wrote);
++	for (n = 0; n < 10000u; n++) {
++		after = su_rd(su_dwc, base + 0xcu);
++		if ((after & (1u << 10)) == 0) {
++			break;
++		}
++		delay(1);
++	}
++	if (n == 10000u) {
++		ret = -3;
++	} else if (((after >> 12) & 15u) != 0) {
++		ret = -4;
++	}
++	printf("SONGYUAN DWC3: CMD ep=%u cmd=%u ret=%d before=%08x wrote=%08x "
++	    "polls=%u after=%08x status=%x par2=%08x par1=%08x par0=%08x\n",
++	    ep, cmd & 15u, ret, before, wrote,
++	    n == 10000u ? n : n + 1u, after, (after >> 12) & 15u, p2, p1, p0);
++	(void)pandora_log_sync();
++	return ret;
++}
++
++static int
++su_ep0_config(unsigned ep)
++{
++	uint32_t p0 = 64u << 3;
++	uint32_t p1 = (1u << 8) | (1u << 10) | (ep << 25);
++
++	if (ep & 1u) {
++		p0 |= (ep >> 1) << 17;
++	}
++	if (su_ep_cmd(ep, 1u, p0, p1, 0)) {
++		return -1;
++	}
++	if (su_ep_cmd(ep, 2u, 1u, 0, 0)) {
++		return -1;
++	}
++	return 0;
++}
++
++static int
++su_event_buffer(void)
++{
++	kern_return_t kr;
++	uint64_t pa;
++	uint32_t lo, hi, siz;
++	const uint32_t masked = 0x1000u | (1u << 31);
++
++	su_wr(su_dwc, 0xc708, 0);
++	if (su_rd(su_dwc, 0xc708) != 0) {
++		printf("SONGYUAN DWC3: DEVTEN readback %08x\n",
++		    su_rd(su_dwc, 0xc708));
++		(void)pandora_log_sync();
++		return -1;
++	}
++	su_wr(su_dwc, 0xc408, masked);
++	if (!su_ev) {
++		kr = kmem_alloc(kernel_map, &su_ev, 0x1000,
++		    KMA_DATA | KMA_ZERO | KMA_NOPAGEWAIT, VM_KERN_MEMORY_IOKIT);
++		if (kr != KERN_SUCCESS || !su_ev) {
++			printf("SONGYUAN DWC3: GEVNT alloc %d\n", kr);
++			(void)pandora_log_sync();
++			return -1;
++		}
++	}
++	pa = su_pa(su_ev);
++	if (pa < 0x100000000ull || (pa & 0xfffu) != 0 ||
++	    pa + 0x1000ull > (64ull << 30)) {
++		printf("SONGYUAN DWC3: GEVNT pa %llx\n", pa);
++		(void)pandora_log_sync();
++		return -1;
++	}
++	flush_dcache64(pa, 0x1000, 1);
++	su_wr(su_dwc, 0xc400, (uint32_t)pa);
++	su_wr(su_dwc, 0xc404, (uint32_t)(pa >> 32));
++	lo = su_rd(su_dwc, 0xc400);
++	hi = su_rd(su_dwc, 0xc404);
++	siz = su_rd(su_dwc, 0xc408);
++	printf("SONGYUAN DWC3: GEVNT lo=%08x hi=%08x siz=%08x rlo=%08x rhi=%08x "
++	    "rsiz=%08x devten=%08x cnt=%08x\n",
++	    (uint32_t)pa, (uint32_t)(pa >> 32), masked, lo, hi, siz,
++	    su_rd(su_dwc, 0xc708), su_rd(su_dwc, 0xc40c));
++	(void)pandora_log_sync();
++	if (lo != (uint32_t)pa || hi != (uint32_t)(pa >> 32) || siz != masked) {
++		return -1;
++	}
++	return 0;
++}
++
++int
++songyuan_dwc3_device_init(void)
++{
++	uint32_t id, dctl, dsts, gctl, dcfg, pena, before;
++	unsigned n, ep;
++
++	if (!su_dwc) {
++		printf("SONGYUAN DWC3: DEVICE_INIT_FAIL unmapped\n");
++		(void)pandora_log_sync();
++		return -1;
++	}
++	printf("SONGYUAN DWC3: DEVICE_INIT_BEGIN\n");
++	(void)pandora_log_sync();
++	id = su_rd(su_dwc, 0xc120);
++	printf("SONGYUAN DWC3: GSNPSID=%08x\n", id);
++	(void)pandora_log_sync();
++	if (id != 0x33313130u) {
++		return -1;
++	}
++	dctl = su_rd(su_dwc, 0xc704);
++	if (dctl & (1u << 31)) {
++		su_wr(su_dwc, 0xc704, dctl & ~(1u << 31));
++	}
++	for (n = 0; n < 50u; n++) {
++		dsts = su_rd(su_dwc, 0xc70c);
++		if (dsts & (1u << 22)) {
++			break;
++		}
++		delay(20000);
++	}
++	if (n == 50u) {
++		printf("SONGYUAN DWC3: HALT_FAIL dctl=%08x dsts=%08x\n",
++		    su_rd(su_dwc, 0xc704), su_rd(su_dwc, 0xc70c));
++		(void)pandora_log_sync();
++		return -1;
++	}
++	dctl = su_rd(su_dwc, 0xc704);
++	su_wr(su_dwc, 0xc704, dctl | (1u << 30));
++	for (n = 0; n < 50u; n++) {
++		delay(20000);
++		dctl = su_rd(su_dwc, 0xc704);
++		if ((dctl & (1u << 30)) == 0) {
++			break;
++		}
++	}
++	if (n == 50u) {
++		printf("SONGYUAN DWC3: CORE_RESET_FAIL dctl=%08x\n", dctl);
++		(void)pandora_log_sync();
++		return -1;
++	}
++	delay(50000);
++	printf("SONGYUAN DWC3: CORE_RESET_OK\n");
++	(void)pandora_log_sync();
++	su_wr(su_dwc, 0xc720, 0);
++	if (su_rd(su_dwc, 0xc720) != 0) {
++		printf("SONGYUAN DWC3: DALEPENA clear readback %08x\n",
++		    su_rd(su_dwc, 0xc720));
++		(void)pandora_log_sync();
++		return -1;
++	}
++	gctl = su_rd(su_dwc, 0xc110);
++	gctl = (gctl & ~((3u << 12) | (1u << 1))) | (2u << 12);
++	su_wr(su_dwc, 0xc110, gctl);
++	dcfg = su_rd(su_dwc, 0xc700);
++	dcfg &= ~(7u | (0x7fu << 3) | (1u << 22));
++	su_wr(su_dwc, 0xc700, dcfg);
++	gctl = su_rd(su_dwc, 0xc110);
++	dcfg = su_rd(su_dwc, 0xc700);
++	if (((gctl >> 12) & 3u) != 2u || (gctl & (1u << 1)) != 0 ||
++	    (dcfg & 7u) != 0 || (dcfg & (0x7fu << 3)) != 0 ||
++	    (dcfg & (1u << 22)) != 0) {
++		printf("SONGYUAN DWC3: DEVICE_MODE_FAIL gctl=%08x dcfg=%08x\n",
++		    gctl, dcfg);
++		(void)pandora_log_sync();
++		return -1;
++	}
++	printf("SONGYUAN DWC3: DEVICE_MODE_OK gctl=%08x dcfg=%08x\n", gctl, dcfg);
++	(void)pandora_log_sync();
++	if (su_event_buffer()) {
++		return -1;
++	}
++	printf("SONGYUAN DWC3: DEPSTARTCFG ep=0\n");
++	(void)pandora_log_sync();
++	if (su_ep_cmd(0, 9u, 0, 0, 0)) {
++		return -1;
++	}
++	for (ep = 0; ep < 2u; ep++) {
++		if (su_ep0_config(ep)) {
++			return -1;
++		}
++	}
++	before = su_rd(su_dwc, 0xc720);
++	su_wr(su_dwc, 0xc720, 3u);
++	pena = su_rd(su_dwc, 0xc720);
++	printf("SONGYUAN DWC3: DALEPENA before=%08x write=3 readback=%08x\n",
++	    before, pena);
++	(void)pandora_log_sync();
++	if (pena != 3u) {
++		return -1;
++	}
++	printf("SONGYUAN DWC3: DEVICE_INIT_OK\n");
++	(void)pandora_log_sync();
++	return 0;
++}
++
++void
++songyuan_dwc3_owner_check(const char *when)
++{
++	if (!su_dwc) {
++		printf("SONGYUAN DWC3: OWNER %s unmapped\n", when);
++		(void)pandora_log_sync();
++		return;
++	}
++	printf("SONGYUAN DWC3: OWNER %s dalepena=%08x depcmd0=%08x depcmd1=%08x "
++	    "dctl=%08x\n", when,
++	    su_rd(su_dwc, 0xc720), su_rd(su_dwc, 0xc80c),
++	    su_rd(su_dwc, 0xc81c), su_rd(su_dwc, 0xc704));
++	(void)pandora_log_sync();
 +}
 +#endif /* PANDORA */
 diff --git a/iokit/Kernel/arm/SongyuanUsbNub.cpp b/iokit/Kernel/arm/SongyuanUsbNub.cpp
