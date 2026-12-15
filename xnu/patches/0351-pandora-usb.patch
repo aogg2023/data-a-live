@@ -6285,7 +6285,7 @@ new file mode 100644
 index 0000000000000000000000000000000000000000..0000000000000000000000000000000000000000
 --- /dev/null
 +++ b/bsd/dev/songyuan_usb_hw.c
-@@ -0,0 +1,1148 @@
+@@ -0,0 +1,1177 @@
 +/*
 + * songyuan USB hardware bring-up for boot-arg usb=1.
 + * Register values are this phone's Android contract (USB_PLAN.md section 2).
@@ -7028,7 +7028,7 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +	return 0;
 +}
 +
-+/* Program the event buffer. Leave RUN_STOP clear so nub start can reset. */
++/* Program the event buffer, then set RUN_STOP the same way boot 63 did. */
 +int
 +songyuan_usb_ext_reset(void)
 +{
@@ -7063,7 +7063,7 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +	/*
 +	 * 0xc400/0xc404 are the event buffer address, 0xc408 its size,
 +	 * 0xc40c the count, 0xc708 DEVTEN. Address is written below.
-+	 * RUN_STOP stays clear.
++	 * RUN_STOP is set after the address read-back matches.
 +	 */
 +	printf("SONGYUAN USB: gevnt %#x %#x siz %#x cnt %#x devten %#x\n",
 +	    su_rd(su_dwc, 0xc400), su_rd(su_dwc, 0xc404),
@@ -7107,11 +7107,40 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +		}
 +	}
 +	dctl = su_rd(su_dwc, 0xc704);
-+	printf("SONGYUAN USB: run held DCTL %#x DSTS %#x\n",
-+	    dctl, su_rd(su_dwc, 0xc70c));
-+	(void)pandora_log_sync();
-+	if ((dctl & (1u << 31)) != 0 || (dctl & (1u << 30)) != 0) {
-+		return -1;
++	if (su_rd(su_dwc, 0xc404) == 0) {
++		printf("SONGYUAN USB: run held DCTL %#x DSTS %#x\n",
++		    dctl, su_rd(su_dwc, 0xc70c));
++		(void)pandora_log_sync();
++		if ((dctl & (1u << 31)) != 0 || (dctl & (1u << 30)) != 0) {
++			return -1;
++		}
++	} else {
++		unsigned n;
++		uint32_t dsts = su_rd(su_dwc, 0xc70c);
++
++		su_wr(su_dwc, 0xc704, dctl | (1u << 31));
++		for (n = 0; n < 11; n++) {
++			delay(20000);
++			dctl = su_rd(su_dwc, 0xc704);
++			dsts = su_rd(su_dwc, 0xc70c);
++			if ((dctl & (1u << 31)) != 0 &&
++			    (dctl & (1u << 30)) == 0 &&
++			    (dsts & (1u << 22)) == 0) {
++				printf("SONGYUAN USB: run DCTL %#x DSTS %#x polls %u\n",
++				    dctl, dsts, n + 1);
++				(void)pandora_log_sync();
++				printf("SONGYUAN USB: gevnt cnt early %#x\n",
++				    su_rd(su_dwc, 0xc40c));
++				(void)pandora_log_sync();
++				break;
++			}
++		}
++		if (n == 11) {
++			printf("SONGYUAN USB: run stuck DCTL %#x DSTS %#x\n",
++			    dctl, dsts);
++			(void)pandora_log_sync();
++			return -1;
++		}
 +	}
 +	printf("SONGYUAN USB: pipectl ro %#x\n", su_rd(su_dwc, 0xc2c0));
 +	printf("SONGYUAN USB: pipe clk %#x\n", su_rd(su_gcc, 0x39070));
@@ -7439,7 +7468,7 @@ new file mode 100644
 index 0000000000000000000000000000000000000000..0000000000000000000000000000000000000000
 --- /dev/null
 +++ b/iokit/Kernel/arm/SongyuanUsbNub.cpp
-@@ -0,0 +1,902 @@
+@@ -0,0 +1,905 @@
 +/*
 + * Publish Apple's AppleNubSynopsysOTGDevice (20H392) on this phone's DWC3.
 + *
@@ -7507,6 +7536,7 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +#define SU_IRQ_LEVEL 4u
 +
 +extern "C" bool sweet_gic_ready(void);
++extern "C" bool pandora_log_sync(void);
 +extern "C" int songyuan_usb_publish(void);
 +
 +static bool
@@ -7915,6 +7945,8 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +	r = reinterpret_cast<volatile uint32_t *>(map->getVirtualAddress());
 +	printf("SONGYUAN USB: hs run PIPE %08x DCFG %08x DCTL %08x DSTS %08x\n",
 +	    r[0xc2c0 / 4], r[0xc700 / 4], r[0xc704 / 4], r[0xc70c / 4]);
++	printf("SONGYUAN USB: gevnt cnt hs %08x\n", r[0xc40c / 4]);
++	(void)pandora_log_sync();
 +	map->release();
 +}
 +
