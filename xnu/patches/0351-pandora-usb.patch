@@ -6285,7 +6285,7 @@ new file mode 100644
 index 0000000000000000000000000000000000000000..0000000000000000000000000000000000000000
 --- /dev/null
 +++ b/bsd/dev/songyuan_usb_hw.c
-@@ -0,0 +1,1209 @@
+@@ -0,0 +1,1306 @@
 +/*
 + * songyuan USB hardware bring-up for boot-arg usb=1.
 + * Register values are this phone's Android contract (USB_PLAN.md section 2).
@@ -6435,6 +6435,7 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +
 +static vm_offset_t su_gcc, su_dwc, su_hs, su_qmp_va;
 +static vm_offset_t su_ev;
++static vm_offset_t su_pt, su_cb;
 +static vm_offset_t su_rsc, su_db;
 +
 +static uint32_t
@@ -6883,6 +6884,8 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +	for (n = 0; n < 64; n++) {
 +		((uint64_t *)table)[n] = ((uint64_t)n << 30) | 0x0060000000000e45ull;
 +	}
++	su_pt = table;
++	su_cb = cb;
 +	tpa = su_pa(table);
 +	if (tpa == 0 || (tpa & 0xfffu) != 0) {
 +		return su_fail(6, "pt pa");
@@ -7363,6 +7366,100 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +	    when, su_rd(su_dwc, 0xc40c));
 +}
 +
++static uint64_t
++su_l1_out(uint64_t iova, uint64_t *desc_out, unsigned *idx_out)
++{
++	unsigned idx = (unsigned)(iova >> 30);
++	uint64_t desc;
++
++	if (!su_pt || idx >= 64) {
++		if (desc_out) {
++			*desc_out = 0;
++		}
++		if (idx_out) {
++			*idx_out = idx;
++		}
++		return ~0ull;
++	}
++	desc = ((volatile uint64_t *)su_pt)[idx];
++	if (desc_out) {
++		*desc_out = desc;
++	}
++	if (idx_out) {
++		*idx_out = idx;
++	}
++	/* Level-1 block output address is bits 47:30. */
++	return (desc & 0x0000ffffc0000000ull) | (iova & 0x3fffffffull);
++}
++
++void
++songyuan_usb_dma_probe(const char *when, uint64_t core, uint64_t dma,
++    uint32_t istatus)
++{
++	uint32_t apple_b14 = 0, ours_b14 = 0, apple_id = 0, ours_id = 0;
++	uint32_t cmd0, cmd1, siz, pena;
++	uint64_t lo_desc = 0, full_desc = 0, lo_out, full_out, ttbr = 0;
++	unsigned lo_idx = 0, full_idx = 0;
++	uint32_t lo = (uint32_t)dma;
++
++	if (core) {
++		apple_b14 = su_rd((vm_offset_t)core, 0xb14);
++		apple_id = su_rd((vm_offset_t)core, 0xc120);
++	}
++	if (su_dwc) {
++		ours_b14 = su_rd(su_dwc, 0xb14);
++		ours_id = su_rd(su_dwc, 0xc120);
++	}
++	printf("SONGYUAN USB: EP0 DMA verify %s object=%016llx "
++	    "b14 off=00000b14 apple=%08x ours=%08x "
++	    "GSNPSID off=0000c120 apple=%08x ours=%08x istatus=%08x\n",
++	    when, (unsigned long long)dma, apple_b14, ours_b14,
++	    apple_id, ours_id, istatus);
++	if (!su_dwc) {
++		printf("SONGYUAN USB: regs %s unavailable\n", when);
++		return;
++	}
++	siz = su_rd(su_dwc, 0xc408);
++	pena = su_rd(su_dwc, 0xc720);
++	printf("SONGYUAN USB: regs %s "
++	    "DCTL@c704=%08x DSTS@c70c=%08x DCFG@c700=%08x "
++	    "DEVTEN@c708=%08x DALEPENA@c720=%08x bit0=%u bit1=%u "
++	    "GEVNTSIZ@c408=%08x bit31=%u GEVNTCOUNT@c40c=%08x\n",
++	    when,
++	    su_rd(su_dwc, 0xc704), su_rd(su_dwc, 0xc70c),
++	    su_rd(su_dwc, 0xc700), su_rd(su_dwc, 0xc708),
++	    pena, pena & 1u, (pena >> 1) & 1u,
++	    siz, siz >> 31, su_rd(su_dwc, 0xc40c));
++	printf("SONGYUAN USB: regs %s "
++	    "GEVTEN@c114=%08x GEVNTADRLO1@c410=%08x\n",
++	    when, su_rd(su_dwc, 0xc114), su_rd(su_dwc, 0xc410));
++	cmd0 = su_rd(su_dwc, 0xc80c);
++	cmd1 = su_rd(su_dwc, 0xc81c);
++	printf("SONGYUAN USB: regs %s "
++	    "DEPCMD0@c80c=%08x act=%u status=%u par2=%08x par1=%08x par0=%08x "
++	    "DEPCMD1@c81c=%08x act=%u status=%u par2=%08x par1=%08x par0=%08x\n",
++	    when,
++	    cmd0, (cmd0 >> 10) & 1u, (cmd0 >> 15) & 1u,
++	    su_rd(su_dwc, 0xc800), su_rd(su_dwc, 0xc804), su_rd(su_dwc, 0xc808),
++	    cmd1, (cmd1 >> 10) & 1u, (cmd1 >> 15) & 1u,
++	    su_rd(su_dwc, 0xc810), su_rd(su_dwc, 0xc814), su_rd(su_dwc, 0xc818));
++	lo_out = su_l1_out(lo, &lo_desc, &lo_idx);
++	full_out = su_l1_out(dma, &full_desc, &full_idx);
++	if (su_cb) {
++		ttbr = (uint64_t)su_rd(su_cb, 0x24) << 32 | su_rd(su_cb, 0x20);
++	}
++	printf("SONGYUAN USB: smmu %s lo=%08x idx=%u desc=%016llx out=%016llx "
++	    "full_idx=%u full_desc=%016llx full_out=%016llx "
++	    "lo_hits_object=%u ttbr_pa=%u\n",
++	    when, lo, lo_idx, (unsigned long long)lo_desc,
++	    (unsigned long long)lo_out, full_idx,
++	    (unsigned long long)full_desc, (unsigned long long)full_out,
++	    dma != 0 && lo_out == dma,
++	    (unsigned)(su_pt && su_cb &&
++	    (ttbr & 0x0000ffffffffffffull) == su_pa(su_pt)));
++	(void)pandora_log_sync();
++}
++
 +int
 +songyuan_usb_bringup(void)
 +{
@@ -7500,7 +7597,7 @@ new file mode 100644
 index 0000000000000000000000000000000000000000..0000000000000000000000000000000000000000
 --- /dev/null
 +++ b/iokit/Kernel/arm/SongyuanUsbNub.cpp
-@@ -0,0 +1,952 @@
+@@ -0,0 +1,972 @@
 +/*
 + * Publish Apple's AppleNubSynopsysOTGDevice (20H392) on this phone's DWC3.
 + *
@@ -7571,6 +7668,7 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +extern "C" bool pandora_log_sync(void);
 +extern "C" int songyuan_usb_publish(void);
 +extern "C" void songyuan_usb_event_probe(const char *);
++extern "C" void songyuan_usb_dma_probe(const char *, uint64_t, uint64_t, uint32_t);
 +
 +static bool
 +su_set_data(IOService *svc, const char *key, const void *bytes, unsigned len)
@@ -7876,6 +7974,22 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 + * byte +0x1d0 already has bit 0 set. These two lines read that byte, the
 + * +0x368 gate, and the pointers the continuation loads. Nothing is written.
 + */
++static void
++su_dma_verify(const char *when, IOService *nub)
++{
++	uint8_t *b = reinterpret_cast<uint8_t *>(nub);
++	uint64_t core = *reinterpret_cast<volatile uint64_t *>(b + 0x2e0);
++	uint64_t slot = *reinterpret_cast<volatile uint64_t *>(b + 0x200);
++	uint64_t dma = 0;
++	uint32_t istatus = *reinterpret_cast<volatile uint32_t *>(b + 0x2fc);
++
++	if (slot) {
++		dma = *reinterpret_cast<volatile uint64_t *>(
++		    reinterpret_cast<uint8_t *>(slot) + 0x88);
++	}
++	songyuan_usb_dma_probe(when, core, dma, istatus);
++}
++
 +static void
 +su_probe_link(const char *when, IOService *nub)
 +{
@@ -8430,9 +8544,12 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +	OSSafeReleaseNULL(arb);
 +	OSSafeReleaseNULL(arm);
 +	su_probe_link("after-start", nub);
++	su_dma_verify("after-start", nub);
 +	su_probe_cfg("after", nub);
 +	su_install_configuration(nub);
++	su_dma_verify("after-configurator", nub);
 +	su_cable_again(nub);
++	su_dma_verify("after-cable", nub);
 +	su_hs_run(provider);
 +	songyuan_usb_event_probe("after-cable");
 +	printf("SONGYUAN USB: provider registerService\n");
