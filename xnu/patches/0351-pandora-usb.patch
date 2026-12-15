@@ -6285,7 +6285,7 @@ new file mode 100644
 index 0000000000000000000000000000000000000000..0000000000000000000000000000000000000000
 --- /dev/null
 +++ b/bsd/dev/songyuan_usb_hw.c
-@@ -0,0 +1,1111 @@
+@@ -0,0 +1,1120 @@
 +/*
 + * songyuan USB hardware bring-up for boot-arg usb=1.
 + * Register values are this phone's Android contract (USB_PLAN.md section 2).
@@ -7062,6 +7062,15 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +			(void)pandora_log_sync();
 +		}
 +	}
++	/*
++	 * Read only, before the RUN_STOP store. 0xc400/0xc404 are the event
++	 * buffer address, 0xc408 its size, 0xc40c the count, 0xc708 DEVTEN.
++	 */
++	printf("SONGYUAN USB: gevnt %#x %#x siz %#x cnt %#x devten %#x\n",
++	    su_rd(su_dwc, 0xc400), su_rd(su_dwc, 0xc404),
++	    su_rd(su_dwc, 0xc408), su_rd(su_dwc, 0xc40c),
++	    su_rd(su_dwc, 0xc708));
++	(void)pandora_log_sync();
 +	su_wr(su_dwc, 0xc704, dctl | (1u << 31));
 +	for (n = 0; n < 10; n++) {
 +		delay(20000);
