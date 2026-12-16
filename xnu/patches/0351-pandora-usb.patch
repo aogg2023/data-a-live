@@ -6297,7 +6297,7 @@ new file mode 100644
 index 0000000000000000000000000000000000000000..0000000000000000000000000000000000000000
 --- /dev/null
 +++ b/bsd/dev/songyuan_usb_hw.c
-@@ -0,0 +1,2134 @@
+@@ -0,0 +1,2264 @@
 +/*
 + * songyuan USB hardware bring-up for boot-arg usb=1.
 + * Register values are this phone's Android contract (USB_PLAN.md section 2).
@@ -6461,6 +6461,21 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +static unsigned su_rearm_n;
 +static unsigned su_in_len;
 +static unsigned su_nr_log;
++static unsigned su_status_in_active;
++static unsigned su_addr_pending;
++static unsigned su_pending_addr;
++static unsigned su_addr_done;
++/*
++ * su_ctrl 5 waits for the no-data Status IN. su_ctrl 6 is that Status IN
++ * after STARTTRANSFER, so its XferComplete is not the descriptor DATA IN.
++ * DCFG.DEVADDR is bits 9:3, Dwc3Regs.h DWC3_DCFG_DEVADDR / _MASK.
++ * No-data status TRBCTL is Control-Status-2 (3). Three-stage status stays 4.
++ */
++#define SU_CTRL_STATUS_IN_PENDING	5u
++#define SU_CTRL_STATUS_IN		6u
++#define SU_DCFG				0xc700u
++#define SU_DCFG_DEVADDR(addr)		((uint32_t)(addr) << 3)
++#define SU_DCFG_DEVADDR_MASK		SU_DCFG_DEVADDR(0x7fu)
 +static vm_offset_t su_pt, su_cb;
 +static vm_offset_t su_rsc, su_db;
 +
@@ -8001,6 +8016,49 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +	return ret;
 +}
 +
++/*
++ * SET_ADDRESS has no data stage. Status is a zero-length IN on physical
++ * endpoint 1. TRBCTL is Control-Status-2, not the Status-3 used by the
++ * GET_DESCRIPTOR Status OUT and not the Control-Data type of the 18-byte IN.
++ */
++static int
++su_ep0_arm_status_in(void)
++{
++	volatile uint32_t *t = (volatile uint32_t *)(su_trb + 384u);
++	uint64_t data = su_trb_pa + 448u;
++	uint64_t trb = su_trb_pa + 384u;
++	int ret;
++
++	if ((data >> 32) == 0 || trb + 16u > su_trb_pa + 0x1000ull) {
++		printf("SONGYUAN DWC3: SET_ADDRESS status_in reject data=%08x%08x "
++		    "trb=%08x%08x\n",
++		    (uint32_t)(data >> 32), (uint32_t)data,
++		    (uint32_t)(trb >> 32), (uint32_t)trb);
++		(void)pandora_log_sync();
++		return -1;
++	}
++	t[0] = (uint32_t)data;
++	t[1] = (uint32_t)(data >> 32);
++	t[2] = 0;
++	t[3] = (3u << 4) | 1u | 2u | (1u << 10) | (1u << 11);
++	__asm__ volatile("dsb sy" ::: "memory");
++	flush_dcache64(trb, 64, 1);
++	su_log_trb("EP0_STATUS_IN_TRB before", 384u);
++	ret = su_ep_cmd(1u, 6u, (uint32_t)(trb >> 32), (uint32_t)trb, 0);
++	flush_dcache64(trb, 64, 1);
++	__asm__ volatile("dsb sy" ::: "memory");
++	su_log_trb("EP0_STATUS_IN_TRB after", 384u);
++	printf("SONGYUAN DWC3: SET_ADDRESS status_in start ret=%d par0=%08x "
++	    "par1=%08x len=0 trbctl=3 wValue=%u\n",
++	    ret, (uint32_t)(trb >> 32), (uint32_t)trb, su_pending_addr);
++	(void)pandora_log_sync();
++	if (ret == 0) {
++		su_status_in_active = 1;
++		su_ctrl = SU_CTRL_STATUS_IN;
++	}
++	return ret;
++}
++
 +static void
 +su_ep0_rearm(const char *why)
 +{
@@ -8008,6 +8066,8 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +
 +	su_in_active = 0;
 +	su_status_active = 0;
++	su_status_in_active = 0;
++	su_addr_pending = 0;
 +	su_in_len = 0;
 +	su_ctrl = 0;
 +	ret = su_ep0_arm_setup();
@@ -8026,13 +8086,16 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +	su_ep0_active = 0;
 +	su_in_active = 0;
 +	su_status_active = 0;
++	su_status_in_active = 0;
++	su_addr_pending = 0;
++	su_pending_addr = 0;
 +	su_in_len = 0;
 +	su_ctrl = 0;
 +	su_wr(su_dwc, 0xc720, 3u);
 +	pena = su_rd(su_dwc, 0xc720);
-+	dcfg = su_rd(su_dwc, 0xc700);
-+	su_wr(su_dwc, 0xc700, dcfg & ~(0x7fu << 3));
-+	dcfg = su_rd(su_dwc, 0xc700);
++	dcfg = su_rd(su_dwc, SU_DCFG);
++	su_wr(su_dwc, SU_DCFG, dcfg & ~SU_DCFG_DEVADDR_MASK);
++	dcfg = su_rd(su_dwc, SU_DCFG);
 +	printf("SONGYUAN DWC3: USBRST dalepena=%08x dcfg=%08x\n", pena, dcfg);
 +	(void)pandora_log_sync();
 +}
@@ -8083,7 +8146,29 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +	su_setup_seen++;
 +	su_in_active = 0;
 +	su_status_active = 0;
++	su_status_in_active = 0;
++	su_addr_pending = 0;
 +	su_in_len = 0;
++	if (!match && bm == 0x00u && req == 0x05u) {
++		uint32_t dcfg = su_rd(su_dwc, SU_DCFG);
++
++		if (index != 0u || length != 0u || value > 127u) {
++			printf("SONGYUAN DWC3: SET_ADDRESS reject bm=%02x value=%04x "
++			    "index=%04x length=%u dcfg=%08x\n",
++			    bm, value, index, length, dcfg);
++			(void)pandora_log_sync();
++			su_ctrl = 0;
++			return;
++		}
++		su_pending_addr = value;
++		su_addr_pending = 1;
++		su_ctrl = SU_CTRL_STATUS_IN_PENDING;
++		printf("SONGYUAN DWC3: SET_ADDRESS save wValue=%u dcfg=%08x "
++		    "devaddr=%u\n",
++		    value, dcfg, (dcfg & SU_DCFG_DEVADDR_MASK) >> 3);
++		(void)pandora_log_sync();
++		return;
++	}
 +	if (!match) {
 +		su_ctrl = 0;
 +		return;
@@ -8095,7 +8180,8 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +static void
 +su_on_complete(unsigned ep, unsigned status, uint32_t event)
 +{
-+	uint32_t off = ep == 1u ? 128u : (su_ctrl == 4u ? 256u : 0u);
++	uint32_t off = ep == 1u ? (su_ctrl == SU_CTRL_STATUS_IN ? 384u : 128u) :
++	    (su_ctrl == 4u ? 256u : 0u);
 +	volatile uint32_t *t;
 +	uint32_t size, ctrl;
 +	unsigned trbsts, remain;
@@ -8123,6 +8209,39 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +		    (status & 1u) == 0) {
 +			su_ctrl = 3;
 +		}
++		return;
++	}
++	if (ep == 1u && su_ctrl == SU_CTRL_STATUS_IN && su_status_in_active &&
++	    su_addr_pending) {
++		uint32_t before, after;
++
++		su_status_in_active = 0;
++		printf("SONGYUAN DWC3: SET_ADDRESS status_in done event=%08x "
++		    "hwo=%u trbsts=%u size=%08x ctrl=%08x status=%u wValue=%u\n",
++		    event, ctrl & 1u, trbsts, size, ctrl, status, su_pending_addr);
++		(void)pandora_log_sync();
++		if ((ctrl & 1u) != 0 || trbsts != 0u || (status & 1u) != 0) {
++			printf("SONGYUAN DWC3: SET_ADDRESS status_in fail wValue=%u\n",
++			    su_pending_addr);
++			(void)pandora_log_sync();
++			return;
++		}
++		before = su_rd(su_dwc, SU_DCFG);
++		su_wr(su_dwc, SU_DCFG,
++		    (before & ~SU_DCFG_DEVADDR_MASK) |
++		    SU_DCFG_DEVADDR(su_pending_addr));
++		after = su_rd(su_dwc, SU_DCFG);
++		printf("SONGYUAN DWC3: SET_ADDRESS apply wValue=%u "
++		    "dcfg_before=%08x dcfg_after=%08x devaddr=%u\n",
++		    su_pending_addr, before, after,
++		    (after & SU_DCFG_DEVADDR_MASK) >> 3);
++		(void)pandora_log_sync();
++		if (((after & SU_DCFG_DEVADDR_MASK) >> 3) ==
++		    (su_pending_addr & 0x7fu)) {
++			su_addr_done++;
++		}
++		su_addr_pending = 0;
++		su_ep0_rearm("setaddr");
 +		return;
 +	}
 +	if (ep == 0u && su_ctrl == 4u && su_status_active) {
@@ -8166,7 +8285,9 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +{
 +	if (ep == 1u) {
 +		if (su_nr_log < 8u ||
-+		    (status == 1u && su_ctrl == 1u && !su_in_active)) {
++		    (status == 1u && su_ctrl == 1u && !su_in_active) ||
++		    (status == 2u && su_ctrl == SU_CTRL_STATUS_IN_PENDING &&
++		    !su_status_in_active)) {
 +			printf("SONGYUAN DWC3: EP0_IN_NOT_READY ep=%u event=%08x status=%u ctrl=%u\n",
 +			    ep, event, status, su_ctrl);
 +			(void)pandora_log_sync();
@@ -8174,6 +8295,10 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +		}
 +		if (status == 1u && su_ctrl == 1u && !su_in_active) {
 +			(void)songyuan_ep0_send_device_descriptor();
++		} else if (status == 2u &&
++		    su_ctrl == SU_CTRL_STATUS_IN_PENDING &&
++		    !su_status_in_active) {
++			(void)su_ep0_arm_status_in();
 +		}
 +		return;
 +	}
@@ -8265,6 +8390,10 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +	su_ctrl = 0;
 +	su_in_active = 0;
 +	su_status_active = 0;
++	su_status_in_active = 0;
++	su_addr_pending = 0;
++	su_pending_addr = 0;
++	su_addr_done = 0;
 +	su_status_done = 0;
 +	su_rearm_n = 0;
 +	su_in_len = 0;
@@ -8304,9 +8433,10 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +		}
 +		delay(1000);
 +	}
-+	printf("SONGYUAN DWC3: POLL events=%u setup=%u status=%u rearm=%u off=%03x "
-+	    "cnt=%08x dctl=%08x dsts=%08x\n",
-+	    su_evt_n, su_setup_seen, su_status_done, su_rearm_n, su_ev_off,
++	printf("SONGYUAN DWC3: POLL events=%u setup=%u status=%u rearm=%u addr=%u "
++	    "off=%03x cnt=%08x dctl=%08x dsts=%08x\n",
++	    su_evt_n, su_setup_seen, su_status_done, su_rearm_n, su_addr_done,
++	    su_ev_off,
 +	    su_rd(su_dwc, 0xc40c), su_rd(su_dwc, 0xc704), su_rd(su_dwc, 0xc70c));
 +	(void)pandora_log_sync();
 +	return 0;
