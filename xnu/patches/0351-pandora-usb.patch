@@ -5952,7 +5952,7 @@ new file mode 100644
 index 0000000000000000000000000000000000000000..0000000000000000000000000000000000000000
 --- /dev/null
 +++ b/bsd/dev/pandora_usb.c
-@@ -0,0 +1,339 @@
+@@ -0,0 +1,309 @@
 +/*
 + * PANDORA USB. pandora_usb=2 (with qcom-usb-debug=1): the console log as a USB serial port (CDC
 + * ACM; Windows binds usbser, a COM port) through QcomXnuUsbDebug (bsd/dev/qcomusb, from
@@ -5986,7 +5986,6 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +#include <kern/sched_prim.h>
 +#include <machine/machine_routines.h>
 +#include <pexpert/pexpert.h>
-+#include <libkern/OSKextLib.h>
 +#include <vm/vm_kern.h>
 +#include <vm/pmap.h>
 +#include <kern/cpu_number.h>
@@ -6212,30 +6211,9 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +	thread_block(THREAD_CONTINUE_NULL);
 +}
 +
-+static int
-+pu_kext(const char *id)
-+{
-+	OSReturn rc = OSKextLoadKextWithIdentifier(id);
-+
-+	printf("SONGYUAN USB: kext %s %#x\n", id, rc);
-+	if (rc == kOSReturnSuccess || rc == kOSKextReturnStartStopError) {
-+		return 0;
-+	}
-+	return -1;
-+}
-+
 +static void
 +pu_hw_thread(void *arg, wait_result_t result)
 +{
-+	static const char * const ids[] = {
-+		"com.apple.driver.usb.AppleUSBCommon",
-+		"com.apple.driver.AppleEmbeddedUSB",
-+		"com.apple.iokit.IOUSBDeviceFamily",
-+		"com.apple.driver.AppleSynopsysOTGDevice",
-+		"com.apple.iokit.IOUSBHostFamily",
-+	};
-+	unsigned i;
-+
 +	(void)arg;
 +	(void)result;
 +	if (songyuan_usb_bringup() != 0) {
@@ -6243,22 +6221,14 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +	}
 +	/*
 +	 * Native DWC3 device-mode initialization. Uses the mapping and DMA
-+	 * context songyuan_usb_bringup() already established. Runs before the
-+	 * Apple kexts load, and this boot does not call songyuan_usb_publish().
++	 * context songyuan_usb_bringup() already established. The 16.7.16
++	 * Apple USB kexts are not loaded, and songyuan_usb_publish() is not called.
 +	 */
 +	if (songyuan_dwc3_device_init() != 0) {
 +		printf("SONGYUAN USB: native DWC3 device init failed\n");
 +		goto out;
 +	}
-+	for (i = 0; i < sizeof(ids) / sizeof(ids[0]); i++) {
-+		if (pu_kext(ids[i])) {
-+			printf("SONGYUAN USB: stage 12 fail: %s\n", ids[i]);
-+			songyuan_dwc3_owner_check("kext-fail");
-+			goto out;
-+		}
-+	}
-+	songyuan_dwc3_owner_check("after-kext");
-+	/* Do not call songyuan_usb_publish() in this mode. */
++	songyuan_dwc3_owner_check("device");
 +out:
 +	(void)thread_terminate(current_thread());
 +	thread_block(THREAD_CONTINUE_NULL);
@@ -6297,7 +6267,7 @@ new file mode 100644
 index 0000000000000000000000000000000000000000..0000000000000000000000000000000000000000
 --- /dev/null
 +++ b/bsd/dev/songyuan_usb_hw.c
-@@ -0,0 +1,2377 @@
+@@ -0,0 +1,2546 @@
 +/*
 + * songyuan USB hardware bring-up for boot-arg usb=1.
 + * Register values are this phone's Android contract (USB_PLAN.md section 2).
@@ -6448,9 +6418,13 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +
 +static vm_offset_t su_gcc, su_dwc, su_hs, su_qmp_va;
 +static vm_offset_t su_ev;
++static vm_offset_t su_ev_uc;
 +static vm_offset_t su_trb;
++static vm_offset_t su_trb_uc;
 +static uint64_t su_trb_pa;
 +static uint32_t su_ev_off;
++static uint32_t su_ev_last;
++static unsigned su_drain_took;
 +static unsigned su_evt_n;
 +static unsigned su_setup_seen;
 +static unsigned su_ep0_active;
@@ -7119,7 +7093,8 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +	/*
 +	 * Address is 0 and the size is already programmed. One page, physical
 +	 * address at or above 0x100000000, inside the 64 GiB identity map.
-+	 * GEVNTSIZ and DEVTEN stay as read.
++	 * GEVNTSIZ and DEVTEN stay as read here. INTMASK is cleared only after
++	 * nub->start returns, once this address is still in GEVNTADR.
 +	 */
 +	if (su_rd(su_dwc, 0xc400) == 0 && su_rd(su_dwc, 0xc404) == 0) {
 +		kern_return_t kr;
@@ -7481,6 +7456,51 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +	printf("SONGYUAN USB: EP0 path totals %s enter=%u return=%u\n",
 +	    when, su_ep0_enter_n, su_ep0_ret_n);
 +	(void)pandora_log_sync();
++}
++
++/*
++ * Clear GEVNTSIZ.INTMASK after native start has returned. The event buffer
++ * address must still be the page programmed above, and the low 16 bits must
++ * still be 0x1000. Does not write GEVNTCOUNT and does not drain events.
++ */
++int
++songyuan_usb_unmask_gevnt(void)
++{
++	uint32_t lo, hi, siz, cnt, wrote, after;
++	uint64_t pa;
++
++	if (!su_dwc || !su_ev) {
++		printf("SONGYUAN USB: gevnt unmask unavailable dwc=%d ev=%d\n",
++		    su_dwc ? 1 : 0, su_ev ? 1 : 0);
++		(void)pandora_log_sync();
++		return -1;
++	}
++	pa = su_pa(su_ev);
++	lo = su_rd(su_dwc, 0xc400);
++	hi = su_rd(su_dwc, 0xc404);
++	siz = su_rd(su_dwc, 0xc408);
++	cnt = su_rd(su_dwc, 0xc40c);
++	printf("SONGYUAN USB: gevnt before unmask adr %08x %08x pa %08x %08x "
++	    "siz %08x cnt %08x\n",
++	    lo, hi, (uint32_t)pa, (uint32_t)(pa >> 32), siz, cnt);
++	(void)pandora_log_sync();
++	if (lo != (uint32_t)pa || hi != (uint32_t)(pa >> 32) ||
++	    (siz & 0xffffu) != 0x1000u) {
++		printf("SONGYUAN USB: gevnt unmask held\n");
++		(void)pandora_log_sync();
++		return -1;
++	}
++	wrote = siz & ~(1u << 31);
++	su_wr(su_dwc, 0xc408, wrote);
++	after = su_rd(su_dwc, 0xc408);
++	cnt = su_rd(su_dwc, 0xc40c);
++	printf("SONGYUAN USB: GEVNTSIZ after unmask %08x cnt %08x\n",
++	    after, cnt);
++	(void)pandora_log_sync();
++	if (after != wrote) {
++		return -1;
++	}
++	return 0;
 +}
 +
 +void
@@ -7847,6 +7867,25 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +	if (lo != (uint32_t)pa || hi != (uint32_t)(pa >> 32) || siz != masked) {
 +		return -1;
 +	}
++	/*
++	 * kmem_alloc memory is cacheable and this kernel has no
++	 * invalidate-only primitive. flush_dcache64 above pushes the
++	 * zeroed lines out. Later DMA stores are read through a
++	 * write-combined alias so a dirty cache line cannot be cleaned
++	 * back over them.
++	 */
++	if (!su_ev_uc) {
++		su_ev_uc = ml_io_map_unmappable((vm_offset_t)pa, 0x1000,
++		    VM_WIMG_WCOMB);
++	}
++	if (!su_ev_uc) {
++		printf("SONGYUAN DWC3: GEVNT uc map fail\n");
++		(void)pandora_log_sync();
++		return -1;
++	}
++	printf("SONGYUAN DWC3: GEVNT uc pa=%08x %08x\n",
++	    (uint32_t)pa, (uint32_t)(pa >> 32));
++	(void)pandora_log_sync();
 +	return 0;
 +}
 +
@@ -8426,49 +8465,138 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +	}
 +}
 +
++/*
++ * EP0 OUT XferComplete while the armed TRB is Control-Setup.
++ * The 8 setup bytes are device-written at TRB+64. Read them through
++ * the write-combined alias. A cached load plus flush_dcache64 can
++ * clean a stale line back over the DMA store.
++ */
++static void
++su_on_setup(uint32_t event, unsigned status)
++{
++	volatile uint8_t *b;
++	uint32_t size, ctrl;
++	unsigned trbsts, trbctl, i;
++
++	if (!su_trb_uc) {
++		printf("SONGYUAN DWC3: EP0_OUT_SETUP no uc event=%08x\n", event);
++		(void)pandora_log_sync();
++		return;
++	}
++	__asm__ volatile("dsb sy" ::: "memory");
++	size = *(volatile uint32_t *)(su_trb_uc + 8u);
++	ctrl = *(volatile uint32_t *)(su_trb_uc + 12u);
++	trbsts = (size >> 28) & 15u;
++	trbctl = (ctrl >> 4) & 0x3fu;
++	b = (volatile uint8_t *)(su_trb_uc + 64u);
++	printf("SONGYUAN DWC3: EP0_OUT_SETUP event=%08x status=%u hwo=%u "
++	    "trbctl=%u trbsts=%u bytes",
++	    event, status, ctrl & 1u, trbctl, trbsts);
++	for (i = 0; i < 8u; i++) {
++		printf(" %02x", (unsigned)b[i]);
++	}
++	printf("\n");
++	(void)pandora_log_sync();
++	if ((ctrl & 1u) != 0u) {
++		return;
++	}
++	su_ep0_active = 0;
++	/*
++	 * Control-Setup is TRBCTL 2. TRBSTS 0 is a completed transfer.
++	 * Endpoint 0 and su_ctrl 0 are not enough.
++	 */
++	if (trbctl != 2u || trbsts != 0u) {
++		printf("SONGYUAN DWC3: EP0_OUT_SETUP hold trbctl=%u trbsts=%u\n",
++		    trbctl, trbsts);
++		(void)pandora_log_sync();
++		return;
++	}
++	su_decode_setup(b);
++}
++
++static void
++su_dispatch_event(uint32_t event)
++{
++	if (event & 1u) {
++		unsigned dev = (event >> 1) & 127u;
++		unsigned type = (event >> 8) & 15u;
++
++		if (dev == 0u && type == 1u) {
++			su_on_reset();
++		} else if (dev == 0u && type == 2u) {
++			su_on_connect();
++		} else if (su_evt_n < 32u) {
++			printf("SONGYUAN DWC3: DEV event=%08x type=%u info=%u\n",
++			    event, type, (event >> 16) & 0x1ffu);
++			(void)pandora_log_sync();
++		}
++		return;
++	}
++	{
++		unsigned ep = (event >> 1) & 31u;
++		unsigned type = (event >> 6) & 15u;
++		unsigned status = (event >> 12) & 15u;
++
++		if (type == 1u && ep == 0u && su_ctrl == 0u) {
++			su_on_setup(event, status);
++			return;
++		}
++		if (type == 1u && ep == 0u && su_evt_n < 32u) {
++			printf("SONGYUAN DWC3: EP0_OUT_XFER event=%08x status=%u "
++			    "ctrl=%u\n",
++			    event, status, su_ctrl);
++			(void)pandora_log_sync();
++		}
++		if (type == 1u && ep < 2u) {
++			su_on_complete(ep, status, event);
++			return;
++		}
++		if (type == 3u && ep < 2u) {
++			su_on_not_ready(ep, status, event);
++			return;
++		}
++		if (su_evt_n < 32u) {
++			printf("SONGYUAN DWC3: EVT other event=%08x ep=%u type=%u "
++			    "status=%u\n",
++			    event, ep, type, status);
++			(void)pandora_log_sync();
++		}
++	}
++}
++
 +static int
 +su_drain_events(void)
 +{
-+	uint32_t count = su_rd(su_dwc, 0xc40c) & 0xfffcu;
 +	unsigned n = 0;
 +
-+	if (count > 0x1000u) {
-+		printf("SONGYUAN DWC3: EVT overflow count=%08x\n", count);
++	su_drain_took = 0;
++	if (!su_ev_uc) {
++		printf("SONGYUAN DWC3: EVT no uc\n");
 +		(void)pandora_log_sync();
 +		return -1;
 +	}
-+	while (count >= 4u && n < 16u) {
-+		uint64_t line = (su_pa(su_ev) + su_ev_off) & ~63ull;
-+		volatile uint8_t *p = (volatile uint8_t *)su_ev + su_ev_off;
++	for (;;) {
++		uint32_t count = su_rd(su_dwc, 0xc40c) & 0xfffcu;
 +		uint32_t event;
-+		uint32_t off = su_ev_off;
++		uint32_t off;
 +
-+		flush_dcache64(line, 64, 1);
-+		__asm__ volatile("dsb sy" ::: "memory");
-+		event = (uint32_t)p[0] | ((uint32_t)p[1] << 8) |
-+		    ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
-+		su_ev_off = (off + 4u) % 0x1000u;
-+		if (event & 1u) {
-+			if (((event >> 1) & 127u) == 0) {
-+				unsigned type = (event >> 8) & 15u;
-+
-+				if (type == 1u) {
-+					su_on_reset();
-+				} else if (type == 2u) {
-+					su_on_connect();
-+				}
-+			}
-+		} else {
-+			unsigned ep = (event >> 1) & 31u;
-+			unsigned type = (event >> 6) & 15u;
-+			unsigned status = (event >> 12) & 15u;
-+
-+			if (type == 1u && ep < 2u) {
-+				su_on_complete(ep, status, event);
-+			} else if (type == 3u && ep < 2u) {
-+				su_on_not_ready(ep, status, event);
-+			}
++		if (count < 4u) {
++			return 0;
 +		}
++		if (count > 0x1000u) {
++			printf("SONGYUAN DWC3: EVT overflow count=%08x\n", count);
++			(void)pandora_log_sync();
++			return -1;
++		}
++		if (n >= 64u) {
++			return 0;
++		}
++		off = su_ev_off;
++		__asm__ volatile("dsb sy" ::: "memory");
++		event = *(volatile uint32_t *)(su_ev_uc + off);
++		su_ev_last = event;
++		su_dispatch_event(event);
++		su_ev_off = (off + 4u) & 0xfffu;
 +		su_wr(su_dwc, 0xc40c, 4u);
 +		count = su_rd(su_dwc, 0xc40c) & 0xfffcu;
 +		if (su_evt_n < 32u) {
@@ -8480,9 +8608,9 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +			(void)pandora_log_sync();
 +		}
 +		su_evt_n++;
++		su_drain_took++;
 +		n++;
 +	}
-+	return 0;
 +}
 +
 +static int
@@ -8495,7 +8623,18 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +		return -1;
 +	}
 +	bzero((void *)su_trb, 0x1000);
++	flush_dcache64(su_trb_pa, 0x1000, 1);
++	if (!su_trb_uc) {
++		su_trb_uc = ml_io_map_unmappable((vm_offset_t)su_trb_pa, 0x1000,
++		    VM_WIMG_WCOMB);
++	}
++	if (!su_trb_uc) {
++		printf("SONGYUAN DWC3: TRB uc map fail\n");
++		(void)pandora_log_sync();
++		return -1;
++	}
 +	su_ev_off = 0;
++	su_ev_last = 0;
 +	su_evt_n = 0;
 +	su_setup_seen = 0;
 +	su_ep0_active = 0;
@@ -8540,17 +8679,17 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +	if (n == 50u) {
 +		return -1;
 +	}
-+	for (pass = 0; pass < 20000u; pass++) {
++	for (pass = 0; pass < 2000u; pass++) {
 +		if (su_drain_events()) {
 +			return -1;
 +		}
-+		delay(1000);
++		delay(10000);
 +	}
 +	printf("SONGYUAN DWC3: POLL events=%u setup=%u status=%u rearm=%u addr=%u "
-+	    "off=%03x cnt=%08x dctl=%08x dsts=%08x\n",
++	    "off=%03x cnt=%08x last=%08x dctl=%08x dsts=%08x\n",
 +	    su_evt_n, su_setup_seen, su_status_done, su_rearm_n, su_addr_done,
-+	    su_ev_off,
-+	    su_rd(su_dwc, 0xc40c), su_rd(su_dwc, 0xc704), su_rd(su_dwc, 0xc70c));
++	    su_ev_off, su_rd(su_dwc, 0xc40c), su_ev_last,
++	    su_rd(su_dwc, 0xc704), su_rd(su_dwc, 0xc70c));
 +	(void)pandora_log_sync();
 +	return 0;
 +}
@@ -8680,7 +8819,7 @@ new file mode 100644
 index 0000000000000000000000000000000000000000..0000000000000000000000000000000000000000
 --- /dev/null
 +++ b/iokit/Kernel/arm/SongyuanUsbNub.cpp
-@@ -0,0 +1,978 @@
+@@ -0,0 +1,980 @@
 +/*
 + * Publish Apple's AppleNubSynopsysOTGDevice (20H392) on this phone's DWC3.
 + *
@@ -8751,6 +8890,7 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +extern "C" bool pandora_log_sync(void);
 +extern "C" int songyuan_usb_publish(void);
 +extern "C" void songyuan_usb_event_probe(const char *);
++extern "C" int songyuan_usb_unmask_gevnt(void);
 +extern "C" void songyuan_usb_dma_probe(const char *, uint64_t, uint64_t, uint32_t);
 +extern "C" void songyuan_usb_ep0_path_hook(uint64_t);
 +extern "C" void songyuan_usb_ep0_path_totals(const char *);
@@ -9626,6 +9766,7 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +		OSSafeReleaseNULL(provider);
 +		return -1;
 +	}
++	songyuan_usb_unmask_gevnt();
 +	OSSafeReleaseNULL(phy);
 +	OSSafeReleaseNULL(arb);
 +	OSSafeReleaseNULL(arm);
