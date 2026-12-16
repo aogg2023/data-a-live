@@ -6297,7 +6297,7 @@ new file mode 100644
 index 0000000000000000000000000000000000000000..0000000000000000000000000000000000000000
 --- /dev/null
 +++ b/bsd/dev/songyuan_usb_hw.c
-@@ -0,0 +1,2264 @@
+@@ -0,0 +1,2271 @@
 +/*
 + * songyuan USB hardware bring-up for boot-arg usb=1.
 + * Register values are this phone's Android contract (USB_PLAN.md section 2).
@@ -8027,6 +8027,7 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +	volatile uint32_t *t = (volatile uint32_t *)(su_trb + 384u);
 +	uint64_t data = su_trb_pa + 448u;
 +	uint64_t trb = su_trb_pa + 384u;
++	uint32_t before, after;
 +	int ret;
 +
 +	if ((data >> 32) == 0 || trb + 16u > su_trb_pa + 0x1000ull) {
@@ -8036,6 +8037,24 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +		    (uint32_t)(trb >> 32), (uint32_t)trb);
 +		(void)pandora_log_sync();
 +		return -1;
++	}
++	/*
++	 * k_usb72: the status TRB's HWO was already clear when STARTTRANSFER
++	 * returned, and the host reset 514 ms later with no following SETUP.
++	 * Program DevAddr before that command. The status stage still leaves
++	 * at address 0; the controller latches this value for the next packet.
++	 */
++	before = su_rd(su_dwc, SU_DCFG);
++	su_wr(su_dwc, SU_DCFG,
++	    (before & ~SU_DCFG_DEVADDR_MASK) | SU_DCFG_DEVADDR(su_pending_addr));
++	after = su_rd(su_dwc, SU_DCFG);
++	printf("SONGYUAN DWC3: SET_ADDRESS apply wValue=%u dcfg_before=%08x "
++	    "dcfg_after=%08x devaddr=%u\n",
++	    su_pending_addr, before, after,
++	    (after & SU_DCFG_DEVADDR_MASK) >> 3);
++	(void)pandora_log_sync();
++	if (((after & SU_DCFG_DEVADDR_MASK) >> 3) == (su_pending_addr & 0x7fu)) {
++		su_addr_done++;
 +	}
 +	t[0] = (uint32_t)data;
 +	t[1] = (uint32_t)(data >> 32);
@@ -8213,32 +8232,20 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +	}
 +	if (ep == 1u && su_ctrl == SU_CTRL_STATUS_IN && su_status_in_active &&
 +	    su_addr_pending) {
-+		uint32_t before, after;
++		uint32_t dcfg = su_rd(su_dwc, SU_DCFG);
 +
 +		su_status_in_active = 0;
 +		printf("SONGYUAN DWC3: SET_ADDRESS status_in done event=%08x "
-+		    "hwo=%u trbsts=%u size=%08x ctrl=%08x status=%u wValue=%u\n",
-+		    event, ctrl & 1u, trbsts, size, ctrl, status, su_pending_addr);
++		    "hwo=%u trbsts=%u size=%08x ctrl=%08x status=%u wValue=%u "
++		    "dcfg=%08x devaddr=%u\n",
++		    event, ctrl & 1u, trbsts, size, ctrl, status, su_pending_addr,
++		    dcfg, (dcfg & SU_DCFG_DEVADDR_MASK) >> 3);
 +		(void)pandora_log_sync();
 +		if ((ctrl & 1u) != 0 || trbsts != 0u || (status & 1u) != 0) {
 +			printf("SONGYUAN DWC3: SET_ADDRESS status_in fail wValue=%u\n",
 +			    su_pending_addr);
 +			(void)pandora_log_sync();
 +			return;
-+		}
-+		before = su_rd(su_dwc, SU_DCFG);
-+		su_wr(su_dwc, SU_DCFG,
-+		    (before & ~SU_DCFG_DEVADDR_MASK) |
-+		    SU_DCFG_DEVADDR(su_pending_addr));
-+		after = su_rd(su_dwc, SU_DCFG);
-+		printf("SONGYUAN DWC3: SET_ADDRESS apply wValue=%u "
-+		    "dcfg_before=%08x dcfg_after=%08x devaddr=%u\n",
-+		    su_pending_addr, before, after,
-+		    (after & SU_DCFG_DEVADDR_MASK) >> 3);
-+		(void)pandora_log_sync();
-+		if (((after & SU_DCFG_DEVADDR_MASK) >> 3) ==
-+		    (su_pending_addr & 0x7fu)) {
-+			su_addr_done++;
 +		}
 +		su_addr_pending = 0;
 +		su_ep0_rearm("setaddr");
