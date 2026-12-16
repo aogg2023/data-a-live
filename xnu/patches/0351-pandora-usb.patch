@@ -9227,11 +9227,11 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +		printf("SONGYUAN DWC3: MUX_VERSION major=%u minor=%u\n",
 +		    su_be32(b + hdr), su_be32(b + hdr + 4));
 +		(void)pandora_log_sync();
-+		su_wbe32(ver, 2u);
++		su_wbe32(ver, 1u);
 +		su_wbe32(ver + 4, 0u);
 +		su_wbe32(ver + 8, 0u);
 +		su_mux_emit(0u, ver, 12u);
-+		su_mux_ver = 2;
++		su_mux_ver = 1;
 +		su_mux_tx_seq = 0;
 +		su_mux_rx_seq = 0;
 +		return;
