@@ -6267,7 +6267,7 @@ new file mode 100644
 index 0000000000000000000000000000000000000000..0000000000000000000000000000000000000000
 --- /dev/null
 +++ b/bsd/dev/songyuan_usb_hw.c
-@@ -0,0 +1,4093 @@
+@@ -0,0 +1,4096 @@
 +/*
 + * songyuan USB hardware bring-up for boot-arg usb=1.
 + * Register values are this phone's Android contract (USB_PLAN.md section 2).
@@ -8085,9 +8085,12 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 + * Index 3 adds AppleUSBEthernet after PTP and Mux. setClass(FF FD 01)
 + * runs three times at 0xfffffff005cfee60. Alternate 0 has no endpoints.
 + * Alternates 1 and 2 each get a bulk IN and a bulk OUT, max packet -1
-+ * (speed-table 0x200) and interval 0. The attribute argument is the
-+ * alternate number, so bmAttributes is 0x06 then 0x0a. Addresses
-+ * continue the per-configuration IN/OUT cursor used by PTP and Mux.
++ * (speed-table 0x200) and interval 0. The createPipe attribute argument
++ * is the alternate number and the descriptor writer ORs it into
++ * bmAttributes, which produced 0x06 and 0x0a. Those high bits are
++ * reserved on a bulk endpoint, so the four bytes are 0x02. The endpoint
++ * type passed to the controller stays 2. Addresses continue the
++ * per-configuration IN/OUT cursor used by PTP and Mux.
 + */
 +static const uint8_t su_cfg_ptp[] = {
 +	9, 2, 0x27, 0, 1, 1, 4, 0xc0, 0xfa,
@@ -8136,11 +8139,11 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +	7, 5, 0x85, 0x02, 0x00, 0x02, 0,
 +	9, 4, 2, 0, 0, 0xff, 0xfd, 0x01, 0,
 +	9, 4, 2, 1, 2, 0xff, 0xfd, 0x01, 0,
-+	7, 5, 0x87, 0x06, 0x00, 0x02, 0,
-+	7, 5, 0x06, 0x06, 0x00, 0x02, 0,
++	7, 5, 0x87, 0x02, 0x00, 0x02, 0,
++	7, 5, 0x06, 0x02, 0x00, 0x02, 0,
 +	9, 4, 2, 2, 2, 0xff, 0xfd, 0x01, 0,
-+	7, 5, 0x89, 0x0a, 0x00, 0x02, 0,
-+	7, 5, 0x08, 0x0a, 0x00, 0x02, 0
++	7, 5, 0x89, 0x02, 0x00, 0x02, 0,
++	7, 5, 0x08, 0x02, 0x00, 0x02, 0
 +};
 +static const uint8_t su_hid_report[] = {
 +	0x06, 0x00, 0xff, 0x09, 0x01, 0xa1, 0x01, 0x75, 0x08, 0x26, 0x80, 0x00,
