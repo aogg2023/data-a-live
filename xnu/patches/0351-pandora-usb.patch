@@ -6267,7 +6267,7 @@ new file mode 100644
 index 0000000000000000000000000000000000000000..0000000000000000000000000000000000000000
 --- /dev/null
 +++ b/bsd/dev/songyuan_usb_hw.c
-@@ -0,0 +1,3890 @@
+@@ -0,0 +1,3902 @@
 +/*
 + * songyuan USB hardware bring-up for boot-arg usb=1.
 + * Register values are this phone's Android contract (USB_PLAN.md section 2).
@@ -9574,6 +9574,18 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +		su_feature_pending = 3u;
 +		su_cfg_pending = 0;
 +		printf("SONGYUAN DWC3: SET_INTERFACE index=%u alt=0\n", index);
++		(void)pandora_log_sync();
++		return;
++	}
++	if (!match && bm == 0xc0u && req == 0x45u && value == 0u &&
++	    index == 0u && length == 1u) {
++		su_reply[0] = 0x05u;
++		su_in_src = su_reply;
++		su_in_total = 1u;
++		su_in_len = 1u;
++		su_cfg = 1;
++		su_ctrl = 1;
++		printf("SONGYUAN DWC3: APPLE_MODE byte=05\n");
 +		(void)pandora_log_sync();
 +		return;
 +	}
