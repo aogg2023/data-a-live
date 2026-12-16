@@ -6267,7 +6267,7 @@ new file mode 100644
 index 0000000000000000000000000000000000000000..0000000000000000000000000000000000000000
 --- /dev/null
 +++ b/bsd/dev/songyuan_usb_hw.c
-@@ -0,0 +1,4079 @@
+@@ -0,0 +1,4223 @@
 +/*
 + * songyuan USB hardware bring-up for boot-arg usb=1.
 + * Register values are this phone's Android contract (USB_PLAN.md section 2).
@@ -8932,6 +8932,10 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +static uint16_t su_mux_rx_seq;
 +static struct socket *su_mux_so;
 +static int su_mux_tcp;
++static uint8_t su_mux_hold[4096];
++static unsigned su_mux_hold_n;
++static unsigned su_mux_retry;
++static unsigned su_mux_wait_n;
 +static uint16_t su_mux_sport;
 +static uint16_t su_mux_dport;
 +static uint32_t su_mux_our;
@@ -8975,6 +8979,9 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +	}
 +	su_mux_tcp = 0;
 +	su_mux_acc_n = 0;
++	su_mux_hold_n = 0;
++	su_mux_retry = 0;
++	su_mux_wait_n = 0;
 +	su_mux_ver = 0;
 +}
 +
@@ -9037,7 +9044,7 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +}
 +
 +static int
-+su_mux_connect(uint16_t port)
++su_mux_connect(uint16_t port, int report)
 +{
 +	struct sockaddr_in sin;
 +	int error;
@@ -9060,9 +9067,109 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +	sin.sin_port = htons(port);
 +	sin.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
 +	error = soconnect(su_mux_so, (struct sockaddr *)&sin);
-+	printf("SONGYUAN DWC3: MUX_CONNECT port=%u ret=%d\n", port, error);
-+	(void)pandora_log_sync();
++	if (report) {
++		printf("SONGYUAN DWC3: MUX_CONNECT port=%u ret=%d\n", port, error);
++		(void)pandora_log_sync();
++	}
 +	return error;
++}
++
++static void
++su_mux_so_drop(void)
++{
++	if (su_mux_so != NULL) {
++		(void)soclose(su_mux_so);
++		su_mux_so = NULL;
++	}
++}
++
++static int
++su_mux_so_status(void)
++{
++	short st;
++	u_short soerr;
++
++	if (su_mux_so == NULL) {
++		return ECONNREFUSED;
++	}
++	socket_lock(su_mux_so, 1);
++	st = su_mux_so->so_state;
++	soerr = su_mux_so->so_error;
++	if (soerr != 0) {
++		su_mux_so->so_error = 0;
++	}
++	socket_unlock(su_mux_so, 1);
++	if (soerr != 0) {
++		return (int)soerr;
++	}
++	if ((st & SS_ISCONNECTED) != 0) {
++		return 0;
++	}
++	if ((st & SS_ISCONNECTING) != 0) {
++		return EINPROGRESS;
++	}
++	return ECONNREFUSED;
++}
++
++static int
++su_mux_flush(void)
++{
++	uio_t u;
++	int flags;
++	int error;
++
++	if (su_mux_hold_n == 0u || su_mux_so == NULL) {
++		return 0;
++	}
++	u = uio_create(1, 0, UIO_SYSSPACE, UIO_WRITE);
++	if (u == NULL) {
++		return ENOMEM;
++	}
++	(void)uio_addiov(u, (user_addr_t)(uintptr_t)su_mux_hold, su_mux_hold_n);
++	flags = MSG_DONTWAIT;
++	error = sosend(su_mux_so, NULL, u, NULL, NULL, flags);
++	uio_free(u);
++	printf("SONGYUAN DWC3: MUX_TO_LOCK bytes=%u ret=%d\n", su_mux_hold_n, error);
++	(void)pandora_log_sync();
++	if (error == 0) {
++		su_mux_hold_n = 0;
++	}
++	return error;
++}
++
++static void
++su_mux_note_wait(int st)
++{
++	su_mux_wait_n++;
++	if (su_mux_wait_n == 1u || (su_mux_wait_n % 10u) == 0u) {
++		printf("SONGYUAN DWC3: MUX_WAIT %d n=%u\n", st, su_mux_wait_n);
++		(void)pandora_log_sync();
++	}
++}
++
++static int
++su_mux_arm_local(int report)
++{
++	int error;
++	int st;
++
++	error = su_mux_connect(su_mux_dport, report);
++	if (su_mux_so == NULL) {
++		su_mux_tcp = 1;
++		return error != 0 ? error : ENOMEM;
++	}
++	st = su_mux_so_status();
++	if (error == EINPROGRESS || st == EINPROGRESS) {
++		su_mux_tcp = 1;
++		return EINPROGRESS;
++	}
++	if (error == 0 && st == 0) {
++		su_mux_tcp = 2;
++		return 0;
++	}
++	su_mux_so_drop();
++	su_mux_tcp = 1;
++	return st != 0 ? st : error;
 +}
 +
 +static void
@@ -9074,31 +9181,51 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +	int flags;
 +	int error;
 +	user_ssize_t got;
-+	short st;
-+	u_short soerr;
++	int st;
 +
-+	if (su_mux_tcp == 1 && su_mux_so != NULL) {
-+		socket_lock(su_mux_so, 1);
-+		st = su_mux_so->so_state;
-+		soerr = su_mux_so->so_error;
-+		socket_unlock(su_mux_so, 1);
-+		if (soerr != 0) {
-+			printf("SONGYUAN DWC3: MUX_CONNECT_FAIL %u\n", soerr);
++	if (su_mux_tcp == 1) {
++		if (su_mux_so == NULL) {
++			if (++su_mux_retry < 10u) {
++				return;
++			}
++			su_mux_retry = 0;
++			st = su_mux_arm_local(0);
++			if (st == 0) {
++				printf("SONGYUAN DWC3: MUX_UP port=%u\n", su_mux_dport);
++				(void)pandora_log_sync();
++			} else if (st != EINPROGRESS) {
++				su_mux_note_wait(st);
++				return;
++			}
++		}
++		if (su_mux_tcp == 1 && su_mux_so != NULL) {
++			st = su_mux_so_status();
++			if (st == EINPROGRESS) {
++				return;
++			}
++			if (st != 0) {
++				su_mux_note_wait(st);
++				su_mux_so_drop();
++				return;
++			}
++			su_mux_tcp = 2;
++			printf("SONGYUAN DWC3: MUX_UP port=%u\n", su_mux_dport);
 +			(void)pandora_log_sync();
++		}
++	}
++	if (su_mux_tcp != 2 || su_mux_so == NULL) {
++		return;
++	}
++	if (su_mux_hold_n != 0u) {
++		error = su_mux_flush();
++		if (error == EAGAIN || error == EWOULDBLOCK) {
++			return;
++		}
++		if (error != 0) {
 +			su_mux_tcp_send(TH_RST, NULL, 0);
 +			su_mux_close();
 +			return;
 +		}
-+		if ((st & SS_ISCONNECTED) != 0) {
-+			su_mux_tcp = 2;
-+			su_mux_tcp_send((uint8_t)(TH_SYN | TH_ACK), NULL, 0);
-+			printf("SONGYUAN DWC3: MUX_SYNACK port=%u\n", su_mux_dport);
-+			(void)pandora_log_sync();
-+		}
-+		return;
-+	}
-+	if (su_mux_tcp != 2 || su_mux_so == NULL) {
-+		return;
 +	}
 +	in = su_pipe_find(0x85u);
 +	if (in == NULL || in->armed) {
@@ -9155,42 +9282,59 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +	}
 +	if ((flags & TH_SYN) != 0u) {
 +		if (su_mux_tcp != 0) {
-+			su_mux_tcp_send(TH_RST, NULL, 0);
 +			return;
 +		}
 +		su_mux_sport = sport;
 +		su_mux_dport = dport;
 +		su_mux_their = seq + 1u;
 +		su_mux_our = 0;
-+		error = su_mux_connect(dport);
++		su_mux_tcp = 1;
++		su_mux_tcp_send((uint8_t)(TH_SYN | TH_ACK), NULL, 0);
++		error = su_mux_arm_local(1);
 +		if (error == 0) {
-+			su_mux_tcp = 2;
-+			su_mux_tcp_send((uint8_t)(TH_SYN | TH_ACK), NULL, 0);
-+		} else if (error == EINPROGRESS) {
-+			su_mux_tcp = 1;
-+		} else {
-+			su_mux_tcp_send(TH_RST, NULL, 0);
-+			su_mux_close();
++			printf("SONGYUAN DWC3: MUX_UP port=%u\n", su_mux_dport);
++			(void)pandora_log_sync();
++			(void)su_mux_flush();
++		} else if (error != EINPROGRESS) {
++			su_mux_note_wait(error);
 +		}
 +		return;
 +	}
-+	if (su_mux_tcp != 2 || su_mux_so == NULL) {
++	if (su_mux_tcp == 0) {
 +		return;
 +	}
 +	if (n > 20u && seq == su_mux_their) {
-+		uio_t u = uio_create(1, 0, UIO_SYSSPACE, UIO_WRITE);
-+		int flags = MSG_DONTWAIT;
 +		unsigned pay = n - 20u;
 +
-+		if (u != NULL) {
-+			(void)uio_addiov(u, (user_addr_t)(uintptr_t)(tcp + 20), pay);
-+			error = sosend(su_mux_so, NULL, u, NULL, NULL, flags);
-+			uio_free(u);
-+			printf("SONGYUAN DWC3: MUX_TO_LOCK bytes=%u ret=%d\n", pay, error);
-+			(void)pandora_log_sync();
-+			if (error == 0) {
-+				su_mux_their += pay;
++		if (su_mux_tcp == 2 && su_mux_so != NULL && su_mux_hold_n == 0u) {
++			uio_t u = uio_create(1, 0, UIO_SYSSPACE, UIO_WRITE);
++			int flags = MSG_DONTWAIT;
++
++			if (u != NULL) {
++				(void)uio_addiov(u, (user_addr_t)(uintptr_t)(tcp + 20), pay);
++				error = sosend(su_mux_so, NULL, u, NULL, NULL, flags);
++				uio_free(u);
++				printf("SONGYUAN DWC3: MUX_TO_LOCK bytes=%u ret=%d\n",
++				    pay, error);
++				(void)pandora_log_sync();
++				if (error == 0) {
++					su_mux_their += pay;
++				}
 +			}
++		} else if (su_mux_hold_n + pay <= sizeof(su_mux_hold)) {
++			unsigned i;
++
++			for (i = 0; i < pay; i++) {
++				su_mux_hold[su_mux_hold_n + i] = tcp[20u + i];
++			}
++			su_mux_hold_n += pay;
++			su_mux_their += pay;
++			printf("SONGYUAN DWC3: MUX_HOLD bytes=%u\n", su_mux_hold_n);
++			(void)pandora_log_sync();
++		} else {
++			printf("SONGYUAN DWC3: MUX_HOLD_FULL %u\n", pay);
++			(void)pandora_log_sync();
++			return;
 +		}
 +	}
 +	su_mux_tcp_send(TH_ACK, NULL, 0);
