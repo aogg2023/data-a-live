@@ -6267,7 +6267,7 @@ new file mode 100644
 index 0000000000000000000000000000000000000000..0000000000000000000000000000000000000000
 --- /dev/null
 +++ b/bsd/dev/songyuan_usb_hw.c
-@@ -0,0 +1,2546 @@
+@@ -0,0 +1,3890 @@
 +/*
 + * songyuan USB hardware bring-up for boot-arg usb=1.
 + * Register values are this phone's Android contract (USB_PLAN.md section 2).
@@ -6289,6 +6289,13 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +#else
 +#include <sys/param.h>
 +#include <sys/systm.h>
++#include <sys/errno.h>
++#include <sys/vnode.h>
++#include <sys/uio_internal.h>
++#include <sys/socket.h>
++#include <sys/socketvar.h>
++#include <netinet/in.h>
++#include <netinet/tcp.h>
 +#include <kern/clock.h>
 +#include <pexpert/pexpert.h>
 +#include <vm/vm_kern.h>
@@ -6440,6 +6447,20 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +static unsigned su_pending_addr;
 +static unsigned su_addr_done;
 +static unsigned su_cfg;
++static unsigned su_active_config;
++static unsigned su_cfg_pending;
++static unsigned su_cfg_value_pending;
++static unsigned su_feature_pending;
++static unsigned su_remote_wakeup;
++static unsigned su_halt_mask;
++static unsigned su_feature_bm;
++static unsigned su_feature_index;
++static unsigned su_eps_live;
++static const uint8_t *su_in_src;
++static unsigned su_in_total;
++static unsigned su_host_len;
++static unsigned su_zlp;
++static uint8_t su_reply[2];
 +/*
 + * su_ctrl 5 waits for the no-data Status IN. su_ctrl 6 is that Status IN
 + * after STARTTRANSFER, so its XferComplete is not the descriptor DATA IN.
@@ -7767,6 +7788,7 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 + * RUN_STOP, STARTTRANSFER, or any command for endpoints 3, 4, or 5.
 + * DEVTEN stays 0 and GEVNTSIZ bit 31 stays set: no event source is enabled
 + * until a consumer exists. GEVNTCOUNT is not written.
++ * Non-EP0 DEPCMD runs only after SET_CONFIGURATION.
 + * Bit positions match qcomusb/usb/Dwc3Regs.h.
 + */
 +static int
@@ -7781,7 +7803,7 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +	su_wr(su_dwc, base + 0x8u, p0);
 +	su_wr(su_dwc, base + 0x4u, p1);
 +	su_wr(su_dwc, base, p2);
-+	wrote = (cmd & 15u) | (1u << 10);
++	wrote = cmd | (1u << 10);
 +	su_wr(su_dwc, base + 0xcu, wrote);
 +	for (n = 0; n < 10000u; n++) {
 +		after = su_rd(su_dwc, base + 0xcu);
@@ -7962,7 +7984,7 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +
 +/*
 + * 18-byte device descriptor for the nub description in SongyuanUsbNub.cpp:
-+ * vendor 0x05ac, product 0x12a8, one configuration, class and strings absent.
++ * vendor 0x05ac, product 0x12a8, four configurations, class and strings absent.
 + * bMaxPacketSize0 is 64, the EP0 size su_ep0_config already programmed.
 + * bcdUSB 0x0200 is the high-speed link (DCFG speed 0, CONNECTSPD 0).
 + * bcdDevice is 0 because that description has no version key.
@@ -7972,7 +7994,7 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +{
 +	static const uint8_t desc[18] = {
 +		18, 1, 0x00, 0x02, 0, 0, 0, 64,
-+		0xac, 0x05, 0xa8, 0x12, 0x00, 0x00, 0, 0, 0, 1
++		0xac, 0x05, 0xa8, 0x12, 0x00, 0x00, 0, 0, 0, 4
 +	};
 +	volatile uint8_t *dst = (volatile uint8_t *)su_trb + 192u;
 +	volatile uint32_t *t = (volatile uint32_t *)(su_trb + 128u);
@@ -8025,17 +8047,69 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +}
 +
 +/*
-+ * One configuration, one interface, no endpoints. wTotalLength is 18:
-+ * 9 bytes of configuration plus 9 bytes of interface. bNumInterfaces is 1
-+ * and bNumEndpoints is 0, so no endpoint descriptor follows.
++ * Four host-visible configurations, published order from stdMuxPTPEthValIDA.
++ * Index 0 is PTP only. Index 2 is PTP + AppleUSBMux. bConfigurationValue
++ * is the index plus 1. bmAttributes 0xC0 and MaxPower 0xFA are the defaults
++ * cf450c uses when the plist entry has no Attributes or MaxPower key and
++ * the link is high speed.
++ *
++ * Bulk wMaxPacketSize 0x0200 is speed-table row 2 at 0xfffffff004fa4558.
++ * Bulk bInterval is 0 because pipe init clears +0x24 for type 2.
++ * Interrupt wMaxPacketSize 0x0040 is the type-3 max-packet -1 cap at
++ * 0xfffffff005ce7828. Interrupt bInterval 0x0A is the PTP createPipe
++ * fourth argument, returned unchanged by getInterval for this speed.
++ * Mux class FF FE 02 is the immediate at 0xfffffff006aaa4f0.
++ * PTP class bytes are strb of the three getters at 0xfffffff005ce4720,
++ * 0xfffffff005ce4738 and 0xfffffff005ce4750. Each getter returns -1 when
++ * interface+0xa8 is empty, and strb stores 0xFF. This kernel has no
++ * setClass immediate that replaces those three bytes for PTP.
++ *
++ * Index 1 is the audio configuration and index 3 adds Ethernet. Those
++ * endpoint lists are not in the instructions read so far, so those
++ * interfaces are present with zero endpoints and class 0. PTP and Mux
++ * on index 3 keep the same addresses, because the address cursors
++ * restart at the start of each configuration.
 + */
++static const uint8_t su_cfg_ptp[] = {
++	9, 2, 0x27, 0, 1, 1, 1, 0xc0, 0xfa,
++	9, 4, 0, 0, 3, 0xff, 0xff, 0xff, 0,
++	7, 5, 0x02, 0x02, 0x00, 0x02, 0,
++	7, 5, 0x81, 0x02, 0x00, 0x02, 0,
++	7, 5, 0x83, 0x03, 0x40, 0x00, 0x0a
++};
++static const uint8_t su_cfg_audio[] = {
++	9, 2, 0x24, 0, 3, 2, 2, 0xc0, 0xfa,
++	9, 4, 0, 0, 0, 0, 0, 0, 0,
++	9, 4, 1, 0, 0, 0, 0, 0, 0,
++	9, 4, 2, 0, 0, 0, 0, 0, 0
++};
++static const uint8_t su_cfg_ptp_mux[] = {
++	9, 2, 0x3e, 0, 2, 3, 3, 0xc0, 0xfa,
++	9, 4, 0, 0, 3, 0xff, 0xff, 0xff, 0,
++	7, 5, 0x02, 0x02, 0x00, 0x02, 0,
++	7, 5, 0x81, 0x02, 0x00, 0x02, 0,
++	7, 5, 0x83, 0x03, 0x40, 0x00, 0x0a,
++	9, 4, 1, 0, 2, 0xff, 0xfe, 0x02, 0,
++	7, 5, 0x04, 0x02, 0x00, 0x02, 0,
++	7, 5, 0x85, 0x02, 0x00, 0x02, 0
++};
++static const uint8_t su_cfg_ptp_mux_eth[] = {
++	9, 2, 0x47, 0, 3, 4, 4, 0xc0, 0xfa,
++	9, 4, 0, 0, 3, 0xff, 0xff, 0xff, 0,
++	7, 5, 0x02, 0x02, 0x00, 0x02, 0,
++	7, 5, 0x81, 0x02, 0x00, 0x02, 0,
++	7, 5, 0x83, 0x03, 0x40, 0x00, 0x0a,
++	9, 4, 1, 0, 2, 0xff, 0xfe, 0x02, 0,
++	7, 5, 0x04, 0x02, 0x00, 0x02, 0,
++	7, 5, 0x85, 0x02, 0x00, 0x02, 0,
++	9, 4, 2, 0, 0, 0, 0, 0, 0
++};
++
 +static int
 +su_ep0_send_config(void)
 +{
-+	static const uint8_t desc[18] = {
-+		9, 2, 18, 0, 1, 1, 0, 0x80, 50,
-+		9, 4, 0, 0, 0, 0xff, 0, 0, 0
-+	};
++	const uint8_t *desc = su_in_src;
++	unsigned total = su_in_total;
 +	volatile uint8_t *dst = (volatile uint8_t *)su_trb + 576u;
 +	volatile uint32_t *t = (volatile uint32_t *)(su_trb + 512u);
 +	uint64_t data = su_trb_pa + 576u;
@@ -8043,7 +8117,7 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +	unsigned i, n = su_in_len;
 +	int ret;
 +
-+	if (n == 0u || n > sizeof(desc)) {
++	if (desc == NULL || n == 0u || n > total || total > 128u) {
 +		return -1;
 +	}
 +	if ((data >> 32) == 0 || data + n > su_trb_pa + 0x1000ull ||
@@ -8065,9 +8139,9 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +	__asm__ volatile("dsb sy" ::: "memory");
 +	flush_dcache64(trb, 64, 1);
 +	flush_dcache64(data, 64, 1);
-+	printf("SONGYUAN DWC3: CONFIG_DESC_DMA lo=%08x hi=%08x len=%u bytes",
-+	    (uint32_t)data, (uint32_t)(data >> 32), n);
-+	for (i = 0; i < sizeof(desc); i++) {
++	printf("SONGYUAN DWC3: CONFIG_DESC_DMA lo=%08x hi=%08x len=%u total=%u bytes",
++	    (uint32_t)data, (uint32_t)(data >> 32), n, total);
++	for (i = 0; i < total; i++) {
 +		printf(" %02x", (unsigned)desc[i]);
 +	}
 +	printf("\n");
@@ -8185,6 +8259,1059 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +	return ret;
 +}
 +
++/*
++ * Same zero-length Status IN as SET_ADDRESS, without writing DCFG.
++ * SET_CONFIGURATION and SET_FEATURE/CLEAR_FEATURE use this.
++ */
++static int
++su_ep0_arm_status_in_only(const char *tag)
++{
++	volatile uint32_t *t = (volatile uint32_t *)(su_trb + 384u);
++	uint64_t data = su_trb_pa + 448u;
++	uint64_t trb = su_trb_pa + 384u;
++	int ret;
++
++	if ((data >> 32) == 0 || trb + 16u > su_trb_pa + 0x1000ull) {
++		return -1;
++	}
++	t[0] = (uint32_t)data;
++	t[1] = (uint32_t)(data >> 32);
++	t[2] = 0;
++	t[3] = (3u << 4) | 1u | 2u | (1u << 10) | (1u << 11);
++	__asm__ volatile("dsb sy" ::: "memory");
++	flush_dcache64(trb, 64, 1);
++	ret = su_ep_cmd(1u, 6u, (uint32_t)(trb >> 32), (uint32_t)trb, 0);
++	flush_dcache64(trb, 64, 1);
++	__asm__ volatile("dsb sy" ::: "memory");
++	printf("SONGYUAN DWC3: %s status_in start ret=%d\n", tag, ret);
++	(void)pandora_log_sync();
++	if (ret == 0) {
++		su_status_in_active = 1;
++		su_ctrl = SU_CTRL_STATUS_IN;
++	}
++	return ret;
++}
++
++static unsigned
++su_phys_ep(unsigned addr)
++{
++	return ((addr & 0x0fu) << 1) | ((addr >> 7) & 1u);
++}
++
++static int
++su_ep_enable(unsigned addr, unsigned type, unsigned mps, unsigned interval)
++{
++	unsigned phys = su_phys_ep(addr);
++	uint32_t p0 = ((mps & 0x7ffu) << 3) | ((type & 3u) << 1);
++	uint32_t p1 = (1u << 8) | (1u << 10) | (phys << 25);
++
++	if (su_eps_live) {
++		p0 |= 2u << 30;
++	}
++	if (phys & 1u) {
++		p0 |= (phys >> 1) << 17;
++	}
++	if (type == 3u && interval != 0u) {
++		p1 |= ((interval - 1u) & 0xffu) << 16;
++	}
++	printf("SONGYUAN DWC3: EP_ENABLE addr=%02x phys=%u type=%u mps=%u "
++	    "interval=%u\n",
++	    addr, phys, type, mps, interval);
++	(void)pandora_log_sync();
++	if (su_ep_cmd(phys, 1u, p0, p1, 0)) {
++		return -1;
++	}
++	if (su_ep_cmd(phys, 2u, 1u, 0, 0)) {
++		return -1;
++	}
++	return 0;
++}
++
++struct su_pipe {
++	unsigned addr;
++	unsigned mps;
++	uint32_t trb;
++	uint32_t data;
++	unsigned armed;
++};
++
++static struct su_pipe su_pipes[5] = {
++	{ 0x02u, 512u, 0x300u, 0x320u, 0u },
++	{ 0x81u, 512u, 0x520u, 0x540u, 0u },
++	{ 0x83u, 64u, 0x740u, 0x760u, 0u },
++	{ 0x04u, 512u, 0x7c0u, 0x7e0u, 0u },
++	{ 0x85u, 512u, 0x9e0u, 0xa00u, 0u }
++};
++
++static struct su_pipe *
++su_pipe_find(unsigned addr)
++{
++	unsigned i;
++
++	for (i = 0; i < 5u; i++) {
++		if (su_pipes[i].addr == addr) {
++			return &su_pipes[i];
++		}
++	}
++	return NULL;
++}
++
++static struct su_pipe *
++su_pipe_phys(unsigned phys)
++{
++	unsigned i;
++
++	for (i = 0; i < 5u; i++) {
++		if (su_phys_ep(su_pipes[i].addr) == phys) {
++			return &su_pipes[i];
++		}
++	}
++	return NULL;
++}
++
++static int
++su_pipe_arm(struct su_pipe *p, unsigned len)
++{
++	volatile uint32_t *t = (volatile uint32_t *)(su_trb + p->trb);
++	uint64_t data = su_trb_pa + p->data;
++	uint64_t trb = su_trb_pa + p->trb;
++	unsigned phys = su_phys_ep(p->addr);
++	int ret;
++
++	if (len > p->mps) {
++		len = p->mps;
++	}
++	t[0] = (uint32_t)data;
++	t[1] = (uint32_t)(data >> 32);
++	t[2] = len;
++	t[3] = (1u << 4) | 1u | 2u | (1u << 11);
++	__asm__ volatile("dsb sy" ::: "memory");
++	flush_dcache64(trb, 64, 1);
++	flush_dcache64(data, (len + 63u) & ~63u, 1);
++	ret = su_ep_cmd(phys, 6u, (uint32_t)(trb >> 32), (uint32_t)trb, 0);
++	p->armed = ret == 0;
++	printf("SONGYUAN DWC3: PIPE_ARM addr=%02x len=%u ret=%d\n",
++	    p->addr, len, ret);
++	(void)pandora_log_sync();
++	return ret;
++}
++
++static void
++su_pipe_stop(struct su_pipe *p)
++{
++	if (!p->armed) {
++		return;
++	}
++	(void)su_ep_cmd(su_phys_ep(p->addr), 8u | (1u << 11), 0, 0, 0);
++	p->armed = 0;
++}
++
++static int
++su_pipe_send(unsigned addr, const uint8_t *src, unsigned len)
++{
++	struct su_pipe *p = su_pipe_find(addr);
++	volatile uint8_t *dst;
++	unsigned i;
++
++	if (p == NULL || (p->addr & 0x80u) == 0u) {
++		return -1;
++	}
++	if (len > p->mps) {
++		len = p->mps;
++	}
++	dst = (volatile uint8_t *)su_trb + p->data;
++	for (i = 0; i < len; i++) {
++		dst[i] = src[i];
++	}
++	return su_pipe_arm(p, len);
++}
++
++static uint8_t su_rx[512];
++static unsigned su_ptp_open;
++static unsigned su_ptp_follow;
++static uint8_t su_ptp_follow_buf[32];
++static unsigned su_ptp_follow_len;
++
++static unsigned
++su_put16(uint8_t *d, unsigned o, unsigned v)
++{
++	d[o] = (uint8_t)v;
++	d[o + 1u] = (uint8_t)(v >> 8);
++	return o + 2u;
++}
++
++static unsigned
++su_put32(uint8_t *d, unsigned o, unsigned v)
++{
++	d[o] = (uint8_t)v;
++	d[o + 1u] = (uint8_t)(v >> 8);
++	d[o + 2u] = (uint8_t)(v >> 16);
++	d[o + 3u] = (uint8_t)(v >> 24);
++	return o + 4u;
++}
++
++static unsigned
++su_get32(const uint8_t *s)
++{
++	return (unsigned)s[0] | ((unsigned)s[1] << 8) |
++	    ((unsigned)s[2] << 16) | ((unsigned)s[3] << 24);
++}
++
++static unsigned
++su_ptp_str(uint8_t *d, unsigned o, const char *s)
++{
++	unsigned n = 0;
++	unsigned i;
++
++	while (s[n] != '\0') {
++		n++;
++	}
++	d[o++] = (uint8_t)(n + 1u);
++	for (i = 0; i < n; i++) {
++		d[o++] = (uint8_t)s[i];
++		d[o++] = 0;
++	}
++	d[o++] = 0;
++	d[o++] = 0;
++	return o;
++}
++
++static void
++su_ptp_tx(unsigned type, unsigned code, unsigned trans,
++    const uint8_t *payload, unsigned plen)
++{
++	uint8_t hdr[12];
++	unsigned n = 12u + plen;
++
++	if (n > 512u) {
++		plen = 500u;
++		n = 512u;
++	}
++	(void)su_put32(hdr, 0, n);
++	(void)su_put16(hdr, 4, type);
++	(void)su_put16(hdr, 6, code);
++	(void)su_put32(hdr, 8, trans);
++	if (plen == 0u) {
++		(void)su_pipe_send(0x81u, hdr, 12u);
++		return;
++	}
++	{
++		static uint8_t pkt[512];
++		unsigned i;
++
++		for (i = 0; i < 12u; i++) {
++			pkt[i] = hdr[i];
++		}
++		for (i = 0; i < plen; i++) {
++			pkt[12u + i] = payload[i];
++		}
++		(void)su_pipe_send(0x81u, pkt, n);
++	}
++}
++
++static void
++su_ptp_response(unsigned code, unsigned trans)
++{
++	su_ptp_tx(3u, code, trans, NULL, 0u);
++}
++
++static uint8_t su_file_data[4096];
++static unsigned su_file_len;
++static unsigned su_file_sent;
++static unsigned su_file_trans;
++static int su_file_on;
++static int su_file_ready;
++static uint8_t su_file_sha[32];
++
++static uint32_t
++su_rotr(uint32_t x, unsigned n)
++{
++	return (x >> n) | (x << (32u - n));
++}
++
++static void
++su_sha_block(uint32_t *h, const uint8_t block[64])
++{
++	static const uint32_t k[64] = {
++		0x428a2f98u, 0x71374491u, 0xb5c0fbcfu, 0xe9b5dba5u,
++		0x3956c25bu, 0x59f111f1u, 0x923f82a4u, 0xab1c5ed5u,
++		0xd807aa98u, 0x12835b01u, 0x243185beu, 0x550c7dc3u,
++		0x72be5d74u, 0x80deb1feu, 0x9bdc06a7u, 0xc19bf174u,
++		0xe49b69c1u, 0xefbe4786u, 0x0fc19dc6u, 0x240ca1ccu,
++		0x2de92c6fu, 0x4a7484aau, 0x5cb0a9dcu, 0x76f988dau,
++		0x983e5152u, 0xa831c66du, 0xb00327c8u, 0xbf597fc7u,
++		0xc6e00bf3u, 0xd5a79147u, 0x06ca6351u, 0x14292967u,
++		0x27b70a85u, 0x2e1b2138u, 0x4d2c6dfcu, 0x53380d13u,
++		0x650a7354u, 0x766a0abbu, 0x81c2c92eu, 0x92722c85u,
++		0xa2bfe8a1u, 0xa81a664bu, 0xc24b8b70u, 0xc76c51a3u,
++		0xd192e819u, 0xd6990624u, 0xf40e3585u, 0x106aa070u,
++		0x19a4c116u, 0x1e376c08u, 0x2748774cu, 0x34b0bcb5u,
++		0x391c0cb3u, 0x4ed8aa4au, 0x5b9cca4fu, 0x682e6ff3u,
++		0x748f82eeu, 0x78a5636fu, 0x84c87814u, 0x8cc70208u,
++		0x90befffau, 0xa4506cebu, 0xbef9a3f7u, 0xc67178f2u
++	};
++	uint32_t w[64];
++	uint32_t a, b, c, d, e, f, g, hh;
++	unsigned i;
++
++	for (i = 0; i < 16u; i++) {
++		w[i] = ((uint32_t)block[i * 4u] << 24) |
++		    ((uint32_t)block[i * 4u + 1u] << 16) |
++		    ((uint32_t)block[i * 4u + 2u] << 8) | block[i * 4u + 3u];
++	}
++	for (i = 16; i < 64u; i++) {
++		uint32_t s0 = su_rotr(w[i - 15u], 7) ^ su_rotr(w[i - 15u], 18) ^
++		    (w[i - 15u] >> 3);
++		uint32_t s1 = su_rotr(w[i - 2u], 17) ^ su_rotr(w[i - 2u], 19) ^
++		    (w[i - 2u] >> 10);
++		w[i] = w[i - 16u] + s0 + w[i - 7u] + s1;
++	}
++	a = h[0]; b = h[1]; c = h[2]; d = h[3];
++	e = h[4]; f = h[5]; g = h[6]; hh = h[7];
++	for (i = 0; i < 64u; i++) {
++		uint32_t S1 = su_rotr(e, 6) ^ su_rotr(e, 11) ^ su_rotr(e, 25);
++		uint32_t ch = (e & f) ^ ((~e) & g);
++		uint32_t t1 = hh + S1 + ch + k[i] + w[i];
++		uint32_t S0 = su_rotr(a, 2) ^ su_rotr(a, 13) ^ su_rotr(a, 22);
++		uint32_t maj = (a & b) ^ (a & c) ^ (b & c);
++		uint32_t t2 = S0 + maj;
++		hh = g; g = f; f = e; e = d + t1; d = c; c = b; b = a; a = t1 + t2;
++	}
++	h[0] += a; h[1] += b; h[2] += c; h[3] += d;
++	h[4] += e; h[5] += f; h[6] += g; h[7] += hh;
++}
++
++static void
++su_sha256(const uint8_t *msg, unsigned len, uint8_t out[32])
++{
++	uint32_t h[8] = {
++		0x6a09e667u, 0xbb67ae85u, 0x3c6ef372u, 0xa54ff53au,
++		0x510e527fu, 0x9b05688cu, 0x1f83d9abu, 0x5be0cd19u
++	};
++	uint8_t block[64];
++	unsigned off = 0;
++	unsigned i;
++	uint64_t bits = (uint64_t)len * 8u;
++
++	while (off + 64u <= len) {
++		su_sha_block(h, msg + off);
++		off += 64u;
++	}
++	for (i = 0; i < 64u; i++) {
++		block[i] = 0;
++	}
++	for (i = 0; i < len - off; i++) {
++		block[i] = msg[off + i];
++	}
++	block[len - off] = 0x80u;
++	if (len - off >= 56u) {
++		su_sha_block(h, block);
++		for (i = 0; i < 64u; i++) {
++			block[i] = 0;
++		}
++	}
++	block[56] = (uint8_t)(bits >> 56);
++	block[57] = (uint8_t)(bits >> 48);
++	block[58] = (uint8_t)(bits >> 40);
++	block[59] = (uint8_t)(bits >> 32);
++	block[60] = (uint8_t)(bits >> 24);
++	block[61] = (uint8_t)(bits >> 16);
++	block[62] = (uint8_t)(bits >> 8);
++	block[63] = (uint8_t)bits;
++	su_sha_block(h, block);
++	for (i = 0; i < 8u; i++) {
++		out[i * 4u] = (uint8_t)(h[i] >> 24);
++		out[i * 4u + 1u] = (uint8_t)(h[i] >> 16);
++		out[i * 4u + 2u] = (uint8_t)(h[i] >> 8);
++		out[i * 4u + 3u] = (uint8_t)h[i];
++	}
++}
++
++static int
++su_file_load(void)
++{
++	vfs_context_t ctx = vfs_context_kernel();
++	vnode_t vp = NULLVP;
++	struct vnode_attr va;
++	int resid = 0;
++	int error;
++	unsigned i;
++	static const char path[] =
++	    "/System/Library/CoreServices/SystemVersion.plist";
++
++	if (su_file_ready) {
++		return 0;
++	}
++	error = vnode_lookup(path, 0, &vp, ctx);
++	if (error != 0) {
++		printf("SONGYUAN DWC3: PTP_FILE lookup %d\n", error);
++		(void)pandora_log_sync();
++		return error;
++	}
++	VATTR_INIT(&va);
++	VATTR_WANTED(&va, va_data_size);
++	error = vnode_getattr(vp, &va, ctx);
++	if (error != 0 || va.va_data_size <= 0) {
++		vnode_put(vp);
++		printf("SONGYUAN DWC3: PTP_FILE stat %d\n", error);
++		(void)pandora_log_sync();
++		return error != 0 ? error : EIO;
++	}
++	su_file_len = va.va_data_size > (off_t)sizeof(su_file_data) ?
++	    (unsigned)sizeof(su_file_data) : (unsigned)va.va_data_size;
++	error = vn_rdwr(UIO_READ, vp, (caddr_t)su_file_data, (int)su_file_len, 0,
++	    UIO_SYSSPACE, 0, vfs_context_ucred(ctx), &resid, vfs_context_proc(ctx));
++	vnode_put(vp);
++	if (error != 0 || resid != 0) {
++		printf("SONGYUAN DWC3: PTP_FILE read %d resid=%d\n", error, resid);
++		(void)pandora_log_sync();
++		return error != 0 ? error : EIO;
++	}
++	su_sha256(su_file_data, su_file_len, su_file_sha);
++	su_file_ready = 1;
++	printf("SONGYUAN DWC3: PTP_FILE bytes=%u sha256=", su_file_len);
++	for (i = 0; i < 32u; i++) {
++		printf("%02x", su_file_sha[i]);
++	}
++	printf("\n");
++	(void)pandora_log_sync();
++	return 0;
++}
++
++static void
++su_file_push(void)
++{
++	static uint8_t pkt[512];
++	unsigned total = 12u + su_file_len;
++	unsigned left;
++	unsigned n;
++	unsigned i;
++
++	if (su_file_sent >= total) {
++		(void)su_put32(pkt, 0, 12u);
++		(void)su_put16(pkt, 4, 3u);
++		(void)su_put16(pkt, 6, 0x2001u);
++		(void)su_put32(pkt, 8, su_file_trans);
++		(void)su_pipe_send(0x81u, pkt, 12u);
++		su_file_on = 0;
++		return;
++	}
++	left = total - su_file_sent;
++	n = left > 512u ? 512u : left;
++	if (su_file_sent == 0u) {
++		(void)su_put32(pkt, 0, total);
++		(void)su_put16(pkt, 4, 2u);
++		(void)su_put16(pkt, 6, 0x1009u);
++		(void)su_put32(pkt, 8, su_file_trans);
++		for (i = 12u; i < n; i++) {
++			pkt[i] = su_file_data[i - 12u];
++		}
++	} else {
++		for (i = 0; i < n; i++) {
++			pkt[i] = su_file_data[su_file_sent - 12u + i];
++		}
++	}
++	su_file_sent += n;
++	(void)su_pipe_send(0x81u, pkt, n);
++}
++
++static void
++su_ptp_command(const uint8_t *b, unsigned n)
++{
++	unsigned len, type, code, trans;
++	static uint8_t info[400];
++	unsigned o;
++	static const unsigned ops[8] = {
++		0x1001u, 0x1002u, 0x1003u, 0x1004u,
++		0x1005u, 0x1007u, 0x1008u, 0x1009u
++	};
++	unsigned i;
++
++	if (n < 12u) {
++		return;
++	}
++	len = su_get32(b);
++	type = (unsigned)b[4] | ((unsigned)b[5] << 8);
++	code = (unsigned)b[6] | ((unsigned)b[7] << 8);
++	trans = su_get32(b + 8);
++	printf("SONGYUAN DWC3: PTP len=%u type=%u code=%04x trans=%u\n",
++	    len, type, code, trans);
++	(void)pandora_log_sync();
++	if (type != 1u) {
++		return;
++	}
++	if (code == 0x1001u) {
++		o = 0;
++		o = su_put16(info, o, 100u);
++		o = su_put32(info, o, 0u);
++		o = su_put16(info, o, 0u);
++		info[o++] = 0;
++		o = su_put16(info, o, 0u);
++		o = su_put32(info, o, 8u);
++		for (i = 0; i < 8u; i++) {
++			o = su_put16(info, o, ops[i]);
++		}
++		o = su_put32(info, o, 0u);
++		o = su_put32(info, o, 0u);
++		o = su_put32(info, o, 0u);
++		o = su_put32(info, o, 1u);
++		o = su_put16(info, o, 0x3000u);
++		o = su_ptp_str(info, o, "songyuan");
++		o = su_ptp_str(info, o, "songyuan");
++		o = su_ptp_str(info, o, "1");
++		o = su_ptp_str(info, o, "1");
++		su_ptp_tx(2u, 0x1001u, trans, info, o);
++		su_ptp_follow = 1u;
++		su_ptp_follow_len = 12u;
++		(void)su_put32(su_ptp_follow_buf, 0, 12u);
++		(void)su_put16(su_ptp_follow_buf, 4, 3u);
++		(void)su_put16(su_ptp_follow_buf, 6, 0x2001u);
++		(void)su_put32(su_ptp_follow_buf, 8, trans);
++		return;
++	}
++	if (code == 0x1002u) {
++		su_ptp_open = 1u;
++		su_ptp_response(0x2001u, trans);
++		return;
++	}
++	if (code == 0x1003u) {
++		su_ptp_open = 0u;
++		su_ptp_response(0x2001u, trans);
++		return;
++	}
++	if (!su_ptp_open) {
++		su_ptp_response(0x2003u, trans);
++		return;
++	}
++	if (code == 0x1004u) {
++		o = su_put32(info, 0, 1u);
++		o = su_put32(info, o, 0x00010001u);
++		su_ptp_tx(2u, code, trans, info, o);
++		su_ptp_follow = 1u;
++		(void)su_put32(su_ptp_follow_buf, 0, 12u);
++		(void)su_put16(su_ptp_follow_buf, 4, 3u);
++		(void)su_put16(su_ptp_follow_buf, 6, 0x2001u);
++		(void)su_put32(su_ptp_follow_buf, 8, trans);
++		su_ptp_follow_len = 12u;
++		return;
++	}
++	if (code == 0x1009u) {
++		if (su_file_load() != 0) {
++			su_ptp_response(0x2002u, trans);
++			return;
++		}
++		su_file_trans = trans;
++		su_file_sent = 0;
++		su_file_on = 1;
++		su_file_push();
++		return;
++	}
++	if (code == 0x1005u) {
++		o = su_put16(info, 0, 3u);
++		o = su_put16(info, o, 2u);
++		o = su_put16(info, o, 0u);
++		o = su_put32(info, o, 9u);
++		o = su_put32(info, o, 0u);
++		o = su_put32(info, o, 9u);
++		o = su_put32(info, o, 0u);
++		o = su_put32(info, o, 1u);
++		o = su_ptp_str(info, o, "songyuan");
++		o = su_ptp_str(info, o, "songyuan");
++		su_ptp_tx(2u, code, trans, info, o);
++		su_ptp_follow = 1u;
++		(void)su_put32(su_ptp_follow_buf, 0, 12u);
++		(void)su_put16(su_ptp_follow_buf, 4, 3u);
++		(void)su_put16(su_ptp_follow_buf, 6, 0x2001u);
++		(void)su_put32(su_ptp_follow_buf, 8, trans);
++		su_ptp_follow_len = 12u;
++		return;
++	}
++	if (code == 0x1007u) {
++		o = su_put32(info, 0, 1u);
++		o = su_put32(info, o, 1u);
++		su_ptp_tx(2u, code, trans, info, o);
++		su_ptp_follow = 1u;
++		(void)su_put32(su_ptp_follow_buf, 0, 12u);
++		(void)su_put16(su_ptp_follow_buf, 4, 3u);
++		(void)su_put16(su_ptp_follow_buf, 6, 0x2001u);
++		(void)su_put32(su_ptp_follow_buf, 8, trans);
++		su_ptp_follow_len = 12u;
++		return;
++	}
++	if (code == 0x1008u) {
++		unsigned sz = 0;
++
++		if (su_file_load() == 0) {
++			sz = su_file_len;
++		}
++		o = su_put32(info, 0, 0x00010001u);
++		o = su_put16(info, o, 0x3000u);
++		o = su_put16(info, o, 0u);
++		o = su_put32(info, o, sz);
++		o = su_put16(info, o, 0u);
++		o = su_put32(info, o, 0u);
++		o = su_put32(info, o, 0u);
++		o = su_put32(info, o, 0u);
++		o = su_put32(info, o, 0u);
++		o = su_put32(info, o, 0u);
++		o = su_put32(info, o, 0u);
++		o = su_put32(info, o, 0u);
++		o = su_put16(info, o, 0u);
++		o = su_put32(info, o, 0u);
++		o = su_put32(info, o, 0u);
++		o = su_ptp_str(info, o, "SystemVersion.plist");
++		o = su_ptp_str(info, o, "");
++		o = su_ptp_str(info, o, "");
++		o = su_ptp_str(info, o, "");
++		su_ptp_tx(2u, code, trans, info, o);
++		su_ptp_follow = 1u;
++		(void)su_put32(su_ptp_follow_buf, 0, 12u);
++		(void)su_put16(su_ptp_follow_buf, 4, 3u);
++		(void)su_put16(su_ptp_follow_buf, 6, 0x2001u);
++		(void)su_put32(su_ptp_follow_buf, 8, trans);
++		su_ptp_follow_len = 12u;
++		return;
++	}
++	su_ptp_response(0x2005u, trans);
++}
++
++static uint8_t su_mux_acc[8192];
++static unsigned su_mux_acc_n;
++static int su_mux_ver;
++static uint16_t su_mux_tx_seq;
++static uint16_t su_mux_rx_seq;
++static struct socket *su_mux_so;
++static int su_mux_tcp;
++static uint16_t su_mux_sport;
++static uint16_t su_mux_dport;
++static uint32_t su_mux_our;
++static uint32_t su_mux_their;
++
++static uint32_t
++su_be32(const uint8_t *p)
++{
++	return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) |
++	    ((uint32_t)p[2] << 8) | p[3];
++}
++
++static uint16_t
++su_be16(const uint8_t *p)
++{
++	return (uint16_t)(((uint16_t)p[0] << 8) | p[1]);
++}
++
++static void
++su_wbe32(uint8_t *p, uint32_t v)
++{
++	p[0] = (uint8_t)(v >> 24);
++	p[1] = (uint8_t)(v >> 16);
++	p[2] = (uint8_t)(v >> 8);
++	p[3] = (uint8_t)v;
++}
++
++static void
++su_wbe16(uint8_t *p, uint16_t v)
++{
++	p[0] = (uint8_t)(v >> 8);
++	p[1] = (uint8_t)v;
++}
++
++static void
++su_mux_close(void)
++{
++	if (su_mux_so != NULL) {
++		(void)soclose(su_mux_so);
++		su_mux_so = NULL;
++	}
++	su_mux_tcp = 0;
++	su_mux_acc_n = 0;
++	su_mux_ver = 0;
++}
++
++static void
++su_mux_emit(uint32_t proto, const uint8_t *extra, unsigned extra_n)
++{
++	uint8_t pkt[512];
++	unsigned hdr = su_mux_ver >= 2 ? 16u : 8u;
++	unsigned n = hdr + extra_n;
++	unsigned i;
++
++	if (n > sizeof(pkt)) {
++		extra_n = sizeof(pkt) - hdr;
++		n = sizeof(pkt);
++	}
++	su_wbe32(pkt, proto);
++	su_wbe32(pkt + 4, n);
++	if (hdr == 16u) {
++		su_wbe32(pkt + 8, 0xfeedfaceu);
++		su_wbe16(pkt + 12, su_mux_tx_seq);
++		su_wbe16(pkt + 14, su_mux_rx_seq);
++		su_mux_tx_seq++;
++	}
++	for (i = 0; i < extra_n; i++) {
++		pkt[hdr + i] = extra[i];
++	}
++	(void)su_pipe_send(0x85u, pkt, n);
++}
++
++static void
++su_mux_tcp_send(uint8_t flags, const uint8_t *data, unsigned n)
++{
++	uint8_t body[420];
++
++	if (n > 400u) {
++		n = 400u;
++	}
++	su_wbe16(body, su_mux_dport);
++	su_wbe16(body + 2, su_mux_sport);
++	su_wbe32(body + 4, su_mux_our);
++	su_wbe32(body + 8, su_mux_their);
++	body[12] = 0x50u;
++	body[13] = flags;
++	su_wbe16(body + 14, 512u);
++	su_wbe16(body + 16, 0);
++	su_wbe16(body + 18, 0);
++	if (n != 0u && data != NULL) {
++		unsigned i;
++
++		for (i = 0; i < n; i++) {
++			body[20u + i] = data[i];
++		}
++	}
++	su_mux_emit(6u, body, 20u + n);
++	if ((flags & TH_SYN) != 0u) {
++		su_mux_our += 1u;
++	} else {
++		su_mux_our += n;
++	}
++}
++
++static int
++su_mux_connect(uint16_t port)
++{
++	struct sockaddr_in sin;
++	int error;
++
++	if (su_mux_so != NULL) {
++		(void)soclose(su_mux_so);
++		su_mux_so = NULL;
++	}
++	error = socreate(AF_INET, &su_mux_so, SOCK_STREAM, IPPROTO_TCP);
++	if (error != 0 || su_mux_so == NULL) {
++		su_mux_so = NULL;
++		return error != 0 ? error : ENOMEM;
++	}
++	socket_lock(su_mux_so, 1);
++	su_mux_so->so_state |= SS_NBIO;
++	socket_unlock(su_mux_so, 1);
++	bzero(&sin, sizeof(sin));
++	sin.sin_len = sizeof(sin);
++	sin.sin_family = AF_INET;
++	sin.sin_port = htons(port);
++	sin.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
++	error = soconnect(su_mux_so, (struct sockaddr *)&sin);
++	printf("SONGYUAN DWC3: MUX_CONNECT port=%u ret=%d\n", port, error);
++	(void)pandora_log_sync();
++	return error;
++}
++
++static void
++su_mux_pump(void)
++{
++	struct su_pipe *in;
++	uint8_t buf[400];
++	uio_t u;
++	int flags;
++	int error;
++	user_ssize_t got;
++	short st;
++	u_short soerr;
++
++	if (su_mux_tcp == 1 && su_mux_so != NULL) {
++		socket_lock(su_mux_so, 1);
++		st = su_mux_so->so_state;
++		soerr = su_mux_so->so_error;
++		socket_unlock(su_mux_so, 1);
++		if (soerr != 0) {
++			printf("SONGYUAN DWC3: MUX_CONNECT_FAIL %u\n", soerr);
++			(void)pandora_log_sync();
++			su_mux_tcp_send(TH_RST, NULL, 0);
++			su_mux_close();
++			return;
++		}
++		if ((st & SS_ISCONNECTED) != 0) {
++			su_mux_tcp = 2;
++			su_mux_tcp_send((uint8_t)(TH_SYN | TH_ACK), NULL, 0);
++			printf("SONGYUAN DWC3: MUX_SYNACK port=%u\n", su_mux_dport);
++			(void)pandora_log_sync();
++		}
++		return;
++	}
++	if (su_mux_tcp != 2 || su_mux_so == NULL) {
++		return;
++	}
++	in = su_pipe_find(0x85u);
++	if (in == NULL || in->armed) {
++		return;
++	}
++	u = uio_create(1, 0, UIO_SYSSPACE, UIO_READ);
++	if (u == NULL) {
++		return;
++	}
++	(void)uio_addiov(u, (user_addr_t)(uintptr_t)buf, sizeof(buf));
++	flags = MSG_DONTWAIT;
++	error = soreceive(su_mux_so, NULL, u, NULL, NULL, &flags);
++	got = (user_ssize_t)sizeof(buf) - uio_resid(u);
++	uio_free(u);
++	if (error == EAGAIN || error == EWOULDBLOCK || (error != 0 && got <= 0)) {
++		if (error != 0 && error != EAGAIN && error != EWOULDBLOCK) {
++			printf("SONGYUAN DWC3: MUX_RECV %d\n", error);
++			(void)pandora_log_sync();
++			su_mux_tcp_send(TH_RST, NULL, 0);
++			su_mux_close();
++		}
++		return;
++	}
++	if (got <= 0) {
++		return;
++	}
++	su_mux_tcp_send((uint8_t)(TH_ACK | TH_PUSH), buf, (unsigned)got);
++	printf("SONGYUAN DWC3: MUX_TO_HOST bytes=%u\n", (unsigned)got);
++	(void)pandora_log_sync();
++}
++
++static void
++su_mux_tcp_in(const uint8_t *tcp, unsigned n)
++{
++	uint16_t sport;
++	uint16_t dport;
++	uint32_t seq;
++	uint8_t flags;
++	int error;
++
++	if (n < 20u) {
++		return;
++	}
++	sport = su_be16(tcp);
++	dport = su_be16(tcp + 2);
++	seq = su_be32(tcp + 4);
++	flags = tcp[13];
++	printf("SONGYUAN DWC3: MUX_TCP sport=%u dport=%u flags=%02x len=%u\n",
++	    sport, dport, flags, n);
++	(void)pandora_log_sync();
++	if ((flags & TH_RST) != 0u) {
++		su_mux_close();
++		return;
++	}
++	if ((flags & TH_SYN) != 0u) {
++		if (su_mux_tcp != 0) {
++			su_mux_tcp_send(TH_RST, NULL, 0);
++			return;
++		}
++		su_mux_sport = sport;
++		su_mux_dport = dport;
++		su_mux_their = seq + 1u;
++		su_mux_our = 0;
++		error = su_mux_connect(dport);
++		if (error == 0) {
++			su_mux_tcp = 2;
++			su_mux_tcp_send((uint8_t)(TH_SYN | TH_ACK), NULL, 0);
++		} else if (error == EINPROGRESS) {
++			su_mux_tcp = 1;
++		} else {
++			su_mux_tcp_send(TH_RST, NULL, 0);
++			su_mux_close();
++		}
++		return;
++	}
++	if (su_mux_tcp != 2 || su_mux_so == NULL) {
++		return;
++	}
++	if (n > 20u && seq == su_mux_their) {
++		uio_t u = uio_create(1, 0, UIO_SYSSPACE, UIO_WRITE);
++		int flags = MSG_DONTWAIT;
++		unsigned pay = n - 20u;
++
++		if (u != NULL) {
++			(void)uio_addiov(u, (user_addr_t)(uintptr_t)(tcp + 20), pay);
++			error = sosend(su_mux_so, NULL, u, NULL, NULL, flags);
++			uio_free(u);
++			printf("SONGYUAN DWC3: MUX_TO_LOCK bytes=%u ret=%d\n", pay, error);
++			(void)pandora_log_sync();
++			if (error == 0) {
++				su_mux_their += pay;
++			}
++		}
++	}
++	su_mux_tcp_send(TH_ACK, NULL, 0);
++}
++
++static void
++su_mux_packet(const uint8_t *b, unsigned n)
++{
++	unsigned hdr = su_mux_ver >= 2 ? 16u : 8u;
++	uint32_t proto;
++	uint8_t ver[12];
++
++	if (n < hdr) {
++		return;
++	}
++	proto = su_be32(b);
++	if (su_mux_ver >= 2 && n >= 16u) {
++		su_mux_rx_seq = (uint16_t)(su_be16(b + 12) + 1u);
++	}
++	printf("SONGYUAN DWC3: MUX_PKT proto=%u len=%u ver=%d\n", proto, n, su_mux_ver);
++	(void)pandora_log_sync();
++	if (proto == 0u && n >= hdr + 12u) {
++		printf("SONGYUAN DWC3: MUX_VERSION major=%u minor=%u\n",
++		    su_be32(b + hdr), su_be32(b + hdr + 4));
++		(void)pandora_log_sync();
++		su_wbe32(ver, 2u);
++		su_wbe32(ver + 4, 0u);
++		su_wbe32(ver + 8, 0u);
++		su_mux_emit(0u, ver, 12u);
++		su_mux_ver = 2;
++		su_mux_tx_seq = 0;
++		su_mux_rx_seq = 0;
++		return;
++	}
++	if (proto == 6u) {
++		su_mux_tcp_in(b + hdr, n - hdr);
++	}
++}
++
++static void
++su_mux_command(const uint8_t *b, unsigned n)
++{
++	unsigned i;
++
++	if (su_mux_acc_n + n > sizeof(su_mux_acc)) {
++		printf("SONGYUAN DWC3: MUX_DROP acc=%u add=%u\n", su_mux_acc_n, n);
++		(void)pandora_log_sync();
++		su_mux_acc_n = 0;
++		return;
++	}
++	for (i = 0; i < n; i++) {
++		su_mux_acc[su_mux_acc_n + i] = b[i];
++	}
++	su_mux_acc_n += n;
++	while (su_mux_acc_n >= 8u) {
++		unsigned len = su_be32(su_mux_acc + 4);
++		unsigned rest;
++
++		if (len < 8u || len > sizeof(su_mux_acc)) {
++			printf("SONGYUAN DWC3: MUX_BAD_LEN %u\n", len);
++			(void)pandora_log_sync();
++			su_mux_acc_n = 0;
++			return;
++		}
++		if (su_mux_acc_n < len) {
++			return;
++		}
++		su_mux_packet(su_mux_acc, len);
++		rest = su_mux_acc_n - len;
++		for (i = 0; i < rest; i++) {
++			su_mux_acc[i] = su_mux_acc[len + i];
++		}
++		su_mux_acc_n = rest;
++	}
++}
++
++static void
++su_on_pipe(unsigned phys, unsigned status, uint32_t event)
++{
++	struct su_pipe *p = su_pipe_phys(phys);
++	volatile uint32_t *t;
++	volatile uint8_t *src;
++	unsigned remain, actual, i;
++
++	if (p == NULL) {
++		return;
++	}
++	p->armed = 0;
++	if (!su_trb_uc) {
++		return;
++	}
++	t = (volatile uint32_t *)(su_trb_uc + p->trb);
++	remain = t[2] & 0x00ffffffu;
++	actual = remain <= p->mps ? p->mps - remain : 0u;
++	printf("SONGYUAN DWC3: PIPE_DONE addr=%02x event=%08x status=%u "
++	    "actual=%u\n",
++	    p->addr, event, status, actual);
++	(void)pandora_log_sync();
++	if ((p->addr & 0x80u) != 0u) {
++		if (p->addr == 0x81u && su_file_on) {
++			su_file_push();
++			return;
++		}
++		if (p->addr == 0x81u && su_ptp_follow) {
++			su_ptp_follow = 0u;
++			(void)su_pipe_send(0x81u, su_ptp_follow_buf, su_ptp_follow_len);
++		}
++		if (p->addr == 0x85u) {
++			su_mux_pump();
++		}
++		return;
++	}
++	if (!su_trb_uc || actual > sizeof(su_rx)) {
++		(void)su_pipe_arm(p, p->mps);
++		return;
++	}
++	src = (volatile uint8_t *)su_trb_uc + p->data;
++	for (i = 0; i < actual; i++) {
++		su_rx[i] = src[i];
++	}
++	if (p->addr == 0x02u) {
++		su_ptp_command(su_rx, actual);
++	} else if (p->addr == 0x04u) {
++		su_mux_command(su_rx, actual);
++	}
++	(void)su_pipe_arm(p, p->mps);
++}
++
++static void
++su_pipes_for_config(unsigned value)
++{
++	unsigned i;
++
++	for (i = 0; i < 5u; i++) {
++		su_pipe_stop(&su_pipes[i]);
++	}
++	if (value == 1u || value == 3u || value == 4u) {
++		(void)su_pipe_arm(&su_pipes[0], su_pipes[0].mps);
++	}
++	if (value == 3u || value == 4u) {
++		(void)su_pipe_arm(&su_pipes[3], su_pipes[3].mps);
++	}
++}
++
++static void
++su_program_config(unsigned value)
++{
++	uint32_t mask = 3u;
++	int rc = 0;
++
++	if (value == 1u || value == 3u || value == 4u) {
++		rc |= su_ep_enable(0x02u, 2u, 0x200u, 0u);
++		rc |= su_ep_enable(0x81u, 2u, 0x200u, 0u);
++		rc |= su_ep_enable(0x83u, 3u, 0x40u, 0x0au);
++		mask |= (1u << 4) | (1u << 3) | (1u << 7);
++	}
++	if (value == 3u || value == 4u) {
++		rc |= su_ep_enable(0x04u, 2u, 0x200u, 0u);
++		rc |= su_ep_enable(0x85u, 2u, 0x200u, 0u);
++		mask |= (1u << 8) | (1u << 11);
++	}
++	su_wr(su_dwc, 0xc720, mask);
++	if (value == 1u || value == 3u || value == 4u) {
++		su_eps_live = 1;
++	}
++	printf("SONGYUAN DWC3: SET_CONFIG endpoints value=%u dalepena=%08x rc=%d\n",
++	    value, su_rd(su_dwc, 0xc720), rc);
++	(void)pandora_log_sync();
++	su_pipes_for_config(value);
++}
++
 +static void
 +su_ep0_rearm(const char *why)
 +{
@@ -8195,6 +9322,9 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +	su_status_in_active = 0;
 +	su_addr_pending = 0;
 +	su_cfg = 0;
++	su_cfg_pending = 0;
++	su_feature_pending = 0;
++	su_in_src = NULL;
 +	su_in_len = 0;
 +	su_ctrl = 0;
 +	ret = su_ep0_arm_setup();
@@ -8203,6 +9333,17 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +	}
 +	printf("SONGYUAN DWC3: EP0_SETUP_REARM why=%s ret=%d\n", why, ret);
 +	(void)pandora_log_sync();
++}
++
++static void
++su_ep0_stall(const char *why)
++{
++	printf("SONGYUAN DWC3: EP0_STALL %s\n", why);
++	(void)pandora_log_sync();
++	(void)su_ep_cmd(0, 4u, 0, 0, 0);
++	(void)su_ep_cmd(1u, 4u, 0, 0, 0);
++	su_ctrl = 0;
++	su_ep0_rearm(why);
 +}
 +
 +static void
@@ -8217,6 +9358,15 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +	su_addr_pending = 0;
 +	su_pending_addr = 0;
 +	su_cfg = 0;
++	su_cfg_pending = 0;
++	su_feature_pending = 0;
++	su_active_config = 0;
++	su_remote_wakeup = 0;
++	su_halt_mask = 0;
++	su_eps_live = 0;
++	su_file_on = 0;
++	su_mux_close();
++	su_in_src = NULL;
 +	su_in_len = 0;
 +	su_ctrl = 0;
 +	su_wr(su_dwc, 0xc720, 3u);
@@ -8277,7 +9427,13 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +	su_status_in_active = 0;
 +	su_addr_pending = 0;
 +	su_cfg = 0;
++	su_cfg_pending = 0;
++	su_feature_pending = 0;
++	su_in_src = NULL;
 +	su_in_len = 0;
++	su_in_total = 0;
++	su_host_len = length;
++	su_zlp = 0;
 +	if (!match && bm == 0x00u && req == 0x05u) {
 +		uint32_t dcfg = su_rd(su_dwc, SU_DCFG);
 +
@@ -8286,7 +9442,7 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +			    "index=%04x length=%u dcfg=%08x\n",
 +			    bm, value, index, length, dcfg);
 +			(void)pandora_log_sync();
-+			su_ctrl = 0;
++			su_ep0_stall("set_address");
 +			return;
 +		}
 +		su_pending_addr = value;
@@ -8298,22 +9454,131 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +		(void)pandora_log_sync();
 +		return;
 +	}
-+	if (!match && bm == 0x80u && req == 0x06u && value == 0x0200u &&
++	if (!match && bm == 0x80u && req == 0x06u && (value >> 8) == 2u &&
 +	    index == 0u && length != 0u) {
-+		unsigned n = length < 18u ? length : 18u;
++		unsigned cfg = value & 0xffu;
++		const uint8_t *body = NULL;
++		unsigned total = 0;
 +
-+		su_cfg = 1;
-+		su_in_len = n;
-+		su_ctrl = 1;
++		if (cfg == 0u) {
++			body = su_cfg_ptp;
++			total = sizeof(su_cfg_ptp);
++		} else if (cfg == 1u) {
++			body = su_cfg_audio;
++			total = sizeof(su_cfg_audio);
++		} else if (cfg == 2u) {
++			body = su_cfg_ptp_mux;
++			total = sizeof(su_cfg_ptp_mux);
++		} else if (cfg == 3u) {
++			body = su_cfg_ptp_mux_eth;
++			total = sizeof(su_cfg_ptp_mux_eth);
++		}
 +		printf("SONGYUAN DWC3: GET_CONFIG_SETUP bm=%02x req=%02x "
 +		    "wValue=%04x wIndex=%04x wLength=%04x\n",
 +		    bm, req, value, index, length);
-+		printf("SONGYUAN DWC3: CONFIG_DESC_MATCH total=18 send=%u\n", n);
++		if (body == NULL) {
++			printf("SONGYUAN DWC3: CONFIG_DESC_INDEX %u not sent\n", cfg);
++			(void)pandora_log_sync();
++			su_ep0_stall("config_index");
++			return;
++		}
++		su_in_src = body;
++		su_in_total = total;
++		su_in_len = length < total ? length : total;
++		su_cfg = 1;
++		su_ctrl = 1;
++		printf("SONGYUAN DWC3: CONFIG_DESC_MATCH index=%u total=%u send=%u\n",
++		    cfg, total, su_in_len);
++		(void)pandora_log_sync();
++		return;
++	}
++	if (!match && bm == 0x80u && req == 0x08u && value == 0u &&
++	    index == 0u && length >= 1u) {
++		su_reply[0] = (uint8_t)su_active_config;
++		su_in_src = su_reply;
++		su_in_total = 1u;
++		su_in_len = 1u;
++		su_cfg = 1;
++		su_ctrl = 1;
++		printf("SONGYUAN DWC3: GET_CONFIGURATION value=%u\n",
++		    su_active_config);
++		(void)pandora_log_sync();
++		return;
++	}
++	if (!match && (bm & 0x60u) == 0u && (bm & 0x80u) != 0u &&
++	    req == 0x00u && value == 0u && length >= 2u) {
++		unsigned recip = bm & 0x1fu;
++
++		su_reply[0] = 0;
++		su_reply[1] = 0;
++		if (recip == 0u && index == 0u) {
++			su_reply[0] = (uint8_t)(1u | (su_remote_wakeup ? 2u : 0u));
++		} else if (recip == 2u) {
++			unsigned bit = su_phys_ep(index);
++
++			if (bit < 32u && (su_halt_mask & (1u << bit)) != 0u) {
++				su_reply[0] = 1u;
++			}
++		} else if (recip != 1u && recip != 2u) {
++			su_ep0_stall("status");
++			return;
++		}
++		su_in_src = su_reply;
++		su_in_total = 2u;
++		su_in_len = 2u;
++		su_cfg = 1;
++		su_ctrl = 1;
++		printf("SONGYUAN DWC3: GET_STATUS recip=%u index=%04x bytes=%02x %02x\n",
++		    recip, index, su_reply[0], su_reply[1]);
++		(void)pandora_log_sync();
++		return;
++	}
++	if (!match && bm == 0x00u && req == 0x09u && index == 0u && length == 0u &&
++	    value <= 4u) {
++		su_cfg_value_pending = value;
++		su_cfg_pending = 1;
++		su_ctrl = SU_CTRL_STATUS_IN_PENDING;
++		printf("SONGYUAN DWC3: SET_CONFIGURATION value=%u\n", value);
++		(void)pandora_log_sync();
++		return;
++	}
++	if (!match && (bm == 0x00u || bm == 0x02u) &&
++	    (req == 0x03u || req == 0x01u) && length == 0u) {
++		su_feature_pending = req == 0x03u ? 2u : 1u;
++		su_feature_bm = bm;
++		su_cfg_value_pending = value;
++		su_feature_index = index;
++		su_ctrl = SU_CTRL_STATUS_IN_PENDING;
++		printf("SONGYUAN DWC3: %s_FEATURE bm=%02x value=%u index=%04x\n",
++		    req == 0x03u ? "SET" : "CLEAR", bm, value, index);
++		(void)pandora_log_sync();
++		return;
++	}
++	if (!match && bm == 0x81u && req == 0x0au && value == 0u && length >= 1u) {
++		su_reply[0] = 0;
++		su_in_src = su_reply;
++		su_in_total = 1u;
++		su_in_len = 1u;
++		su_cfg = 1;
++		su_ctrl = 1;
++		printf("SONGYUAN DWC3: GET_INTERFACE index=%u alt=0\n", index);
++		(void)pandora_log_sync();
++		return;
++	}
++	if (!match && bm == 0x01u && req == 0x0bu && length == 0u) {
++		if (value != 0u) {
++			su_ep0_stall("set_interface");
++			return;
++		}
++		su_ctrl = SU_CTRL_STATUS_IN_PENDING;
++		su_feature_pending = 3u;
++		su_cfg_pending = 0;
++		printf("SONGYUAN DWC3: SET_INTERFACE index=%u alt=0\n", index);
 +		(void)pandora_log_sync();
 +		return;
 +	}
 +	if (!match) {
-+		su_ctrl = 0;
++		su_ep0_stall("setup");
 +		return;
 +	}
 +	su_in_len = length < 18u ? length : 18u;
@@ -8358,6 +9623,27 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +		(void)pandora_log_sync();
 +		if ((ctrl & 1u) == 0 && trbsts == 0u && remain == 0u &&
 +		    (status & 1u) == 0) {
++			if (!su_zlp && su_in_len != 0u && (su_in_len % 64u) == 0u &&
++			    su_in_len < su_host_len) {
++				volatile uint32_t *z = (volatile uint32_t *)(su_trb +
++				    (su_cfg ? 512u : 128u));
++				uint64_t trb = su_trb_pa + (su_cfg ? 512u : 128u);
++
++				su_zlp = 1u;
++				z[2] = 0;
++				z[3] = (5u << 4) | 1u | 2u | (1u << 10) | (1u << 11);
++				__asm__ volatile("dsb sy" ::: "memory");
++				flush_dcache64(trb, 64, 1);
++				if (su_ep_cmd(1u, 6u, (uint32_t)(trb >> 32),
++				    (uint32_t)trb, 0) == 0) {
++					su_in_active = 1;
++					su_ctrl = 2u;
++					printf("SONGYUAN DWC3: EP0_ZLP\n");
++					(void)pandora_log_sync();
++					return;
++				}
++			}
++			su_zlp = 0;
 +			su_ctrl = 3;
 +		}
 +		return;
@@ -8381,6 +9667,54 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +		}
 +		su_addr_pending = 0;
 +		su_ep0_rearm("setaddr");
++		return;
++	}
++	if (ep == 1u && su_ctrl == SU_CTRL_STATUS_IN && su_status_in_active &&
++	    (su_cfg_pending || su_feature_pending)) {
++		unsigned ok = (ctrl & 1u) == 0 && trbsts == 0u && (status & 1u) == 0;
++
++		su_status_in_active = 0;
++		printf("SONGYUAN DWC3: STATUS_IN_COMPLETE hwo=%u trbsts=%u "
++		    "status=%u cfg_pending=%u feature=%u\n",
++		    ctrl & 1u, trbsts, status, su_cfg_pending, su_feature_pending);
++		(void)pandora_log_sync();
++		if (!ok) {
++			return;
++		}
++		if (su_cfg_pending) {
++			unsigned v = su_cfg_value_pending;
++
++			su_cfg_pending = 0;
++			su_active_config = v;
++			su_program_config(v);
++			su_ep0_rearm("setconfig");
++			return;
++		}
++		if (su_feature_pending == 2u || su_feature_pending == 1u) {
++			unsigned set = su_feature_pending == 2u;
++			unsigned selector = su_cfg_value_pending;
++			unsigned idx = su_feature_index;
++
++			su_feature_pending = 0;
++			if (su_feature_bm == 0x00u && selector == 1u) {
++				su_remote_wakeup = set;
++			} else if (su_feature_bm == 0x02u && selector == 0u) {
++				unsigned bit = su_phys_ep(idx);
++
++				if (bit < 32u) {
++					if (set) {
++						su_halt_mask |= 1u << bit;
++					} else {
++						su_halt_mask &= ~(1u << bit);
++					}
++					(void)su_ep_cmd(bit, set ? 4u : 5u, 0, 0, 0);
++				}
++			}
++			su_ep0_rearm(set ? "setfeature" : "clearfeature");
++			return;
++		}
++		su_feature_pending = 0;
++		su_ep0_rearm("status");
 +		return;
 +	}
 +	if (ep == 0u && su_ctrl == 4u && su_status_active) {
@@ -8449,7 +9783,12 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +		} else if (status == 2u &&
 +		    su_ctrl == SU_CTRL_STATUS_IN_PENDING &&
 +		    !su_status_in_active) {
-+			(void)su_ep0_arm_status_in();
++			if (su_addr_pending) {
++				(void)su_ep0_arm_status_in();
++			} else {
++				(void)su_ep0_arm_status_in_only(su_cfg_pending ?
++				    "SET_CONFIGURATION" : "FEATURE");
++			}
 +		}
 +		return;
 +	}
@@ -8549,6 +9888,10 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +		}
 +		if (type == 1u && ep < 2u) {
 +			su_on_complete(ep, status, event);
++			return;
++		}
++		if (type == 1u && ep >= 2u) {
++			su_on_pipe(ep, status, event);
 +			return;
 +		}
 +		if (type == 3u && ep < 2u) {
@@ -8679,10 +10022,11 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +	if (n == 50u) {
 +		return -1;
 +	}
-+	for (pass = 0; pass < 2000u; pass++) {
++	for (pass = 0; pass < 60000u; pass++) {
 +		if (su_drain_events()) {
 +			return -1;
 +		}
++		su_mux_pump();
 +		delay(10000);
 +	}
 +	printf("SONGYUAN DWC3: POLL events=%u setup=%u status=%u rearm=%u addr=%u "
