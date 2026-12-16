@@ -6267,7 +6267,7 @@ new file mode 100644
 index 0000000000000000000000000000000000000000..0000000000000000000000000000000000000000
 --- /dev/null
 +++ b/bsd/dev/songyuan_usb_hw.c
-@@ -0,0 +1,4096 @@
+@@ -0,0 +1,4079 @@
 +/*
 + * songyuan USB hardware bring-up for boot-arg usb=1.
 + * Register values are this phone's Android contract (USB_PLAN.md section 2).
@@ -8082,15 +8082,11 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 + * The 9-byte HID descriptor is the high-speed template at
 + * 0xfffffff007bb3a71 (report length 0xd0).
 + *
-+ * Index 3 adds AppleUSBEthernet after PTP and Mux. setClass(FF FD 01)
-+ * runs three times at 0xfffffff005cfee60. Alternate 0 has no endpoints.
-+ * Alternates 1 and 2 each get a bulk IN and a bulk OUT, max packet -1
-+ * (speed-table 0x200) and interval 0. The createPipe attribute argument
-+ * is the alternate number and the descriptor writer ORs it into
-+ * bmAttributes, which produced 0x06 and 0x0a. Those high bits are
-+ * reserved on a bulk endpoint, so the four bytes are 0x02. The endpoint
-+ * type passed to the controller stays 2. Addresses continue the
-+ * per-configuration IN/OUT cursor used by PTP and Mux.
++ * Index 3 is the configuration this host's USBAAPL64 selects. It contains
++ * PTP and the vendor interface the driver matches: class FF, subclass FE,
++ * protocol 02, alternate 0, one bulk OUT and one bulk IN. The Ethernet
++ * interface FF FD 01 is not included. That driver does not claim it, and
++ * Windows then creates USB\...\MI_02 with no driver.
 + */
 +static const uint8_t su_cfg_ptp[] = {
 +	9, 2, 0x27, 0, 1, 1, 4, 0xc0, 0xfa,
@@ -8129,21 +8125,14 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +	7, 5, 0x85, 0x02, 0x00, 0x02, 0
 +};
 +static const uint8_t su_cfg_ptp_mux_eth[] = {
-+	9, 2, 0x75, 0, 3, 4, 7, 0xc0, 0xfa,
++	9, 2, 0x3e, 0, 2, 4, 7, 0xc0, 0xfa,
 +	9, 4, 0, 0, 3, 0x06, 0x01, 0x01, 0,
 +	7, 5, 0x02, 0x02, 0x00, 0x02, 0,
 +	7, 5, 0x81, 0x02, 0x00, 0x02, 0,
 +	7, 5, 0x83, 0x03, 0x40, 0x00, 0x0a,
 +	9, 4, 1, 0, 2, 0xff, 0xfe, 0x02, 0,
 +	7, 5, 0x04, 0x02, 0x00, 0x02, 0,
-+	7, 5, 0x85, 0x02, 0x00, 0x02, 0,
-+	9, 4, 2, 0, 0, 0xff, 0xfd, 0x01, 0,
-+	9, 4, 2, 1, 2, 0xff, 0xfd, 0x01, 0,
-+	7, 5, 0x87, 0x02, 0x00, 0x02, 0,
-+	7, 5, 0x06, 0x02, 0x00, 0x02, 0,
-+	9, 4, 2, 2, 2, 0xff, 0xfd, 0x01, 0,
-+	7, 5, 0x89, 0x02, 0x00, 0x02, 0,
-+	7, 5, 0x08, 0x02, 0x00, 0x02, 0
++	7, 5, 0x85, 0x02, 0x00, 0x02, 0
 +};
 +static const uint8_t su_hid_report[] = {
 +	0x06, 0x00, 0xff, 0x09, 0x01, 0xa1, 0x01, 0x75, 0x08, 0x26, 0x80, 0x00,
@@ -9376,12 +9365,6 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +	}
 +	if (su_active_config == 2u && index == 1u && alt == 1u) {
 +		rc = su_ep_admit(0x81u, 1u, 0xc0u, 4u);
-+	} else if (su_active_config == 4u && index == 2u && alt == 1u) {
-+		rc = su_ep_admit(0x87u, 2u, 0x200u, 0u);
-+		rc |= su_ep_admit(0x06u, 2u, 0x200u, 0u);
-+	} else if (su_active_config == 4u && index == 2u && alt == 2u) {
-+		rc = su_ep_admit(0x89u, 2u, 0x200u, 0u);
-+		rc |= su_ep_admit(0x08u, 2u, 0x200u, 0u);
 +	} else {
 +		return -1;
 +	}
