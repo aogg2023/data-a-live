@@ -9703,13 +9703,13 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +	}
 +	if (!match && bm == 0xc0u && req == 0x45u && value == 0u &&
 +	    index == 0u && length == 1u) {
-+		su_reply[0] = 0x05u;
++		su_reply[0] = 0x04u;
 +		su_in_src = su_reply;
 +		su_in_total = 1u;
 +		su_in_len = 1u;
 +		su_cfg = 1;
 +		su_ctrl = 1;
-+		printf("SONGYUAN DWC3: APPLE_MODE byte=05\n");
++		printf("SONGYUAN DWC3: APPLE_MODE byte=04\n");
 +		(void)pandora_log_sync();
 +		return;
 +	}
