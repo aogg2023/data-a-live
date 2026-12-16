@@ -6267,7 +6267,7 @@ new file mode 100644
 index 0000000000000000000000000000000000000000..0000000000000000000000000000000000000000
 --- /dev/null
 +++ b/bsd/dev/songyuan_usb_hw.c
-@@ -0,0 +1,3976 @@
+@@ -0,0 +1,3986 @@
 +/*
 + * songyuan USB hardware bring-up for boot-arg usb=1.
 + * Register values are this phone's Android contract (USB_PLAN.md section 2).
@@ -7984,18 +7984,20 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +}
 +
 +/*
-+ * 18-byte device descriptor for the nub description in SongyuanUsbNub.cpp:
-+ * vendor 0x05ac, product 0x12a8, four configurations, class and strings absent.
-+ * bMaxPacketSize0 is 64, the EP0 size su_ep0_config already programmed.
++ * 18-byte device descriptor. vendor-id 0x05ac, product-id 0x12a8 and
++ * product-version 0x1003 are the usb-device node in DeviceTree.d22ap.
 + * bcdUSB 0x0200 is the high-speed link (DCFG speed 0, CONNECTSPD 0).
-+ * bcdDevice is 0 because that description has no version key.
++ * bMaxPacketSize0 is 64, the EP0 size su_ep0_config already programmed.
++ * String 1 is vendor-string "Apple Inc.". String 2 is Pccaproduct-string
++ * "iPhone". String 3 is this board's serial a928b15f. The device tree
++ * serial-number property is the syscfg placeholder, not a concrete value.
 + */
 +static int
 +songyuan_ep0_send_device_descriptor(void)
 +{
 +	static const uint8_t desc[18] = {
 +		18, 1, 0x00, 0x02, 0, 0, 0, 64,
-+		0xac, 0x05, 0xa8, 0x12, 0x00, 0x00, 0, 0, 0, 4
++		0xac, 0x05, 0xa8, 0x12, 0x03, 0x10, 1, 2, 3, 4
 +	};
 +	volatile uint8_t *dst = (volatile uint8_t *)su_trb + 192u;
 +	volatile uint32_t *t = (volatile uint32_t *)(su_trb + 128u);
@@ -8064,27 +8066,29 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 + * configuration whose endpoints, packet sizes and interval match the
 + * bytes recovered here. The empty interface+0xa8 getter path stores FF.
 + *
++ * iConfiguration is 4..7. Strings 1..3 are the device strings above.
++ * String 4 is "PTP", 5 is "iPod USB Interface", 6 and 7 are
++ * "PTP + Apple Mobile Device" from stdMuxPTPEthValIDA.
 + * Index 1 is audio. Its endpoint list was not recovered, so the three
 + * interfaces stay at zero endpoints. Index 3 does not advertise an
-+ * Ethernet interface: those endpoints were not recovered, and a class-0
-+ * placeholder made Windows read a configuration it would not select.
++ * Ethernet interface: those endpoints were not recovered.
 + * Index 3 is PTP + Mux with bConfigurationValue 4.
 + */
 +static const uint8_t su_cfg_ptp[] = {
-+	9, 2, 0x27, 0, 1, 1, 1, 0xc0, 0xfa,
++	9, 2, 0x27, 0, 1, 1, 4, 0xc0, 0xfa,
 +	9, 4, 0, 0, 3, 0x06, 0x01, 0x01, 0,
 +	7, 5, 0x02, 0x02, 0x00, 0x02, 0,
 +	7, 5, 0x81, 0x02, 0x00, 0x02, 0,
 +	7, 5, 0x83, 0x03, 0x40, 0x00, 0x0a
 +};
 +static const uint8_t su_cfg_audio[] = {
-+	9, 2, 0x24, 0, 3, 2, 2, 0xc0, 0xfa,
++	9, 2, 0x24, 0, 3, 2, 5, 0xc0, 0xfa,
 +	9, 4, 0, 0, 0, 0, 0, 0, 0,
 +	9, 4, 1, 0, 0, 0, 0, 0, 0,
 +	9, 4, 2, 0, 0, 0, 0, 0, 0
 +};
 +static const uint8_t su_cfg_ptp_mux[] = {
-+	9, 2, 0x3e, 0, 2, 3, 3, 0xc0, 0xfa,
++	9, 2, 0x3e, 0, 2, 3, 6, 0xc0, 0xfa,
 +	9, 4, 0, 0, 3, 0x06, 0x01, 0x01, 0,
 +	7, 5, 0x02, 0x02, 0x00, 0x02, 0,
 +	7, 5, 0x81, 0x02, 0x00, 0x02, 0,
@@ -8094,7 +8098,7 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +	7, 5, 0x85, 0x02, 0x00, 0x02, 0
 +};
 +static const uint8_t su_cfg_ptp_mux_eth[] = {
-+	9, 2, 0x3e, 0, 2, 4, 4, 0xc0, 0xfa,
++	9, 2, 0x3e, 0, 2, 4, 7, 0xc0, 0xfa,
 +	9, 4, 0, 0, 3, 0x06, 0x01, 0x01, 0,
 +	7, 5, 0x02, 0x02, 0x00, 0x02, 0,
 +	7, 5, 0x81, 0x02, 0x00, 0x02, 0,
@@ -9627,11 +9631,17 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +			n = 4u;
 +		} else {
 +			if (idx == 1u) {
-+				text = "PTP";
++				text = "Apple Inc.";
 +			} else if (idx == 2u) {
-+				text = "Audio";
-+			} else if (idx == 3u || idx == 4u) {
-+				text = "PTP Mux";
++				text = "iPhone";
++			} else if (idx == 3u) {
++				text = "a928b15f";
++			} else if (idx == 4u) {
++				text = "PTP";
++			} else if (idx == 5u) {
++				text = "iPod USB Interface";
++			} else if (idx == 6u || idx == 7u) {
++				text = "PTP + Apple Mobile Device";
 +			}
 +			if (text == NULL) {
 +				su_ep0_stall("string");
