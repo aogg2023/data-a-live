@@ -6267,7 +6267,7 @@ new file mode 100644
 index 0000000000000000000000000000000000000000..0000000000000000000000000000000000000000
 --- /dev/null
 +++ b/bsd/dev/songyuan_usb_hw.c
-@@ -0,0 +1,3986 @@
+@@ -0,0 +1,4093 @@
 +/*
 + * songyuan USB hardware bring-up for boot-arg usb=1.
 + * Register values are this phone's Android contract (USB_PLAN.md section 2).
@@ -6461,7 +6461,7 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +static unsigned su_host_len;
 +static unsigned su_zlp;
 +static uint8_t su_reply[2];
-+static uint8_t su_str_buf[64];
++static uint8_t su_str_buf[128];
 +/*
 + * su_ctrl 5 waits for the no-data Status IN. su_ctrl 6 is that Status IN
 + * after STARTTRANSFER, so its XferComplete is not the descriptor DATA IN.
@@ -8067,12 +8067,27 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 + * bytes recovered here. The empty interface+0xa8 getter path stores FF.
 + *
 + * iConfiguration is 4..7. Strings 1..3 are the device strings above.
-+ * String 4 is "PTP", 5 is "iPod USB Interface", 6 and 7 are
-+ * "PTP + Apple Mobile Device" from stdMuxPTPEthValIDA.
-+ * Index 1 is audio. Its endpoint list was not recovered, so the three
-+ * interfaces stay at zero endpoints. Index 3 does not advertise an
-+ * Ethernet interface: those endpoints were not recovered.
-+ * Index 3 is PTP + Mux with bConfigurationValue 4.
++ * String 4 is "PTP", 5 is "iPod USB Interface", 6 is
++ * "PTP + Apple Mobile Device". String 7 is the index-3 description
++ * "PTP + Apple Mobile Device + Apple USB Ethernet".
++ *
++ * Index 1 is USBAudioControl + USBAudioStreaming + IapOverUsbHid.
++ * Audio control class 01 01 00 and the 30-byte class-specific block are
++ * the stores at 0xfffffff0060b1550. Streaming calls setClass(01 02 00)
++ * twice, then one isochronous IN on alternate 1: type 1, direction 1,
++ * max packet 0xc0, interval 4, attribute argument 1, so bmAttributes is
++ * 0x05. The 42-byte streaming block and 7-byte class endpoint are the
++ * stores at 0xfffffff0060b18ec. HID is setClass(03 00 00) once and one
++ * interrupt IN, max packet 0x40, interval 1, at 0xfffffff006bb6434.
++ * The 9-byte HID descriptor is the high-speed template at
++ * 0xfffffff007bb3a71 (report length 0xd0).
++ *
++ * Index 3 adds AppleUSBEthernet after PTP and Mux. setClass(FF FD 01)
++ * runs three times at 0xfffffff005cfee60. Alternate 0 has no endpoints.
++ * Alternates 1 and 2 each get a bulk IN and a bulk OUT, max packet -1
++ * (speed-table 0x200) and interval 0. The attribute argument is the
++ * alternate number, so bmAttributes is 0x06 then 0x0a. Addresses
++ * continue the per-configuration IN/OUT cursor used by PTP and Mux.
 + */
 +static const uint8_t su_cfg_ptp[] = {
 +	9, 2, 0x27, 0, 1, 1, 4, 0xc0, 0xfa,
@@ -8082,10 +8097,23 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +	7, 5, 0x83, 0x03, 0x40, 0x00, 0x0a
 +};
 +static const uint8_t su_cfg_audio[] = {
-+	9, 2, 0x24, 0, 3, 2, 5, 0xc0, 0xfa,
-+	9, 4, 0, 0, 0, 0, 0, 0, 0,
-+	9, 4, 1, 0, 0, 0, 0, 0, 0,
-+	9, 4, 2, 0, 0, 0, 0, 0, 0
++	9, 2, 0x93, 0, 3, 2, 5, 0xc0, 0xfa,
++	9, 4, 0, 0, 0, 0x01, 0x01, 0x00, 0,
++	9, 0x24, 0x01, 0x00, 0x01, 0x1e, 0x00, 0x01, 0x01,
++	0x0c, 0x24, 0x02, 0x01, 0x01, 0x02, 0x02, 0x02, 0x03, 0x00, 0x00, 0x00,
++	9, 0x24, 0x03, 0x02, 0x01, 0x01, 0x01, 0x01, 0x00,
++	9, 4, 1, 0, 0, 0x01, 0x02, 0x00, 0,
++	9, 4, 1, 1, 1, 0x01, 0x02, 0x00, 0,
++	7, 0x24, 0x01, 0x02, 0x01, 0x01, 0x00,
++	0x23, 0x24, 0x02, 0x01, 0x02, 0x02, 0x10, 0x09,
++	0x40, 0x1f, 0x00, 0x11, 0x2b, 0x00, 0xe0, 0x2e, 0x00,
++	0x80, 0x3e, 0x00, 0x22, 0x56, 0x00, 0xc0, 0x5d, 0x00,
++	0x00, 0x7d, 0x00, 0x44, 0xac, 0x00, 0x80, 0xbb, 0x00,
++	7, 5, 0x81, 0x05, 0xc0, 0x00, 4,
++	7, 0x25, 0x01, 0x01, 0x00, 0x00, 0x00,
++	9, 4, 2, 0, 1, 0x03, 0x00, 0x00, 0,
++	9, 0x21, 0x11, 0x01, 0x00, 0x01, 0x22, 0xd0, 0x00,
++	7, 5, 0x83, 0x03, 0x40, 0x00, 1
 +};
 +static const uint8_t su_cfg_ptp_mux[] = {
 +	9, 2, 0x3e, 0, 2, 3, 6, 0xc0, 0xfa,
@@ -8098,14 +8126,41 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +	7, 5, 0x85, 0x02, 0x00, 0x02, 0
 +};
 +static const uint8_t su_cfg_ptp_mux_eth[] = {
-+	9, 2, 0x3e, 0, 2, 4, 7, 0xc0, 0xfa,
++	9, 2, 0x75, 0, 3, 4, 7, 0xc0, 0xfa,
 +	9, 4, 0, 0, 3, 0x06, 0x01, 0x01, 0,
 +	7, 5, 0x02, 0x02, 0x00, 0x02, 0,
 +	7, 5, 0x81, 0x02, 0x00, 0x02, 0,
 +	7, 5, 0x83, 0x03, 0x40, 0x00, 0x0a,
 +	9, 4, 1, 0, 2, 0xff, 0xfe, 0x02, 0,
 +	7, 5, 0x04, 0x02, 0x00, 0x02, 0,
-+	7, 5, 0x85, 0x02, 0x00, 0x02, 0
++	7, 5, 0x85, 0x02, 0x00, 0x02, 0,
++	9, 4, 2, 0, 0, 0xff, 0xfd, 0x01, 0,
++	9, 4, 2, 1, 2, 0xff, 0xfd, 0x01, 0,
++	7, 5, 0x87, 0x06, 0x00, 0x02, 0,
++	7, 5, 0x06, 0x06, 0x00, 0x02, 0,
++	9, 4, 2, 2, 2, 0xff, 0xfd, 0x01, 0,
++	7, 5, 0x89, 0x0a, 0x00, 0x02, 0,
++	7, 5, 0x08, 0x0a, 0x00, 0x02, 0
++};
++static const uint8_t su_hid_report[] = {
++	0x06, 0x00, 0xff, 0x09, 0x01, 0xa1, 0x01, 0x75, 0x08, 0x26, 0x80, 0x00,
++	0x15, 0x00, 0x09, 0x01, 0x85, 0x01, 0x95, 0x05, 0x82, 0x02, 0x01, 0x09,
++	0x01, 0x85, 0x02, 0x95, 0x09, 0x82, 0x02, 0x01, 0x09, 0x01, 0x85, 0x03,
++	0x95, 0x0d, 0x82, 0x02, 0x01, 0x09, 0x01, 0x85, 0x04, 0x95, 0x11, 0x82,
++	0x02, 0x01, 0x09, 0x01, 0x85, 0x05, 0x95, 0x19, 0x82, 0x02, 0x01, 0x09,
++	0x01, 0x85, 0x06, 0x95, 0x31, 0x82, 0x02, 0x01, 0x09, 0x01, 0x85, 0x07,
++	0x95, 0x5f, 0x82, 0x02, 0x01, 0x09, 0x01, 0x85, 0x08, 0x95, 0xc1, 0x82,
++	0x02, 0x01, 0x09, 0x01, 0x85, 0x09, 0x96, 0x01, 0x01, 0x82, 0x02, 0x01,
++	0x09, 0x01, 0x85, 0x0a, 0x96, 0x81, 0x01, 0x82, 0x02, 0x01, 0x09, 0x01,
++	0x85, 0x0b, 0x96, 0x01, 0x02, 0x82, 0x02, 0x01, 0x09, 0x01, 0x85, 0x0c,
++	0x96, 0xff, 0x02, 0x82, 0x02, 0x01, 0x09, 0x01, 0x85, 0x0d, 0x95, 0x05,
++	0x92, 0x02, 0x01, 0x09, 0x01, 0x85, 0x0e, 0x95, 0x09, 0x92, 0x02, 0x01,
++	0x09, 0x01, 0x85, 0x0f, 0x95, 0x0d, 0x92, 0x02, 0x01, 0x09, 0x01, 0x85,
++	0x10, 0x95, 0x11, 0x92, 0x02, 0x01, 0x09, 0x01, 0x85, 0x11, 0x95, 0x19,
++	0x92, 0x02, 0x01, 0x09, 0x01, 0x85, 0x12, 0x95, 0x31, 0x92, 0x02, 0x01,
++	0x09, 0x01, 0x85, 0x13, 0x95, 0x5f, 0x92, 0x02, 0x01, 0x09, 0x01, 0x85,
++	0x14, 0x95, 0xc1, 0x92, 0x02, 0x01, 0x09, 0x01, 0x85, 0x15, 0x95, 0xff,
++	0x92, 0x02, 0x01, 0xc0
 +};
 +
 +static int
@@ -8120,7 +8175,7 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +	unsigned i, n = su_in_len;
 +	int ret;
 +
-+	if (desc == NULL || n == 0u || n > total || total > 128u) {
++	if (desc == NULL || n == 0u || n > total || total > 224u) {
 +		return -1;
 +	}
 +	if ((data >> 32) == 0 || data + n > su_trb_pa + 0x1000ull ||
@@ -8141,7 +8196,7 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +	t[3] = (5u << 4) | 1u | 2u | (1u << 10) | (1u << 11);
 +	__asm__ volatile("dsb sy" ::: "memory");
 +	flush_dcache64(trb, 64, 1);
-+	flush_dcache64(data, 64, 1);
++	flush_dcache64(data, (n + 63u) & ~63u, 1);
 +	printf("SONGYUAN DWC3: CONFIG_DESC_DMA lo=%08x hi=%08x len=%u total=%u bytes",
 +	    (uint32_t)data, (uint32_t)(data >> 32), n, total);
 +	for (i = 0; i < total; i++) {
@@ -8314,7 +8369,7 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +	if (phys & 1u) {
 +		p0 |= (phys >> 1) << 17;
 +	}
-+	if (type == 3u && interval != 0u) {
++	if ((type == 1u || type == 3u) && interval != 0u) {
 +		p1 |= ((interval - 1u) & 0xffu) << 16;
 +	}
 +	printf("SONGYUAN DWC3: EP_ENABLE addr=%02x phys=%u type=%u mps=%u "
@@ -9296,11 +9351,50 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +}
 +
 +static int
++su_ep_admit(unsigned addr, unsigned type, unsigned mps, unsigned interval)
++{
++	uint32_t pena;
++
++	if (su_ep_enable(addr, type, mps, interval) != 0) {
++		return -1;
++	}
++	pena = su_rd(su_dwc, 0xc720);
++	su_wr(su_dwc, 0xc720, pena | (1u << su_phys_ep(addr)));
++	return 0;
++}
++
++static int
++su_apply_alt(unsigned index, unsigned alt)
++{
++	int rc = 0;
++
++	if (alt == 0u) {
++		return 0;
++	}
++	if (su_active_config == 2u && index == 1u && alt == 1u) {
++		rc = su_ep_admit(0x81u, 1u, 0xc0u, 4u);
++	} else if (su_active_config == 4u && index == 2u && alt == 1u) {
++		rc = su_ep_admit(0x87u, 2u, 0x200u, 0u);
++		rc |= su_ep_admit(0x06u, 2u, 0x200u, 0u);
++	} else if (su_active_config == 4u && index == 2u && alt == 2u) {
++		rc = su_ep_admit(0x89u, 2u, 0x200u, 0u);
++		rc |= su_ep_admit(0x08u, 2u, 0x200u, 0u);
++	} else {
++		return -1;
++	}
++	return rc;
++}
++
++static int
 +su_program_config(unsigned value)
 +{
 +	uint32_t mask = 3u;
 +	int rc = 0;
 +
++	if (value == 2u) {
++		rc |= su_ep_enable(0x83u, 3u, 0x40u, 1u);
++		mask |= 1u << 7;
++	}
 +	if (value == 1u || value == 3u || value == 4u) {
 +		rc |= su_ep_enable(0x02u, 2u, 0x200u, 0u);
 +		rc |= su_ep_enable(0x81u, 2u, 0x200u, 0u);
@@ -9319,7 +9413,7 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +		return -1;
 +	}
 +	su_wr(su_dwc, 0xc720, mask);
-+	if (value == 1u || value == 3u || value == 4u) {
++	if (value == 1u || value == 2u || value == 3u || value == 4u) {
 +		su_eps_live = 1;
 +	}
 +	rc = su_pipes_for_config(value);
@@ -9593,14 +9687,14 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +		return;
 +	}
 +	if (!match && bm == 0x01u && req == 0x0bu && length == 0u) {
-+		if (value != 0u) {
++		if (su_apply_alt(index, value) != 0) {
 +			su_ep0_stall("set_interface");
 +			return;
 +		}
 +		su_ctrl = SU_CTRL_STATUS_IN_PENDING;
 +		su_feature_pending = 3u;
 +		su_cfg_pending = 0;
-+		printf("SONGYUAN DWC3: SET_INTERFACE index=%u alt=0\n", index);
++		printf("SONGYUAN DWC3: SET_INTERFACE index=%u alt=%u\n", index, value);
 +		(void)pandora_log_sync();
 +		return;
 +	}
@@ -9613,6 +9707,17 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +		su_cfg = 1;
 +		su_ctrl = 1;
 +		printf("SONGYUAN DWC3: APPLE_MODE byte=05\n");
++		(void)pandora_log_sync();
++		return;
++	}
++	if (!match && bm == 0x81u && req == 0x06u && (value >> 8) == 0x22u &&
++	    length != 0u) {
++		su_in_src = su_hid_report;
++		su_in_total = sizeof(su_hid_report);
++		su_in_len = length < su_in_total ? length : su_in_total;
++		su_cfg = 1;
++		su_ctrl = 1;
++		printf("SONGYUAN DWC3: HID_REPORT index=%u send=%u\n", index, su_in_len);
 +		(void)pandora_log_sync();
 +		return;
 +	}
@@ -9640,14 +9745,16 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +				text = "PTP";
 +			} else if (idx == 5u) {
 +				text = "iPod USB Interface";
-+			} else if (idx == 6u || idx == 7u) {
++			} else if (idx == 6u) {
 +				text = "PTP + Apple Mobile Device";
++			} else if (idx == 7u) {
++				text = "PTP + Apple Mobile Device + Apple USB Ethernet";
 +			}
 +			if (text == NULL) {
 +				su_ep0_stall("string");
 +				return;
 +			}
-+			while (text[n] != '\0' && n < 30u) {
++			while (text[n] != '\0' && n < 60u) {
 +				n++;
 +			}
 +			su_str_buf[0] = (uint8_t)(2u + n * 2u);
