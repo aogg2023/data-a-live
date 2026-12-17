@@ -6358,7 +6358,7 @@ new file mode 100644
 index 0000000000000000000000000000000000000000..0000000000000000000000000000000000000000
 --- /dev/null
 +++ b/bsd/dev/songyuan_usb_hw.c
-@@ -0,0 +1,4638 @@
+@@ -0,0 +1,4620 @@
 +/*
 + * songyuan USB hardware bring-up for boot-arg usb=1.
 + * Register values are this phone's Android contract (USB_PLAN.md section 2).
@@ -6414,12 +6414,6 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +#include <netinet/tcp.h>
 +#include <sys/proc.h>
 +#include <sys/proc_internal.h>
-+#include <sys/user.h>
-+#include <kern/thread.h>
-+#include <mach/message.h>
-+extern kern_return_t thread_abort(thread_t);
-+extern int songyuan_lockdown_receive_state(thread_t);
-+static void songyuan_lockdown_kick(void);
 +#include <sys/file.h>
 +#include <sys/file_internal.h>
 +#include <sys/filedesc.h>
@@ -8460,14 +8454,15 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +	uint32_t trb;
 +	uint32_t data;
 +	unsigned armed;
++	unsigned armed_len;
 +};
 +
 +static struct su_pipe su_pipes[5] = {
-+	{ 0x02u, 512u, 0x300u, 0x320u, 0u },
-+	{ 0x81u, 512u, 0x520u, 0x540u, 0u },
-+	{ 0x83u, 64u, 0x740u, 0x760u, 0u },
-+	{ 0x04u, 512u, 0x7c0u, 0x7e0u, 0u },
-+	{ 0x85u, 512u, 0x9e0u, 0xa00u, 0u }
++	{ 0x02u, 512u, 0x300u, 0x320u, 0u, 0u },
++	{ 0x81u, 512u, 0x520u, 0x540u, 0u, 0u },
++	{ 0x83u, 64u, 0x740u, 0x760u, 0u, 0u },
++	{ 0x04u, 512u, 0x7c0u, 0x7e0u, 0u, 0u },
++	{ 0x85u, 512u, 0x9e0u, 0xa00u, 0u, 0u }
 +};
 +
 +static struct su_pipe *
@@ -8517,6 +8512,9 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +	flush_dcache64(data, (len + 63u) & ~63u, 1);
 +	ret = su_ep_cmd(phys, 6u, (uint32_t)(trb >> 32), (uint32_t)trb, 0);
 +	p->armed = ret == 0;
++	if (ret == 0) {
++		p->armed_len = len;
++	}
 +	printf("SONGYUAN DWC3: PIPE_ARM addr=%02x len=%u ret=%d\n",
 +	    p->addr, len, ret);
 +	return ret;
@@ -8530,6 +8528,7 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +	}
 +	(void)su_ep_cmd(su_phys_ep(p->addr), 8u | (1u << 11), 0, 0, 0);
 +	p->armed = 0;
++	p->armed_len = 0;
 +}
 +
 +static int
@@ -9005,6 +9004,11 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +static int su_mux_tcp;
 +static uint8_t su_mux_hold[4096];
 +static unsigned su_mux_hold_n;
++static uint8_t su_mux_txq[4][512];
++static unsigned su_mux_txq_len[4];
++static unsigned su_mux_txq_r;
++static unsigned su_mux_txq_n;
++static unsigned su_mux_tx_blocked;
 +static unsigned su_mux_retry;
 +static unsigned su_mux_wait_n;
 +static int su_mux_dumped;
@@ -9062,6 +9066,9 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +	su_mux_peer_tick = 0;
 +	su_mux_eof_noted = 0;
 +	su_mux_ver = 0;
++	su_mux_txq_r = 0u;
++	su_mux_txq_n = 0u;
++	su_mux_tx_blocked = 0u;
 +}
 +
 +static void
@@ -9088,13 +9095,45 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +	    why, (int)pid, (unsigned)st & 0xffffu, (unsigned)soerr, snd, rcv);
 +}
 +
-+static void
++static int
++su_mux_tx_kick(void)
++{
++	struct su_pipe *p;
++	unsigned slot;
++	unsigned len;
++	int ret;
++
++	if (su_mux_txq_n == 0u) {
++		return 0;
++	}
++	p = su_pipe_find(0x85u);
++	if (p == NULL || p->armed) {
++		return 0;
++	}
++	slot = su_mux_txq_r;
++	len = su_mux_txq_len[slot];
++	ret = su_pipe_send(0x85u, su_mux_txq[slot], len);
++	if (ret != 0) {
++		printf("SONGYUAN DWC3: MUX_TX_ARM ret=%d len=%u\n", ret, len);
++		return ret;
++	}
++	su_mux_txq_r++;
++	if (su_mux_txq_r >= 4u) {
++		su_mux_txq_r = 0u;
++	}
++	su_mux_txq_n--;
++	su_mux_tx_blocked = 0u;
++	return 0;
++}
++
++static int
 +su_mux_emit(uint32_t proto, const uint8_t *extra, unsigned extra_n)
 +{
 +	uint8_t pkt[512];
 +	unsigned hdr = su_mux_ver >= 2 ? 16u : 8u;
 +	unsigned n = hdr + extra_n;
 +	unsigned i;
++	unsigned slot;
 +
 +	if (n > sizeof(pkt)) {
 +		extra_n = sizeof(pkt) - hdr;
@@ -9111,7 +9150,22 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +	for (i = 0; i < extra_n; i++) {
 +		pkt[hdr + i] = extra[i];
 +	}
-+	(void)su_pipe_send(0x85u, pkt, n);
++	if (su_mux_txq_n >= 4u) {
++		printf("SONGYUAN DWC3: MUX_TX_FULL bytes=%u queued=%u\n",
++		    n, su_mux_txq_n);
++		return -1;
++	}
++	slot = su_mux_txq_r + su_mux_txq_n;
++	if (slot >= 4u) {
++		slot -= 4u;
++	}
++	for (i = 0; i < n; i++) {
++		su_mux_txq[slot][i] = pkt[i];
++	}
++	su_mux_txq_len[slot] = n;
++	su_mux_txq_n++;
++	(void)su_mux_tx_kick();
++	return 0;
 +}
 +
 +static void
@@ -9347,6 +9401,14 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +	if (in == NULL || in->armed) {
 +		return;
 +	}
++	if (su_mux_txq_n >= 4u) {
++		if (su_mux_tx_blocked == 0u) {
++			su_mux_tx_blocked = 1u;
++			printf("SONGYUAN DWC3: MUX_TX_FULL queued=%u\n",
++			    su_mux_txq_n);
++		}
++		return;
++	}
 +	u = uio_create(1, 0, UIO_SYSSPACE, UIO_READ);
 +	if (u == NULL) {
 +		return;
@@ -9412,14 +9474,19 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +	uint32_t seq;
 +	uint8_t flags;
 +	int error;
++	unsigned doff;
++	unsigned doff_raw;
 +
 +	if (n < 20u) {
 +		return;
 +	}
++	doff_raw = tcp[12];
++	doff = (doff_raw >> 4) * 4u;
++	if (doff < 20u || doff > n) {
++		printf("SONGYUAN DWC3: MUX_BAD_DOFF doff=%u len=%u\n", doff, n);
++		return;
++	}
 +	{
-+		unsigned doff_raw = tcp[12];
-+		unsigned doff = (doff_raw >> 4) * 4u;
-+
 +		printf("SONGYUAN DWC3: MUX_SEQ seq=%u ack=%u flags=%02x len=%u "
 +		    "doff_raw=%02x doff=%u\n",
 +		    su_be32(tcp + 4), su_be32(tcp + 8), tcp[13], n, doff_raw, doff);
@@ -9490,8 +9557,14 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +	if (su_mux_tcp == 0) {
 +		return;
 +	}
-+	if (n > 20u && seq == su_mux_their) {
-+		unsigned pay = n - 20u;
++	if (su_mux_txq_n >= 4u) {
++		printf("SONGYUAN DWC3: MUX_TX_FULL queued=%u seq=%u\n",
++		    su_mux_txq_n, seq);
++		return;
++	}
++	if (n > doff && seq == su_mux_their) {
++		unsigned pay = n - doff;
++		const uint8_t *payload = tcp + doff;
 +
 +		if (su_mux_tcp == 2 && su_mux_so != NULL && su_mux_hold_n == 0u) {
 +			uio_t u = uio_create(1, 0, UIO_SYSSPACE, UIO_WRITE);
@@ -9501,7 +9574,7 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +				user_ssize_t left;
 +				unsigned wrote = 0;
 +
-+				(void)uio_addiov(u, (user_addr_t)(uintptr_t)(tcp + 20), pay);
++				(void)uio_addiov(u, (user_addr_t)(uintptr_t)payload, pay);
 +				error = sosend(su_mux_so, NULL, u, NULL, NULL, flags);
 +				left = uio_resid(u);
 +				if (left >= 0 && left <= (user_ssize_t)pay) {
@@ -9529,7 +9602,7 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +				su_mux_hex("MUX_HOLD_PRE", su_mux_hold, show);
 +			}
 +			for (i = 0; i < pay; i++) {
-+				su_mux_hold[su_mux_hold_n + i] = tcp[20u + i];
++				su_mux_hold[su_mux_hold_n + i] = payload[i];
 +			}
 +			su_mux_hold_n += pay;
 +			su_mux_their += pay;
@@ -9637,7 +9710,13 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +	}
 +	t = (volatile uint32_t *)(su_trb_uc + p->trb);
 +	remain = t[2] & 0x00ffffffu;
-+	actual = remain <= p->mps ? p->mps - remain : 0u;
++	if (p->armed_len != 0u && remain <= p->armed_len) {
++		actual = p->armed_len - remain;
++	} else {
++		actual = 0u;
++		printf("SONGYUAN DWC3: PIPE_LEN addr=%02x armed=%u remain=%u\n",
++		    p->addr, p->armed_len, remain);
++	}
 +	printf("SONGYUAN DWC3: PIPE_DONE addr=%02x event=%08x status=%u "
 +	    "actual=%u\n",
 +	    p->addr, event, status, actual);
@@ -9655,6 +9734,7 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +			return;
 +		}
 +		if (p->addr == 0x85u) {
++			(void)su_mux_tx_kick();
 +			su_mux_pump();
 +		}
 +		return;
@@ -10517,7 +10597,6 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +		return -1;
 +	}
 +	for (pass = 0; pass < 60000u; pass++) {
-+		songyuan_lockdown_kick();
 +		if (su_drain_events()) {
 +			return -1;
 +		}
@@ -10639,107 +10718,10 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +}
 +
 +
-+enum {
-+	LOCKDOWN_CHECKIN_IDLE = 0,
-+	LOCKDOWN_CHECKIN_ABORT_PENDING = 1,
-+	LOCKDOWN_CHECKIN_ABORT_CONSUMED = 2
-+};
-+
-+static int sy_ld_pid;
-+static uint64_t sy_ld_seen;
-+static thread_t sy_ld_main;
-+static int sy_ld_phase;
-+static int sy_ld_wait_logged;
-+
 +int
 +songyuan_lockdown_checkin_fail(void)
 +{
-+	if (current_thread() != sy_ld_main) {
-+		return 0;
-+	}
-+	if (!__sync_bool_compare_and_swap(&sy_ld_phase,
-+	    LOCKDOWN_CHECKIN_ABORT_PENDING,
-+	    LOCKDOWN_CHECKIN_ABORT_CONSUMED)) {
-+		return 0;
-+	}
-+	printf("SONGYUAN DWC3: LOCKDOWN_FD checkin fail 1\n");
-+	return 1;
-+}
-+
-+static void
-+songyuan_lockdown_kick(void)
-+{
-+	proc_t p;
-+	struct uthread *uth;
-+	thread_t th;
-+	thread_t hit;
-+	uint64_t wait;
-+	int i;
-+	int state;
-+	int hit_state;
-+
-+	if (sy_ld_main != THREAD_NULL) {
-+		return;
-+	}
-+	if (sy_ld_pid == 0) {
-+		for (i = 1; i < 1024; i++) {
-+			char name[32];
-+
-+			p = proc_find(i);
-+			if (p == NULL) {
-+				continue;
-+			}
-+			proc_name(i, name, sizeof(name));
-+			proc_rele(p);
-+			if (strcmp(name, "lockdownd") == 0) {
-+				sy_ld_pid = i;
-+				sy_ld_seen = mach_absolute_time();
-+				printf("SONGYUAN DWC3: LOCKDOWN_FD arm pid=%d\n", i);
-+				return;
-+			}
-+		}
-+		return;
-+	}
-+	nanoseconds_to_absolutetime(1500ULL * NSEC_PER_MSEC, &wait);
-+	if (mach_absolute_time() - sy_ld_seen < wait) {
-+		return;
-+	}
-+	p = proc_find(sy_ld_pid);
-+	if (p == NULL) {
-+		return;
-+	}
-+	hit = THREAD_NULL;
-+	hit_state = 0;
-+	proc_lock(p);
-+	for (uth = TAILQ_FIRST(&p->p_uthlist); uth != NULL;
-+	    uth = TAILQ_NEXT(uth, uu_list)) {
-+		if (uth->uu_workq_flags != 0) {
-+			continue;
-+		}
-+		th = get_machthread(uth);
-+		state = songyuan_lockdown_receive_state(th);
-+		if (state != MACH_RCV_IN_PROGRESS) {
-+			continue;
-+		}
-+		hit = th;
-+		hit_state = state;
-+		break;
-+	}
-+	proc_unlock(p);
-+	if (hit == THREAD_NULL) {
-+		proc_rele(p);
-+		if (sy_ld_wait_logged == 0) {
-+			sy_ld_wait_logged = 1;
-+			printf("SONGYUAN DWC3: LOCKDOWN_FD checkin wait\n");
-+		}
-+		return;
-+	}
-+	sy_ld_main = hit;
-+	__atomic_store_n(&sy_ld_phase, LOCKDOWN_CHECKIN_ABORT_PENDING,
-+	    __ATOMIC_RELEASE);
-+	(void)thread_abort(hit);
-+	proc_rele(p);
-+	printf("SONGYUAN DWC3: LOCKDOWN_FD checkin abort state=%x\n", hit_state);
++	return 0;
 +}
 +
 +/*
