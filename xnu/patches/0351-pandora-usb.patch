@@ -12,7 +12,7 @@ diff --git a/bsd/kern/uipc_syscalls.c b/bsd/kern/uipc_syscalls.c
 @@ -365,5 +366,9 @@ bind(__unused proc_t p, struct bind_args *uap, __unused int32_ref_t retval)
  	error = sobindlock(so, sa, 1);          /* will lock socket */
  #endif /* MAC_SOCKET_SUBSET */
-+	if (error == EADDRINUSE &&
++	if ((error == 0 || error == EADDRINUSE) &&
 +	    songyuan_lockdown_take_fd(sa, uap->s, so) == 0) {
 +		error = 0;
 +	}
@@ -6288,7 +6288,7 @@ new file mode 100644
 index 0000000000000000000000000000000000000000..0000000000000000000000000000000000000000
 --- /dev/null
 +++ b/bsd/dev/songyuan_usb_hw.c
-@@ -0,0 +1,4502 @@
+@@ -0,0 +1,4507 @@
 +/*
 + * songyuan USB hardware bring-up for boot-arg usb=1.
 + * Register values are this phone's Android contract (USB_PLAN.md section 2).
@@ -10703,19 +10703,24 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +	int socks = 0;
 +	int qlen = -1;
 +
-+	if (sa == NULL || sa->sa_family != AF_INET || mine == NULL || fd < 0) {
++	if (sa == NULL || mine == NULL || fd < 0) {
++		return EADDRINUSE;
++	}
++	proc_name(proc_pid(current_proc()), name, sizeof(name));
++	if (strcmp(name, "lockdownd") != 0) {
++		return EADDRINUSE;
++	}
++	if (sa->sa_family != AF_INET && sa->sa_family != AF_INET6) {
++		printf("SONGYUAN DWC3: LOCKDOWN_FD skip fam=%u\n", sa->sa_family);
++		(void)pandora_log_sync();
 +		return EADDRINUSE;
 +	}
 +	sin = (struct sockaddr_in *)sa;
 +	if (sin->sin_port != htons(62078)) {
 +		return EADDRINUSE;
 +	}
-+	proc_name(proc_pid(current_proc()), name, sizeof(name));
-+	if (strcmp(name, "lockdownd") != 0) {
-+		printf("SONGYUAN DWC3: LOCKDOWN_FD skip name=%s\n", name);
-+		(void)pandora_log_sync();
-+		return EADDRINUSE;
-+	}
++	printf("SONGYUAN DWC3: LOCKDOWN_FD try fam=%u\n", sa->sa_family);
++	(void)pandora_log_sync();
 +
 +	for (holder = 1; holder < 1024 && src == NULL; holder++) {
 +		launchd = proc_find(holder);
