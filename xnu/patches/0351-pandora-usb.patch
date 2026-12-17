@@ -19,6 +19,25 @@ diff --git a/bsd/kern/uipc_syscalls.c b/bsd/kern/uipc_syscalls.c
  	if (want_free) {
  		free_sockaddr(sa);
  	}
+@@ -2524,14 +2524,18 @@
+ /* ARGSUSED */
++extern int songyuan_lockdown_adopt(int fd);
+ int
+ setsockopt(proc_ref_t p, setsockopt_args_ref_t uap,
+     __unused int32_ref_t retval)
+ {
+ 	socket_ref_t so;
+ 	struct sockopt sopt;
+ 	int error;
+ 
+ 	AUDIT_ARG(fd, uap->s);
+ 	if (uap->val == 0 && uap->valsize != 0) {
+ 		return EFAULT;
+ 	}
++	if (uap->level == 0xffff && uap->name == 0x1102) {
++		(void)songyuan_lockdown_adopt(uap->s);
++	}
+ 	/* No bounds checking on size (it's unsigned) */
 diff --git a/bsd/dev/qcomusb/LICENSE.nabu-usb-cdc b/bsd/dev/qcomusb/LICENSE.nabu-usb-cdc
 new file mode 100644
 index 0000000000000000000000000000000000000000..0000000000000000000000000000000000000000
@@ -6288,7 +6307,7 @@ new file mode 100644
 index 0000000000000000000000000000000000000000..0000000000000000000000000000000000000000
 --- /dev/null
 +++ b/bsd/dev/songyuan_usb_hw.c
-@@ -0,0 +1,4507 @@
+@@ -0,0 +1,4641 @@
 +/*
 + * songyuan USB hardware bring-up for boot-arg usb=1.
 + * Register values are this phone's Android contract (USB_PLAN.md section 2).
@@ -6317,6 +6336,13 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +	(void)fd;
 +	(void)mine;
 +	return 48;
++}
++
++int
++songyuan_lockdown_adopt(int fd)
++{
++	(void)fd;
++	return 0;
 +}
 +#else
 +#include <sys/param.h>
@@ -10792,6 +10818,133 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +		fg_drop(self, src);
 +	}
 +	printf("SONGYUAN DWC3: LOCKDOWN_FD port=62078 q=%d pid=%d\n", qlen, found);
++	(void)pandora_log_sync();
++	return 0;
++}
++
++/*
++ * ipWorker calls setsockopt(SO_OPPORTUNISTIC) on the fd check-in returned,
++ * and aborts before dispatch_resume if that fd is not a socket. bind() is
++ * not reached, so take_fd never runs. Put launchd's 62078 listener on this
++ * fd before setsockopt looks it up. An unbound socket is the fallback's
++ * new socket; leave it for bind().
++ */
++int
++songyuan_lockdown_adopt(int fd)
++{
++	proc_t launchd;
++	proc_t self;
++	struct fileglob *src = NULL;
++	struct fileglob *old;
++	struct fileproc *mfp;
++	char name[32];
++	int i;
++	int holder;
++	int found = 0;
++	int socks = 0;
++	int qlen = -1;
++
++	if (fd < 0) {
++		return 0;
++	}
++	proc_name(proc_pid(current_proc()), name, sizeof(name));
++	if (strcmp(name, "lockdownd") != 0) {
++		return 0;
++	}
++	self = current_proc();
++	proc_fdlock(self);
++	if (fd < self->p_fd.fd_nfiles &&
++	    (mfp = self->p_fd.fd_ofiles[fd]) != NULL &&
++	    mfp->fp_glob != NULL &&
++	    FILEGLOB_DTYPE(mfp->fp_glob) == DTYPE_SOCKET) {
++		struct socket *so = fp_get_data(mfp);
++		struct inpcb *inp;
++		int family;
++
++		if (so != NULL && so->so_proto != NULL &&
++		    so->so_proto->pr_domain != NULL) {
++			family = so->so_proto->pr_domain->dom_family;
++			if ((family == AF_INET || family == AF_INET6) &&
++			    (inp = sotoinpcb(so)) != NULL && inp->inp_fport == 0) {
++				if (inp->inp_lport == 0 ||
++				    inp->inp_lport == htons(62078)) {
++					proc_fdunlock(self);
++					return 0;
++				}
++			}
++		}
++	}
++	proc_fdunlock(self);
++
++	for (holder = 1; holder < 1024 && src == NULL; holder++) {
++		launchd = proc_find(holder);
++		if (launchd == NULL) {
++			continue;
++		}
++		proc_fdlock(launchd);
++		for (i = 0; i < launchd->p_fd.fd_nfiles; i++) {
++			struct fileproc *fp = launchd->p_fd.fd_ofiles[i];
++			struct socket *lso;
++			struct inpcb *inp;
++			int family;
++
++			if (fp == NULL || fp->fp_glob == NULL) {
++				continue;
++			}
++			if ((launchd->p_fd.fd_ofileflags[i] & UF_RESERVED) != 0) {
++				continue;
++			}
++			if (FILEGLOB_DTYPE(fp->fp_glob) != DTYPE_SOCKET) {
++				continue;
++			}
++			socks++;
++			lso = fp_get_data(fp);
++			if (lso == NULL || lso->so_proto == NULL ||
++			    lso->so_proto->pr_domain == NULL) {
++				continue;
++			}
++			family = lso->so_proto->pr_domain->dom_family;
++			if (family != AF_INET && family != AF_INET6) {
++				continue;
++			}
++			inp = sotoinpcb(lso);
++			if (inp == NULL || inp->inp_lport != htons(62078) ||
++			    inp->inp_fport != 0) {
++				continue;
++			}
++			src = fp->fp_glob;
++			fg_ref(launchd, src);
++			qlen = lso->so_qlen;
++			found = holder;
++			break;
++		}
++		proc_fdunlock(launchd);
++		proc_rele(launchd);
++	}
++	if (src == NULL) {
++		printf("SONGYUAN DWC3: LOCKDOWN_FD adopt miss socks=%d\n", socks);
++		(void)pandora_log_sync();
++		return 0;
++	}
++	self = current_proc();
++	proc_fdlock(self);
++	if (fd >= self->p_fd.fd_nfiles ||
++	    (mfp = self->p_fd.fd_ofiles[fd]) == NULL || mfp->fp_glob == NULL) {
++		proc_fdunlock(self);
++		fg_drop(self, src);
++		return 0;
++	}
++	old = mfp->fp_glob;
++	if (old != src) {
++		mfp->fp_glob = src;
++	}
++	proc_fdunlock(self);
++	if (old != src) {
++		fg_drop(self, old);
++	} else {
++		fg_drop(self, src);
++	}
++	printf("SONGYUAN DWC3: LOCKDOWN_FD adopt q=%d pid=%d\n", qlen, found);
 +	(void)pandora_log_sync();
 +	return 0;
 +}
