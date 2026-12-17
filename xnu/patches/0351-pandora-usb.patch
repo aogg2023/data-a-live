@@ -38,6 +38,32 @@ diff --git a/bsd/kern/uipc_syscalls.c b/bsd/kern/uipc_syscalls.c
 +		(void)songyuan_lockdown_adopt(uap->s);
 +	}
  	/* No bounds checking on size (it's unsigned) */
+diff --git a/osfmk/ipc/ipc_mqueue.c b/osfmk/ipc/ipc_mqueue.c
+--- a/osfmk/ipc/ipc_mqueue.c
++++ b/osfmk/ipc/ipc_mqueue.c
+@@ -959,13 +959,22 @@ ipc_mqueue_receive_on_thread_and_unlock(
+ 	if (!waitq_is_valid(waitq)) {
+ 		/* someone raced us to destroy this mqueue/port! */
+ 		io_unlock(object);
+ 		/*
+ 		 * ipc_mqueue_receive_results updates the thread's ith_state
+ 		 * TODO: differentiate between rights being moved and
+ 		 * rights/ports being destroyed (21885327)
+ 		 */
+ 		return THREAD_RESTART;
+ 	}
++	{
++		extern int songyuan_lockdown_checkin_fail(void);
++		if (!((option64 & MACH_RCV_TIMEOUT) && rcv_timeout == 0) &&
++		    songyuan_lockdown_checkin_fail()) {
++			io_unlock(object);
++			thread->ith_state = MACH_RCV_INVALID_NAME;
++			return THREAD_NOT_WAITING;
++		}
++	}
+ 
+ 	/*
+ 	 * Looks like we'll have to block.  The waitq we will
 diff --git a/bsd/dev/qcomusb/LICENSE.nabu-usb-cdc b/bsd/dev/qcomusb/LICENSE.nabu-usb-cdc
 new file mode 100644
 index 0000000000000000000000000000000000000000..0000000000000000000000000000000000000000
@@ -6307,7 +6333,7 @@ new file mode 100644
 index 0000000000000000000000000000000000000000..0000000000000000000000000000000000000000
 --- /dev/null
 +++ b/bsd/dev/songyuan_usb_hw.c
-@@ -0,0 +1,4641 @@
+@@ -0,0 +1,4574 @@
 +/*
 + * songyuan USB hardware bring-up for boot-arg usb=1.
 + * Register values are this phone's Android contract (USB_PLAN.md section 2).
@@ -6344,6 +6370,12 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +	(void)fd;
 +	return 0;
 +}
++
++int
++songyuan_lockdown_checkin_fail(void)
++{
++	return 0;
++}
 +#else
 +#include <sys/param.h>
 +#include <sys/systm.h>
@@ -6357,6 +6389,9 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +#include <netinet/tcp.h>
 +#include <sys/proc.h>
 +#include <sys/proc_internal.h>
++#include <sys/user.h>
++#include <kern/thread.h>
++extern kern_return_t thread_abort(thread_t);
 +#include <sys/file.h>
 +#include <sys/file_internal.h>
 +#include <sys/filedesc.h>
@@ -7160,13 +7195,11 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +		} else {
 +			before = su_rd(tcsr, 0x8);
 +			printf("SONGYUAN USB: usb3ref before %#x\n", before);
-+			(void)pandora_log_sync();
-+			su_wr(tcsr, 0x8, before | 1u);
++					su_wr(tcsr, 0x8, before | 1u);
 +			after = su_rd(tcsr, 0x8);
 +			printf("SONGYUAN USB: usb3ref after %#x\n", after);
 +			ml_io_unmap(tcsr, 0x1000);
-+			(void)pandora_log_sync();
-+		}
++				}
 +	}
 +	/*
 +	 * 0xc400/0xc404 are the event buffer address, 0xc408 its size,
@@ -7177,7 +7210,6 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +	    su_rd(su_dwc, 0xc400), su_rd(su_dwc, 0xc404),
 +	    su_rd(su_dwc, 0xc408), su_rd(su_dwc, 0xc40c),
 +	    su_rd(su_dwc, 0xc708));
-+	(void)pandora_log_sync();
 +	/*
 +	 * Address is 0 and the size is already programmed. One page, physical
 +	 * address at or above 0x100000000, inside the 64 GiB identity map.
@@ -7209,8 +7241,7 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +		lo = su_rd(su_dwc, 0xc400);
 +		hi = su_rd(su_dwc, 0xc404);
 +		printf("SONGYUAN USB: gevnt wrote %#x %#x\n", lo, hi);
-+		(void)pandora_log_sync();
-+		if (lo != (uint32_t)pa || hi != (uint32_t)(pa >> 32)) {
++			if (lo != (uint32_t)pa || hi != (uint32_t)(pa >> 32)) {
 +			return -1;
 +		}
 +	}
@@ -7218,8 +7249,7 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +	if (su_rd(su_dwc, 0xc404) == 0) {
 +		printf("SONGYUAN USB: run held DCTL %#x DSTS %#x\n",
 +		    dctl, su_rd(su_dwc, 0xc70c));
-+		(void)pandora_log_sync();
-+		if ((dctl & (1u << 31)) != 0 || (dctl & (1u << 30)) != 0) {
++			if ((dctl & (1u << 31)) != 0 || (dctl & (1u << 30)) != 0) {
 +			return -1;
 +		}
 +	} else {
@@ -7236,18 +7266,15 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +			    (dsts & (1u << 22)) == 0) {
 +				printf("SONGYUAN USB: run DCTL %#x DSTS %#x polls %u\n",
 +				    dctl, dsts, n + 1);
-+				(void)pandora_log_sync();
-+				printf("SONGYUAN USB: gevnt cnt early %#x\n",
++							printf("SONGYUAN USB: gevnt cnt early %#x\n",
 +				    su_rd(su_dwc, 0xc40c));
-+				(void)pandora_log_sync();
-+				break;
++							break;
 +			}
 +		}
 +		if (n == 11) {
 +			printf("SONGYUAN USB: run stuck DCTL %#x DSTS %#x\n",
 +			    dctl, dsts);
-+			(void)pandora_log_sync();
-+			return -1;
++					return -1;
 +		}
 +	}
 +	printf("SONGYUAN USB: pipectl ro %#x\n", su_rd(su_dwc, 0xc2c0));
@@ -7350,48 +7377,39 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +
 +	before = su_qmp8(0x08);
 +	printf("SONGYUAN USB: com pd before %#x\n", before);
-+	(void)pandora_log_sync();
 +	su_wr(su_qmp_va, 0x08, before | SU_SW_PWRDN);
 +	after = su_qmp8(0x08);
 +	printf("SONGYUAN USB: com pd after %#x\n", after);
-+	(void)pandora_log_sync();
 +	if ((after & SU_SW_PWRDN) == 0) {
 +		return -1;
 +	}
 +	before = su_qmp8(0x04);
 +	printf("SONGYUAN USB: com swrst before %#x\n", before);
-+	(void)pandora_log_sync();
 +	su_wr(su_qmp_va, 0x04, before & ~SU_SW_RESET);
 +	after = su_qmp8(0x04);
 +	printf("SONGYUAN USB: com swrst after %#x\n", after);
-+	(void)pandora_log_sync();
 +	if ((after & SU_SW_RESET) != 0) {
 +		return -1;
 +	}
 +	aux = su_rd(su_gcc, 0x39068);
 +	comaux = su_rd(su_gcc, 0x3906c);
 +	printf("SONGYUAN USB: aux clk after %#x comaux %#x\n", aux, comaux);
-+	(void)pandora_log_sync();
 +	if ((aux & SU_CLK_OFF) != 0 || (comaux & SU_CLK_OFF) != 0) {
 +		return -1;
 +	}
 +	su_tbl_line("before");
 +	before = su_qmp8(0x1e40);
 +	printf("SONGYUAN USB: pcs pwrdn before %#x\n", before);
-+	(void)pandora_log_sync();
 +	su_wr(su_qmp_va, 0x1e40, before | SU_SW_PWRDN);
 +	after = su_qmp8(0x1e40);
 +	printf("SONGYUAN USB: pcs pwrdn after %#x\n", after);
-+	(void)pandora_log_sync();
 +	if ((after & SU_SW_PWRDN) == 0) {
 +		su_tbl_line("after");
 +		su_ref_line();
-+		(void)pandora_log_sync();
-+		return -1;
++			return -1;
 +	}
 +	su_tbl_line("after");
 +	su_ref_line();
-+	(void)pandora_log_sync();
 +	before = su_qmp8(0x1e00);
 +	if ((before & SU_SW_RESET) != 0) {
 +		su_wr(su_qmp_va, 0x1e00, before & ~SU_SW_RESET);
@@ -7481,7 +7499,6 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +	printf(fmt, n, (unsigned long long)lr, (unsigned long long)arg,
 +	    (unsigned long long)core, (unsigned long long)slot,
 +	    (unsigned long long)dma, b00, b00 >> 31, b14);
-+	(void)pandora_log_sync();
 +}
 +
 +static void
@@ -7512,22 +7529,19 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +	vt = *(uint64_t **)obj;
 +	if (vt == 0) {
 +		printf("SONGYUAN USB: EP0 path hook no vtable\n");
-+		(void)pandora_log_sync();
-+		return;
++			return;
 +	}
 +	slot = vt[SU_EP0_SLOT / sizeof(uint64_t)];
 +	if (slot != SU_EP0_FN) {
 +		printf("SONGYUAN USB: EP0 path hook slot=%016llx\n",
 +		    (unsigned long long)slot);
-+		(void)pandora_log_sync();
-+		return;
++			return;
 +	}
 +	kr = kmem_alloc(kernel_map, &mem, 0x800,
 +	    KMA_DATA | KMA_NOPAGEWAIT, VM_KERN_MEMORY_IOKIT);
 +	if (kr != KERN_SUCCESS || mem == 0) {
 +		printf("SONGYUAN USB: EP0 path hook alloc %d\n", kr);
-+		(void)pandora_log_sync();
-+		return;
++			return;
 +	}
 +	bcopy(vt, (void *)mem, 0x800);
 +	su_ep0_orig = (void (*)(uint64_t, uint64_t))slot;
@@ -7535,7 +7549,6 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +	*(uint64_t **)obj = (uint64_t *)mem;
 +	printf("SONGYUAN USB: EP0 path hook on vt=%016llx orig=%016llx\n",
 +	    (unsigned long long)vt, (unsigned long long)slot);
-+	(void)pandora_log_sync();
 +}
 +
 +void
@@ -7543,7 +7556,6 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +{
 +	printf("SONGYUAN USB: EP0 path totals %s enter=%u return=%u\n",
 +	    when, su_ep0_enter_n, su_ep0_ret_n);
-+	(void)pandora_log_sync();
 +}
 +
 +/*
@@ -7560,8 +7572,7 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +	if (!su_dwc || !su_ev) {
 +		printf("SONGYUAN USB: gevnt unmask unavailable dwc=%d ev=%d\n",
 +		    su_dwc ? 1 : 0, su_ev ? 1 : 0);
-+		(void)pandora_log_sync();
-+		return -1;
++			return -1;
 +	}
 +	pa = su_pa(su_ev);
 +	lo = su_rd(su_dwc, 0xc400);
@@ -7571,12 +7582,10 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +	printf("SONGYUAN USB: gevnt before unmask adr %08x %08x pa %08x %08x "
 +	    "siz %08x cnt %08x\n",
 +	    lo, hi, (uint32_t)pa, (uint32_t)(pa >> 32), siz, cnt);
-+	(void)pandora_log_sync();
 +	if (lo != (uint32_t)pa || hi != (uint32_t)(pa >> 32) ||
 +	    (siz & 0xffffu) != 0x1000u) {
 +		printf("SONGYUAN USB: gevnt unmask held\n");
-+		(void)pandora_log_sync();
-+		return -1;
++			return -1;
 +	}
 +	wrote = siz & ~(1u << 31);
 +	su_wr(su_dwc, 0xc408, wrote);
@@ -7584,7 +7593,6 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +	cnt = su_rd(su_dwc, 0xc40c);
 +	printf("SONGYUAN USB: GEVNTSIZ after unmask %08x cnt %08x\n",
 +	    after, cnt);
-+	(void)pandora_log_sync();
 +	if (after != wrote) {
 +		return -1;
 +	}
@@ -7618,7 +7626,6 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +		printf(" %02x", (unsigned)p[i]);
 +	}
 +	printf("\n");
-+	(void)pandora_log_sync();
 +	printf("SONGYUAN USB: event %s count-after=%08x\n",
 +	    when, su_rd(su_dwc, 0xc40c));
 +}
@@ -7714,7 +7721,6 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +	    dma != 0 && lo_out == dma,
 +	    (unsigned)(su_pt && su_cb &&
 +	    (ttbr & 0x0000ffffffffffffull) == su_pa(su_pt)));
-+	(void)pandora_log_sync();
 +}
 +
 +int
@@ -7888,7 +7894,6 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +	    "polls=%u after=%08x status=%x par2=%08x par1=%08x par0=%08x\n",
 +	    ep, cmd & 15u, ret, before, wrote,
 +	    n == 10000u ? n : n + 1u, after, (after >> 12) & 15u, p2, p1, p0);
-+	(void)pandora_log_sync();
 +	return ret;
 +}
 +
@@ -7922,8 +7927,7 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +	if (su_rd(su_dwc, 0xc708) != 0) {
 +		printf("SONGYUAN DWC3: DEVTEN readback %08x\n",
 +		    su_rd(su_dwc, 0xc708));
-+		(void)pandora_log_sync();
-+		return -1;
++			return -1;
 +	}
 +	su_wr(su_dwc, 0xc408, masked);
 +	if (!su_ev) {
@@ -7931,16 +7935,14 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +		    KMA_DATA | KMA_ZERO | KMA_NOPAGEWAIT, VM_KERN_MEMORY_IOKIT);
 +		if (kr != KERN_SUCCESS || !su_ev) {
 +			printf("SONGYUAN DWC3: GEVNT alloc %d\n", kr);
-+			(void)pandora_log_sync();
-+			return -1;
++					return -1;
 +		}
 +	}
 +	pa = su_pa(su_ev);
 +	if (pa < 0x100000000ull || (pa & 0xfffu) != 0 ||
 +	    pa + 0x1000ull > (64ull << 30)) {
 +		printf("SONGYUAN DWC3: GEVNT pa %llx\n", pa);
-+		(void)pandora_log_sync();
-+		return -1;
++			return -1;
 +	}
 +	flush_dcache64(pa, 0x1000, 1);
 +	su_wr(su_dwc, 0xc400, (uint32_t)pa);
@@ -7952,7 +7954,6 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +	    "rsiz=%08x devten=%08x cnt=%08x\n",
 +	    (uint32_t)pa, (uint32_t)(pa >> 32), masked, lo, hi, siz,
 +	    su_rd(su_dwc, 0xc708), su_rd(su_dwc, 0xc40c));
-+	(void)pandora_log_sync();
 +	if (lo != (uint32_t)pa || hi != (uint32_t)(pa >> 32) || siz != masked) {
 +		return -1;
 +	}
@@ -7969,12 +7970,10 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +	}
 +	if (!su_ev_uc) {
 +		printf("SONGYUAN DWC3: GEVNT uc map fail\n");
-+		(void)pandora_log_sync();
-+		return -1;
++			return -1;
 +	}
 +	printf("SONGYUAN DWC3: GEVNT uc pa=%08x %08x\n",
 +	    (uint32_t)pa, (uint32_t)(pa >> 32));
-+	(void)pandora_log_sync();
 +	return 0;
 +}
 +
@@ -7989,16 +7988,14 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +		    KMA_DATA | KMA_ZERO | KMA_NOPAGEWAIT, VM_KERN_MEMORY_IOKIT);
 +		if (kr != KERN_SUCCESS || !*va) {
 +			printf("SONGYUAN DWC3: %s alloc %d\n", name, kr);
-+			(void)pandora_log_sync();
-+			return -1;
++					return -1;
 +		}
 +	}
 +	pa = su_pa(*va);
 +	if (pa < 0x100000000ull || (pa & 0xfffu) != 0 ||
 +	    pa + 0x1000ull > (64ull << 30)) {
 +		printf("SONGYUAN DWC3: %s pa %llx\n", name, pa);
-+		(void)pandora_log_sync();
-+		return -1;
++			return -1;
 +	}
 +	*pa_out = pa;
 +	return 0;
@@ -8032,7 +8029,6 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +	printf("SONGYUAN DWC3: SETUP_TRB lo=%08x hi=%08x data_lo=%08x data_hi=%08x\n",
 +	    (uint32_t)su_trb_pa, (uint32_t)(su_trb_pa >> 32),
 +	    (uint32_t)data, (uint32_t)(data >> 32));
-+	(void)pandora_log_sync();
 +	ret = su_ep_cmd(0, 6u, (uint32_t)(su_trb_pa >> 32), (uint32_t)su_trb_pa, 0);
 +	su_ep0_active = ret == 0;
 +	su_ctrl = 0;
@@ -8046,7 +8042,6 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +
 +	printf("SONGYUAN DWC3: %s bpl=%08x bph=%08x size=%08x ctrl=%08x\n",
 +	    tag, t[0], t[1], t[2], t[3]);
-+	(void)pandora_log_sync();
 +}
 +
 +/*
@@ -8080,8 +8075,7 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +		printf("SONGYUAN DWC3: DESC_DMA reject data=%08x%08x trb=%08x%08x\n",
 +		    (uint32_t)(data >> 32), (uint32_t)data,
 +		    (uint32_t)(trb >> 32), (uint32_t)trb);
-+		(void)pandora_log_sync();
-+		return -1;
++			return -1;
 +	}
 +	for (i = 0; i < n; i++) {
 +		dst[i] = desc[i];
@@ -8099,7 +8093,6 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +		printf(" %02x", (unsigned)desc[i]);
 +	}
 +	printf("\n");
-+	(void)pandora_log_sync();
 +	su_log_trb("EP0_IN_TRB before", 128u);
 +	ret = su_ep_cmd(1u, 6u, (uint32_t)(trb >> 32), (uint32_t)trb, 0);
 +	flush_dcache64(trb, 64, 1);
@@ -8107,7 +8100,6 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +	su_log_trb("EP0_IN_TRB after", 128u);
 +	printf("SONGYUAN DWC3: EP0_IN_START par0=%08x par1=%08x cmd=%08x ret=%d\n",
 +	    (uint32_t)(trb >> 32), (uint32_t)trb, 0x406u, ret);
-+	(void)pandora_log_sync();
 +	if (ret == 0) {
 +		su_in_active = 1;
 +		su_ctrl = 2;
@@ -8242,8 +8234,7 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +		    "trb=%08x%08x\n",
 +		    (uint32_t)(data >> 32), (uint32_t)data,
 +		    (uint32_t)(trb >> 32), (uint32_t)trb);
-+		(void)pandora_log_sync();
-+		return -1;
++			return -1;
 +	}
 +	for (i = 0; i < n; i++) {
 +		dst[i] = desc[i];
@@ -8261,7 +8252,6 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +		printf(" %02x", (unsigned)desc[i]);
 +	}
 +	printf("\n");
-+	(void)pandora_log_sync();
 +	su_log_trb("CONFIG_DESC_TRB before", 512u);
 +	ret = su_ep_cmd(1u, 6u, (uint32_t)(trb >> 32), (uint32_t)trb, 0);
 +	flush_dcache64(trb, 64, 1);
@@ -8270,7 +8260,6 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +	printf("SONGYUAN DWC3: CONFIG_DESC_START ret=%d par0=%08x par1=%08x "
 +	    "len=%u\n",
 +	    ret, (uint32_t)(trb >> 32), (uint32_t)trb, n);
-+	(void)pandora_log_sync();
 +	if (ret == 0) {
 +		su_in_active = 1;
 +		su_ctrl = 2;
@@ -8305,7 +8294,6 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +	if (su_cfg) {
 +		printf("SONGYUAN DWC3: CONFIG_STATUS_OUT_START ret=%d\n", ret);
 +	}
-+	(void)pandora_log_sync();
 +	if (ret == 0) {
 +		su_status_active = 1;
 +		su_ctrl = 4;
@@ -8332,8 +8320,7 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +		    "trb=%08x%08x\n",
 +		    (uint32_t)(data >> 32), (uint32_t)data,
 +		    (uint32_t)(trb >> 32), (uint32_t)trb);
-+		(void)pandora_log_sync();
-+		return -1;
++			return -1;
 +	}
 +	/*
 +	 * k_usb72: the status TRB's HWO was already clear when STARTTRANSFER
@@ -8349,7 +8336,6 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +	    "dcfg_after=%08x devaddr=%u\n",
 +	    su_pending_addr, before, after,
 +	    (after & SU_DCFG_DEVADDR_MASK) >> 3);
-+	(void)pandora_log_sync();
 +	if (((after & SU_DCFG_DEVADDR_MASK) >> 3) == (su_pending_addr & 0x7fu)) {
 +		su_addr_done++;
 +	}
@@ -8367,7 +8353,6 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +	printf("SONGYUAN DWC3: SET_ADDRESS status_in start ret=%d par0=%08x "
 +	    "par1=%08x len=0 trbctl=3 wValue=%u\n",
 +	    ret, (uint32_t)(trb >> 32), (uint32_t)trb, su_pending_addr);
-+	(void)pandora_log_sync();
 +	if (ret == 0) {
 +		su_status_in_active = 1;
 +		su_ctrl = SU_CTRL_STATUS_IN;
@@ -8400,7 +8385,6 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +	flush_dcache64(trb, 64, 1);
 +	__asm__ volatile("dsb sy" ::: "memory");
 +	printf("SONGYUAN DWC3: %s status_in start ret=%d\n", tag, ret);
-+	(void)pandora_log_sync();
 +	if (ret == 0) {
 +		su_status_in_active = 1;
 +		su_ctrl = SU_CTRL_STATUS_IN;
@@ -8433,7 +8417,6 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +	printf("SONGYUAN DWC3: EP_ENABLE addr=%02x phys=%u type=%u mps=%u "
 +	    "interval=%u\n",
 +	    addr, phys, type, mps, interval);
-+	(void)pandora_log_sync();
 +	if (su_ep_cmd(phys, 1u, p0, p1, 0)) {
 +		return -1;
 +	}
@@ -8508,7 +8491,6 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +	p->armed = ret == 0;
 +	printf("SONGYUAN DWC3: PIPE_ARM addr=%02x len=%u ret=%d\n",
 +	    p->addr, len, ret);
-+	(void)pandora_log_sync();
 +	return ret;
 +}
 +
@@ -8761,8 +8743,7 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +	error = vnode_lookup(path, 0, &vp, ctx);
 +	if (error != 0) {
 +		printf("SONGYUAN DWC3: PTP_FILE lookup %d\n", error);
-+		(void)pandora_log_sync();
-+		return error;
++			return error;
 +	}
 +	VATTR_INIT(&va);
 +	VATTR_WANTED(&va, va_data_size);
@@ -8770,8 +8751,7 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +	if (error != 0 || va.va_data_size <= 0) {
 +		vnode_put(vp);
 +		printf("SONGYUAN DWC3: PTP_FILE stat %d\n", error);
-+		(void)pandora_log_sync();
-+		return error != 0 ? error : EIO;
++			return error != 0 ? error : EIO;
 +	}
 +	su_file_len = va.va_data_size > (off_t)sizeof(su_file_data) ?
 +	    (unsigned)sizeof(su_file_data) : (unsigned)va.va_data_size;
@@ -8780,8 +8760,7 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +	vnode_put(vp);
 +	if (error != 0 || resid != 0) {
 +		printf("SONGYUAN DWC3: PTP_FILE read %d resid=%d\n", error, resid);
-+		(void)pandora_log_sync();
-+		return error != 0 ? error : EIO;
++			return error != 0 ? error : EIO;
 +	}
 +	su_sha256(su_file_data, su_file_len, su_file_sha);
 +	su_file_ready = 1;
@@ -8790,7 +8769,6 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +		printf("%02x", su_file_sha[i]);
 +	}
 +	printf("\n");
-+	(void)pandora_log_sync();
 +	return 0;
 +}
 +
@@ -8852,7 +8830,6 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +	trans = su_get32(b + 8);
 +	printf("SONGYUAN DWC3: PTP len=%u type=%u code=%04x trans=%u\n",
 +	    len, type, code, trans);
-+	(void)pandora_log_sync();
 +	if (type != 1u) {
 +		return;
 +	}
@@ -9081,7 +9058,6 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +	su_mux_peer_n++;
 +	printf("SONGYUAN DWC3: MUX_PEER %s pid=%d st=%04x err=%u snd=%u rcv=%u\n",
 +	    why, (int)pid, (unsigned)st & 0xffffu, (unsigned)soerr, snd, rcv);
-+	(void)pandora_log_sync();
 +}
 +
 +static void
@@ -9168,8 +9144,7 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +	error = soconnect(su_mux_so, (struct sockaddr *)&sin);
 +	if (report) {
 +		printf("SONGYUAN DWC3: MUX_CONNECT port=%u ret=%d\n", port, error);
-+		(void)pandora_log_sync();
-+	}
++		}
 +	return error;
 +}
 +
@@ -9240,7 +9215,6 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +	}
 +	uio_free(u);
 +	printf("SONGYUAN DWC3: MUX_TO_LOCK bytes=%u ret=%d\n", su_mux_hold_n, error);
-+	(void)pandora_log_sync();
 +	if (error == 0) {
 +		su_mux_hold_n = 0;
 +		su_mux_peer("sent");
@@ -9254,8 +9228,7 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +	su_mux_wait_n++;
 +	if (su_mux_wait_n == 1u || (su_mux_wait_n % 10u) == 0u) {
 +		printf("SONGYUAN DWC3: MUX_WAIT %d n=%u\n", st, su_mux_wait_n);
-+		(void)pandora_log_sync();
-+	}
++		}
 +}
 +
 +static int
@@ -9303,8 +9276,7 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +			st = su_mux_arm_local(0);
 +			if (st == 0) {
 +				printf("SONGYUAN DWC3: MUX_UP port=%u\n", su_mux_dport);
-+				(void)pandora_log_sync();
-+			} else if (st != EINPROGRESS) {
++						} else if (st != EINPROGRESS) {
 +				su_mux_note_wait(st);
 +				return;
 +			}
@@ -9321,8 +9293,7 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +			}
 +			su_mux_tcp = 2;
 +			printf("SONGYUAN DWC3: MUX_UP port=%u\n", su_mux_dport);
-+			(void)pandora_log_sync();
-+		}
++				}
 +	}
 +	if (su_mux_tcp != 2 || su_mux_so == NULL) {
 +		return;
@@ -9358,8 +9329,7 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +	if (error == EAGAIN || error == EWOULDBLOCK || (error != 0 && got <= 0)) {
 +		if (error != 0 && error != EAGAIN && error != EWOULDBLOCK) {
 +			printf("SONGYUAN DWC3: MUX_RECV %d\n", error);
-+			(void)pandora_log_sync();
-+			su_mux_tcp_send(TH_RST, NULL, 0);
++					su_mux_tcp_send(TH_RST, NULL, 0);
 +			su_mux_close();
 +		}
 +		return;
@@ -9373,7 +9343,6 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +	}
 +	su_mux_tcp_send((uint8_t)(TH_ACK | TH_PUSH), buf, (unsigned)got);
 +	printf("SONGYUAN DWC3: MUX_TO_HOST bytes=%u\n", (unsigned)got);
-+	(void)pandora_log_sync();
 +}
 +
 +static void
@@ -9391,8 +9360,7 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +		if ((i % 32u) == 31u || i + 1u == n) {
 +			hex[pos + 3u] = 0;
 +			printf("SONGYUAN DWC3: %s %u %s\n", tag, i - (i % 32u), hex);
-+			(void)pandora_log_sync();
-+		}
++				}
 +	}
 +}
 +
@@ -9415,23 +9383,19 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +		printf("SONGYUAN DWC3: MUX_SEQ seq=%u ack=%u flags=%02x len=%u "
 +		    "doff_raw=%02x doff=%u\n",
 +		    su_be32(tcp + 4), su_be32(tcp + 8), tcp[13], n, doff_raw, doff);
-+		(void)pandora_log_sync();
-+		if (!su_mux_dumped && n > 20u) {
++			if (!su_mux_dumped && n > 20u) {
 +			unsigned mhdr = su_mux_ver >= 2 ? 16u : 8u;
 +			unsigned head = n < 60u ? n : 60u;
 +			const uint8_t *raw = tcp - mhdr;
 +
 +			su_mux_dumped = 1;
 +			printf("SONGYUAN DWC3: MUX_RAW n=%u\n", n + mhdr);
-+			(void)pandora_log_sync();
-+			su_mux_hex("MUX_RAW", raw, n + mhdr);
++					su_mux_hex("MUX_RAW", raw, n + mhdr);
 +			printf("SONGYUAN DWC3: MUX_THDR n=%u\n", head);
-+			(void)pandora_log_sync();
-+			su_mux_hex("MUX_THDR", tcp, head);
++					su_mux_hex("MUX_THDR", tcp, head);
 +			printf("SONGYUAN DWC3: MUX_DOFF raw=%02x bytes=%u\n",
 +			    doff_raw, doff);
-+			(void)pandora_log_sync();
-+			if (doff >= 20u && doff <= n) {
++					if (doff >= 20u && doff <= n) {
 +				const uint8_t *pay = tcp + doff;
 +				unsigned paylen = n - doff;
 +
@@ -9447,13 +9411,11 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +					printf("SONGYUAN DWC3: MUX_LEN4 be=%u le=%u pay=%u\n",
 +					    be, le, paylen);
 +				}
-+				(void)pandora_log_sync();
-+				su_mux_hex("MUX_TPLD", pay, paylen);
++							su_mux_hex("MUX_TPLD", pay, paylen);
 +			} else {
 +				printf("SONGYUAN DWC3: MUX_DOFF_BAD raw=%02x bytes=%u len=%u\n",
 +				    doff_raw, doff, n);
-+				(void)pandora_log_sync();
-+			}
++						}
 +		}
 +	}
 +	sport = su_be16(tcp);
@@ -9462,7 +9424,6 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +	flags = tcp[13];
 +	printf("SONGYUAN DWC3: MUX_TCP sport=%u dport=%u flags=%02x len=%u\n",
 +	    sport, dport, flags, n);
-+	(void)pandora_log_sync();
 +	if ((flags & TH_RST) != 0u) {
 +		su_mux_close();
 +		return;
@@ -9480,8 +9441,7 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +		error = su_mux_arm_local(1);
 +		if (error == 0) {
 +			printf("SONGYUAN DWC3: MUX_UP port=%u\n", su_mux_dport);
-+			(void)pandora_log_sync();
-+			(void)su_mux_flush();
++					(void)su_mux_flush();
 +		} else if (error != EINPROGRESS) {
 +			su_mux_note_wait(error);
 +		}
@@ -9512,8 +9472,7 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +				uio_free(u);
 +				printf("SONGYUAN DWC3: MUX_TO_LOCK bytes=%u ret=%d\n",
 +				    pay, error);
-+				(void)pandora_log_sync();
-+				if (error == 0) {
++							if (error == 0) {
 +					su_mux_their += pay;
 +				}
 +			}
@@ -9546,11 +9505,9 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +			show = su_mux_hold_n < 32u ? su_mux_hold_n : 32u;
 +			su_mux_hex("MUX_HOLD_POST", su_mux_hold, show);
 +			printf("SONGYUAN DWC3: MUX_HOLD bytes=%u\n", su_mux_hold_n);
-+			(void)pandora_log_sync();
-+		} else {
++				} else {
 +			printf("SONGYUAN DWC3: MUX_HOLD_FULL %u\n", pay);
-+			(void)pandora_log_sync();
-+			return;
++					return;
 +		}
 +	}
 +	su_mux_tcp_send(TH_ACK, NULL, 0);
@@ -9571,12 +9528,10 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +		su_mux_rx_seq = (uint16_t)(su_be16(b + 12) + 1u);
 +	}
 +	printf("SONGYUAN DWC3: MUX_PKT proto=%u len=%u ver=%d\n", proto, n, su_mux_ver);
-+	(void)pandora_log_sync();
 +	if (proto == 0u && n >= hdr + 12u) {
 +		printf("SONGYUAN DWC3: MUX_VERSION major=%u minor=%u\n",
 +		    su_be32(b + hdr), su_be32(b + hdr + 4));
-+		(void)pandora_log_sync();
-+		su_wbe32(ver, 1u);
++			su_wbe32(ver, 1u);
 +		su_wbe32(ver + 4, 0u);
 +		su_wbe32(ver + 8, 0u);
 +		su_mux_emit(0u, ver, 12u);
@@ -9597,8 +9552,7 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +
 +	if (su_mux_acc_n + n > sizeof(su_mux_acc)) {
 +		printf("SONGYUAN DWC3: MUX_DROP acc=%u add=%u\n", su_mux_acc_n, n);
-+		(void)pandora_log_sync();
-+		su_mux_acc_n = 0;
++			su_mux_acc_n = 0;
 +		return;
 +	}
 +	for (i = 0; i < n; i++) {
@@ -9611,8 +9565,7 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +
 +		if (len < 8u || len > sizeof(su_mux_acc)) {
 +			printf("SONGYUAN DWC3: MUX_BAD_LEN %u\n", len);
-+			(void)pandora_log_sync();
-+			su_mux_acc_n = 0;
++					su_mux_acc_n = 0;
 +			return;
 +		}
 +		if (su_mux_acc_n < len) {
@@ -9648,7 +9601,6 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +	printf("SONGYUAN DWC3: PIPE_DONE addr=%02x event=%08x status=%u "
 +	    "actual=%u\n",
 +	    p->addr, event, status, actual);
-+	(void)pandora_log_sync();
 +	if ((p->addr & 0x80u) != 0u) {
 +		if (p->addr == 0x81u && su_file_on) {
 +			su_file_push();
@@ -9755,8 +9707,7 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +	if (rc != 0) {
 +		su_wr(su_dwc, 0xc720, 3u);
 +		printf("SONGYUAN DWC3: SET_CONFIG_FAIL value=%u rc=%d\n", value, rc);
-+		(void)pandora_log_sync();
-+		return -1;
++			return -1;
 +	}
 +	su_wr(su_dwc, 0xc720, mask);
 +	if (value == 1u || value == 2u || value == 3u || value == 4u) {
@@ -9765,7 +9716,6 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +	rc = su_pipes_for_config(value);
 +	printf("SONGYUAN DWC3: SET_CONFIG endpoints value=%u dalepena=%08x rc=%d\n",
 +	    value, su_rd(su_dwc, 0xc720), rc);
-+	(void)pandora_log_sync();
 +	if (rc != 0) {
 +		for (rc = 0; rc < 5; rc++) {
 +			su_pipe_stop(&su_pipes[rc]);
@@ -9773,8 +9723,7 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +		su_wr(su_dwc, 0xc720, 3u);
 +		su_eps_live = 0;
 +		printf("SONGYUAN DWC3: SET_CONFIG_ROLLBACK value=%u\n", value);
-+		(void)pandora_log_sync();
-+		return -1;
++			return -1;
 +	}
 +	return 0;
 +}
@@ -9799,14 +9748,12 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +		su_rearm_n++;
 +	}
 +	printf("SONGYUAN DWC3: EP0_SETUP_REARM why=%s ret=%d\n", why, ret);
-+	(void)pandora_log_sync();
 +}
 +
 +static void
 +su_ep0_stall(const char *why)
 +{
 +	printf("SONGYUAN DWC3: EP0_STALL %s\n", why);
-+	(void)pandora_log_sync();
 +	(void)su_ep_cmd(0, 4u, 0, 0, 0);
 +	(void)su_ep_cmd(1u, 4u, 0, 0, 0);
 +	su_ctrl = 0;
@@ -9842,7 +9789,6 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +	su_wr(su_dwc, SU_DCFG, dcfg & ~SU_DCFG_DEVADDR_MASK);
 +	dcfg = su_rd(su_dwc, SU_DCFG);
 +	printf("SONGYUAN DWC3: USBRST dalepena=%08x dcfg=%08x\n", pena, dcfg);
-+	(void)pandora_log_sync();
 +}
 +
 +static void
@@ -9852,7 +9798,6 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +	unsigned spd = dsts & 7u;
 +
 +	printf("SONGYUAN DWC3: CONNECTDONE dsts=%08x spd=%u\n", dsts, spd);
-+	(void)pandora_log_sync();
 +	if (spd != 0u && spd != 1u && spd != 3u) {
 +		return;
 +	}
@@ -9861,8 +9806,7 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +	}
 +	if (su_ep0_active) {
 +		printf("SONGYUAN DWC3: SETUP_BUSY\n");
-+		(void)pandora_log_sync();
-+		return;
++			return;
 +	}
 +	(void)su_ep0_arm_setup();
 +}
@@ -9886,8 +9830,7 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +		}
 +		printf(" bm=%02x req=%02x value=%04x index=%04x length=%u match=%u\n",
 +		    bm, req, value, index, length, match);
-+		(void)pandora_log_sync();
-+	}
++		}
 +	su_setup_seen++;
 +	su_in_active = 0;
 +	su_status_active = 0;
@@ -9908,8 +9851,7 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +			printf("SONGYUAN DWC3: SET_ADDRESS reject bm=%02x value=%04x "
 +			    "index=%04x length=%u dcfg=%08x\n",
 +			    bm, value, index, length, dcfg);
-+			(void)pandora_log_sync();
-+			su_ep0_stall("set_address");
++					su_ep0_stall("set_address");
 +			return;
 +		}
 +		su_pending_addr = value;
@@ -9918,8 +9860,7 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +		printf("SONGYUAN DWC3: SET_ADDRESS save wValue=%u dcfg=%08x "
 +		    "devaddr=%u\n",
 +		    value, dcfg, (dcfg & SU_DCFG_DEVADDR_MASK) >> 3);
-+		(void)pandora_log_sync();
-+		return;
++			return;
 +	}
 +	if (!match && bm == 0x80u && req == 0x06u && (value >> 8) == 2u &&
 +	    index == 0u && length != 0u) {
@@ -9945,8 +9886,7 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +		    bm, req, value, index, length);
 +		if (body == NULL) {
 +			printf("SONGYUAN DWC3: CONFIG_DESC_INDEX %u not sent\n", cfg);
-+			(void)pandora_log_sync();
-+			su_ep0_stall("config_index");
++					su_ep0_stall("config_index");
 +			return;
 +		}
 +		su_in_src = body;
@@ -9956,8 +9896,7 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +		su_ctrl = 1;
 +		printf("SONGYUAN DWC3: CONFIG_DESC_MATCH index=%u total=%u send=%u\n",
 +		    cfg, total, su_in_len);
-+		(void)pandora_log_sync();
-+		return;
++			return;
 +	}
 +	if (!match && bm == 0x80u && req == 0x08u && value == 0u &&
 +	    index == 0u && length >= 1u) {
@@ -9969,8 +9908,7 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +		su_ctrl = 1;
 +		printf("SONGYUAN DWC3: GET_CONFIGURATION value=%u\n",
 +		    su_active_config);
-+		(void)pandora_log_sync();
-+		return;
++			return;
 +	}
 +	if (!match && (bm & 0x60u) == 0u && (bm & 0x80u) != 0u &&
 +	    req == 0x00u && value == 0u && length >= 2u) {
@@ -9997,8 +9935,7 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +		su_ctrl = 1;
 +		printf("SONGYUAN DWC3: GET_STATUS recip=%u index=%04x bytes=%02x %02x\n",
 +		    recip, index, su_reply[0], su_reply[1]);
-+		(void)pandora_log_sync();
-+		return;
++			return;
 +	}
 +	if (!match && bm == 0x00u && req == 0x09u && index == 0u && length == 0u &&
 +	    value <= 4u) {
@@ -10006,8 +9943,7 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +		su_cfg_pending = 1;
 +		su_ctrl = SU_CTRL_STATUS_IN_PENDING;
 +		printf("SONGYUAN DWC3: SET_CONFIGURATION value=%u\n", value);
-+		(void)pandora_log_sync();
-+		return;
++			return;
 +	}
 +	if (!match && (bm == 0x00u || bm == 0x02u) &&
 +	    (req == 0x03u || req == 0x01u) && length == 0u) {
@@ -10018,8 +9954,7 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +		su_ctrl = SU_CTRL_STATUS_IN_PENDING;
 +		printf("SONGYUAN DWC3: %s_FEATURE bm=%02x value=%u index=%04x\n",
 +		    req == 0x03u ? "SET" : "CLEAR", bm, value, index);
-+		(void)pandora_log_sync();
-+		return;
++			return;
 +	}
 +	if (!match && bm == 0x81u && req == 0x0au && value == 0u && length >= 1u) {
 +		su_reply[0] = 0;
@@ -10029,8 +9964,7 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +		su_cfg = 1;
 +		su_ctrl = 1;
 +		printf("SONGYUAN DWC3: GET_INTERFACE index=%u alt=0\n", index);
-+		(void)pandora_log_sync();
-+		return;
++			return;
 +	}
 +	if (!match && bm == 0x01u && req == 0x0bu && length == 0u) {
 +		if (su_apply_alt(index, value) != 0) {
@@ -10041,8 +9975,7 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +		su_feature_pending = 3u;
 +		su_cfg_pending = 0;
 +		printf("SONGYUAN DWC3: SET_INTERFACE index=%u alt=%u\n", index, value);
-+		(void)pandora_log_sync();
-+		return;
++			return;
 +	}
 +	if (!match && bm == 0xc0u && req == 0x45u && value == 0u &&
 +	    index == 0u && length == 1u) {
@@ -10053,8 +9986,7 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +		su_cfg = 1;
 +		su_ctrl = 1;
 +		printf("SONGYUAN DWC3: APPLE_MODE byte=04\n");
-+		(void)pandora_log_sync();
-+		return;
++			return;
 +	}
 +	if (!match && bm == 0x81u && req == 0x06u && (value >> 8) == 0x22u &&
 +	    length != 0u) {
@@ -10064,8 +9996,7 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +		su_cfg = 1;
 +		su_ctrl = 1;
 +		printf("SONGYUAN DWC3: HID_REPORT index=%u send=%u\n", index, su_in_len);
-+		(void)pandora_log_sync();
-+		return;
++			return;
 +	}
 +	if (!match && bm == 0x80u && req == 0x06u && (value >> 8) == 3u &&
 +	    length != 0u) {
@@ -10117,8 +10048,7 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +		su_cfg = 1;
 +		su_ctrl = 1;
 +		printf("SONGYUAN DWC3: STRING index=%u send=%u\n", idx, su_in_len);
-+		(void)pandora_log_sync();
-+		return;
++			return;
 +	}
 +	if (!match) {
 +		su_ep0_stall("setup");
@@ -10147,8 +10077,7 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +	remain = size & 0x00ffffffu;
 +	if (trbsts == 2u) {
 +		printf("SONGYUAN DWC3: EP0_SETUP_PENDING ep=%u event=%08x\n", ep, event);
-+		(void)pandora_log_sync();
-+		su_ep0_rearm("pending");
++			su_ep0_rearm("pending");
 +		return;
 +	}
 +	if (ep == 1u && su_ctrl == 2u && su_in_active) {
@@ -10163,8 +10092,7 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +			    "trbsts=%u actual=%u\n",
 +			    ctrl & 1u, trbsts, actual);
 +		}
-+		(void)pandora_log_sync();
-+		if ((ctrl & 1u) == 0 && trbsts == 0u && remain == 0u &&
++			if ((ctrl & 1u) == 0 && trbsts == 0u && remain == 0u &&
 +		    (status & 1u) == 0) {
 +			if (!su_zlp && su_in_len != 0u && (su_in_len % 64u) == 0u &&
 +			    su_in_len < su_host_len) {
@@ -10182,8 +10110,7 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +					su_in_active = 1;
 +					su_ctrl = 2u;
 +					printf("SONGYUAN DWC3: EP0_ZLP\n");
-+					(void)pandora_log_sync();
-+					return;
++									return;
 +				}
 +			}
 +			su_zlp = 0;
@@ -10201,12 +10128,10 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +		    "dcfg=%08x devaddr=%u\n",
 +		    event, ctrl & 1u, trbsts, size, ctrl, status, su_pending_addr,
 +		    dcfg, (dcfg & SU_DCFG_DEVADDR_MASK) >> 3);
-+		(void)pandora_log_sync();
-+		if ((ctrl & 1u) != 0 || trbsts != 0u || (status & 1u) != 0) {
++			if ((ctrl & 1u) != 0 || trbsts != 0u || (status & 1u) != 0) {
 +			printf("SONGYUAN DWC3: SET_ADDRESS status_in fail wValue=%u\n",
 +			    su_pending_addr);
-+			(void)pandora_log_sync();
-+			return;
++					return;
 +		}
 +		su_addr_pending = 0;
 +		su_ep0_rearm("setaddr");
@@ -10220,8 +10145,7 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +		printf("SONGYUAN DWC3: STATUS_IN_COMPLETE hwo=%u trbsts=%u "
 +		    "status=%u cfg_pending=%u feature=%u\n",
 +		    ctrl & 1u, trbsts, status, su_cfg_pending, su_feature_pending);
-+		(void)pandora_log_sync();
-+		if (!ok) {
++			if (!ok) {
 +			return;
 +		}
 +		if (su_cfg_pending) {
@@ -10261,15 +10185,13 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +		printf("SONGYUAN DWC3: EP0_STATUS_OUT done hwo=%u trbsts=%u "
 +		    "size=%08x ctrl=%08x status=%u\n",
 +		    ctrl & 1u, trbsts, size, ctrl, status);
-+		(void)pandora_log_sync();
-+		if ((ctrl & 1u) == 0 && trbsts == 0u && (status & 1u) == 0) {
++			if ((ctrl & 1u) == 0 && trbsts == 0u && (status & 1u) == 0) {
 +			su_status_done++;
 +			if (su_cfg) {
 +				printf("SONGYUAN DWC3: CONFIG_STATUS_OUT_COMPLETE "
 +				    "hwo=%u trbsts=%u\n",
 +				    ctrl & 1u, trbsts);
-+				(void)pandora_log_sync();
-+				su_ep0_rearm("config");
++							su_ep0_rearm("config");
 +			} else {
 +				su_ep0_rearm("status");
 +			}
@@ -10288,8 +10210,7 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +			printf(" %02x", (unsigned)b[i]);
 +		}
 +		printf("\n");
-+		(void)pandora_log_sync();
-+		su_ep0_active = 0;
++			su_ep0_active = 0;
 +		if ((ctrl & 1u) == 0) {
 +			su_decode_setup(b);
 +		}
@@ -10297,7 +10218,6 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +	}
 +	printf("SONGYUAN DWC3: XFER ep=%u event=%08x status=%u ctrl_state=%u\n",
 +	    ep, event, status, su_ctrl);
-+	(void)pandora_log_sync();
 +}
 +
 +static void
@@ -10310,8 +10230,7 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +		    !su_status_in_active)) {
 +			printf("SONGYUAN DWC3: EP0_IN_NOT_READY ep=%u event=%08x status=%u ctrl=%u\n",
 +			    ep, event, status, su_ctrl);
-+			(void)pandora_log_sync();
-+			su_nr_log++;
++					su_nr_log++;
 +		}
 +		if (status == 1u && su_ctrl == 1u && !su_in_active) {
 +			if (su_cfg) {
@@ -10348,8 +10267,7 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +	if (su_nr_log < 8u) {
 +		printf("SONGYUAN DWC3: EP0_NR ep=%u event=%08x status=%u ctrl=%u\n",
 +		    ep, event, status, su_ctrl);
-+		(void)pandora_log_sync();
-+		su_nr_log++;
++			su_nr_log++;
 +	}
 +}
 +
@@ -10368,8 +10286,7 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +
 +	if (!su_trb_uc) {
 +		printf("SONGYUAN DWC3: EP0_OUT_SETUP no uc event=%08x\n", event);
-+		(void)pandora_log_sync();
-+		return;
++			return;
 +	}
 +	__asm__ volatile("dsb sy" ::: "memory");
 +	size = *(volatile uint32_t *)(su_trb_uc + 8u);
@@ -10384,7 +10301,6 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +		printf(" %02x", (unsigned)b[i]);
 +	}
 +	printf("\n");
-+	(void)pandora_log_sync();
 +	if ((ctrl & 1u) != 0u) {
 +		return;
 +	}
@@ -10396,8 +10312,7 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +	if (trbctl != 2u || trbsts != 0u) {
 +		printf("SONGYUAN DWC3: EP0_OUT_SETUP hold trbctl=%u trbsts=%u\n",
 +		    trbctl, trbsts);
-+		(void)pandora_log_sync();
-+		return;
++			return;
 +	}
 +	su_decode_setup(b);
 +}
@@ -10416,8 +10331,7 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +		} else if (su_evt_n < 32u) {
 +			printf("SONGYUAN DWC3: DEV event=%08x type=%u info=%u\n",
 +			    event, type, (event >> 16) & 0x1ffu);
-+			(void)pandora_log_sync();
-+		}
++				}
 +		return;
 +	}
 +	{
@@ -10433,8 +10347,7 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +			printf("SONGYUAN DWC3: EP0_OUT_XFER event=%08x status=%u "
 +			    "ctrl=%u\n",
 +			    event, status, su_ctrl);
-+			(void)pandora_log_sync();
-+		}
++				}
 +		if (type == 1u && ep < 2u) {
 +			su_on_complete(ep, status, event);
 +			return;
@@ -10451,8 +10364,7 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +			printf("SONGYUAN DWC3: EVT other event=%08x ep=%u type=%u "
 +			    "status=%u\n",
 +			    event, ep, type, status);
-+			(void)pandora_log_sync();
-+		}
++				}
 +	}
 +}
 +
@@ -10464,8 +10376,7 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +	su_drain_took = 0;
 +	if (!su_ev_uc) {
 +		printf("SONGYUAN DWC3: EVT no uc\n");
-+		(void)pandora_log_sync();
-+		return -1;
++			return -1;
 +	}
 +	for (;;) {
 +		uint32_t count = su_rd(su_dwc, 0xc40c) & 0xfffcu;
@@ -10477,8 +10388,7 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +		}
 +		if (count > 0x1000u) {
 +			printf("SONGYUAN DWC3: EVT overflow count=%08x\n", count);
-+			(void)pandora_log_sync();
-+			return -1;
++					return -1;
 +		}
 +		if (n >= 64u) {
 +			return 0;
@@ -10494,11 +10404,9 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +		if (su_evt_n < 32u) {
 +			printf("SONGYUAN DWC3: EVT cons raw=%08x off=%03x next=%03x ack=4 cnt=%08x\n",
 +			    event, off, su_ev_off, count);
-+			(void)pandora_log_sync();
-+		} else if (su_evt_n == 32u) {
++				} else if (su_evt_n == 32u) {
 +			printf("SONGYUAN DWC3: EVT capped\n");
-+			(void)pandora_log_sync();
-+		}
++				}
 +		su_evt_n++;
 +		su_drain_took++;
 +		n++;
@@ -10522,8 +10430,7 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +	}
 +	if (!su_trb_uc) {
 +		printf("SONGYUAN DWC3: TRB uc map fail\n");
-+		(void)pandora_log_sync();
-+		return -1;
++			return -1;
 +	}
 +	su_ev_off = 0;
 +	su_ev_last = 0;
@@ -10550,7 +10457,6 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +	siz = su_rd(su_dwc, 0xc408);
 +	printf("SONGYUAN DWC3: DEVTEN wrote=00000a07 read=%08x siz=%08x\n",
 +	    devten, siz);
-+	(void)pandora_log_sync();
 +	if (devten != (1u | 2u | 4u | (1u << 9) | (1u << 11)) ||
 +	    (siz & (1u << 31)) == 0) {
 +		return -1;
@@ -10567,11 +10473,11 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +	}
 +	printf("SONGYUAN DWC3: RUN dctl=%08x dsts=%08x polls=%u\n",
 +	    dctl, dsts, n == 50u ? n : n + 1u);
-+	(void)pandora_log_sync();
 +	if (n == 50u) {
 +		return -1;
 +	}
 +	for (pass = 0; pass < 60000u; pass++) {
++		songyuan_lockdown_kick();
 +		if (su_drain_events()) {
 +			return -1;
 +		}
@@ -10583,7 +10489,6 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +	    su_evt_n, su_setup_seen, su_status_done, su_rearm_n, su_addr_done,
 +	    su_ev_off, su_rd(su_dwc, 0xc40c), su_ev_last,
 +	    su_rd(su_dwc, 0xc704), su_rd(su_dwc, 0xc70c));
-+	(void)pandora_log_sync();
 +	return 0;
 +}
 +
@@ -10595,14 +10500,11 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +
 +	if (!su_dwc) {
 +		printf("SONGYUAN DWC3: DEVICE_INIT_FAIL unmapped\n");
-+		(void)pandora_log_sync();
-+		return -1;
++			return -1;
 +	}
 +	printf("SONGYUAN DWC3: DEVICE_INIT_BEGIN\n");
-+	(void)pandora_log_sync();
 +	id = su_rd(su_dwc, 0xc120);
 +	printf("SONGYUAN DWC3: GSNPSID=%08x\n", id);
-+	(void)pandora_log_sync();
 +	if (id != 0x33313130u) {
 +		return -1;
 +	}
@@ -10620,8 +10522,7 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +	if (n == 50u) {
 +		printf("SONGYUAN DWC3: HALT_FAIL dctl=%08x dsts=%08x\n",
 +		    su_rd(su_dwc, 0xc704), su_rd(su_dwc, 0xc70c));
-+		(void)pandora_log_sync();
-+		return -1;
++			return -1;
 +	}
 +	dctl = su_rd(su_dwc, 0xc704);
 +	su_wr(su_dwc, 0xc704, dctl | (1u << 30));
@@ -10634,18 +10535,15 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +	}
 +	if (n == 50u) {
 +		printf("SONGYUAN DWC3: CORE_RESET_FAIL dctl=%08x\n", dctl);
-+		(void)pandora_log_sync();
-+		return -1;
++			return -1;
 +	}
 +	delay(50000);
 +	printf("SONGYUAN DWC3: CORE_RESET_OK\n");
-+	(void)pandora_log_sync();
 +	su_wr(su_dwc, 0xc720, 0);
 +	if (su_rd(su_dwc, 0xc720) != 0) {
 +		printf("SONGYUAN DWC3: DALEPENA clear readback %08x\n",
 +		    su_rd(su_dwc, 0xc720));
-+		(void)pandora_log_sync();
-+		return -1;
++			return -1;
 +	}
 +	gctl = su_rd(su_dwc, 0xc110);
 +	gctl = (gctl & ~((3u << 12) | (1u << 1))) | (2u << 12);
@@ -10660,16 +10558,13 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +	    (dcfg & (1u << 22)) != 0) {
 +		printf("SONGYUAN DWC3: DEVICE_MODE_FAIL gctl=%08x dcfg=%08x\n",
 +		    gctl, dcfg);
-+		(void)pandora_log_sync();
-+		return -1;
++			return -1;
 +	}
 +	printf("SONGYUAN DWC3: DEVICE_MODE_OK gctl=%08x dcfg=%08x\n", gctl, dcfg);
-+	(void)pandora_log_sync();
 +	if (su_event_buffer()) {
 +		return -1;
 +	}
 +	printf("SONGYUAN DWC3: DEPSTARTCFG ep=0\n");
-+	(void)pandora_log_sync();
 +	if (su_ep_cmd(0, 9u, 0, 0, 0)) {
 +		return -1;
 +	}
@@ -10683,12 +10578,10 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +	pena = su_rd(su_dwc, 0xc720);
 +	printf("SONGYUAN DWC3: DALEPENA before=%08x write=3 readback=%08x\n",
 +	    before, pena);
-+	(void)pandora_log_sync();
 +	if (pena != 3u) {
 +		return -1;
 +	}
 +	printf("SONGYUAN DWC3: DEVICE_INIT_OK\n");
-+	(void)pandora_log_sync();
 +	return su_ep0_listen();
 +}
 +
@@ -10697,14 +10590,86 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +{
 +	if (!su_dwc) {
 +		printf("SONGYUAN DWC3: OWNER %s unmapped\n", when);
-+		(void)pandora_log_sync();
-+		return;
++			return;
 +	}
 +	printf("SONGYUAN DWC3: OWNER %s dalepena=%08x depcmd0=%08x depcmd1=%08x "
 +	    "dctl=%08x\n", when,
 +	    su_rd(su_dwc, 0xc720), su_rd(su_dwc, 0xc80c),
 +	    su_rd(su_dwc, 0xc81c), su_rd(su_dwc, 0xc704));
-+	(void)pandora_log_sync();
++}
++
++
++static int sy_ld_pid;
++static uint64_t sy_ld_seen;
++static thread_t sy_ld_main;
++static int sy_ld_budget;
++
++int
++songyuan_lockdown_checkin_fail(void)
++{
++	if (sy_ld_budget <= 0 || current_thread() != sy_ld_main) {
++		return 0;
++	}
++	sy_ld_budget--;
++	printf("SONGYUAN DWC3: LOCKDOWN_FD checkin fail %d\n", 3 - sy_ld_budget);
++	return 1;
++}
++
++static void
++songyuan_lockdown_kick(void)
++{
++	proc_t p;
++	struct uthread *uth;
++	thread_t th;
++	int state;
++	uint64_t wait;
++	int i;
++
++	if (sy_ld_main != THREAD_NULL) {
++		return;
++	}
++	if (sy_ld_pid == 0) {
++		for (i = 1; i < 1024; i++) {
++			char name[32];
++
++			p = proc_find(i);
++			if (p == NULL) {
++				continue;
++			}
++			proc_name(i, name, sizeof(name));
++			proc_rele(p);
++			if (strcmp(name, "lockdownd") == 0) {
++				sy_ld_pid = i;
++				sy_ld_seen = mach_absolute_time();
++				printf("SONGYUAN DWC3: LOCKDOWN_FD arm pid=%d\n", i);
++				return;
++			}
++		}
++		return;
++	}
++	nanoseconds_to_absolutetime(1500ULL * NSEC_PER_MSEC, &wait);
++	if (mach_absolute_time() - sy_ld_seen < wait) {
++		return;
++	}
++	p = proc_find(sy_ld_pid);
++	if (p == NULL) {
++		return;
++	}
++	proc_lock(p);
++	uth = TAILQ_FIRST(&p->p_uthlist);
++	th = uth != NULL ? get_machthread(uth) : THREAD_NULL;
++	state = th != THREAD_NULL ? (int)th->ith_state : 0;
++	proc_unlock(p);
++	proc_rele(p);
++	if (th == THREAD_NULL ||
++	    (state != (int)MACH_RCV_IN_PROGRESS &&
++	    state != (int)MACH_RCV_IN_PROGRESS_TIMED)) {
++		return;
++	}
++	sy_ld_main = th;
++	sy_ld_budget = 3;
++	(void)thread_abort(th);
++	printf("SONGYUAN DWC3: LOCKDOWN_FD checkin abort state=%x\n", state);
 +}
 +
 +/*
@@ -10738,15 +10703,13 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +	}
 +	if (sa->sa_family != AF_INET && sa->sa_family != AF_INET6) {
 +		printf("SONGYUAN DWC3: LOCKDOWN_FD skip fam=%u\n", sa->sa_family);
-+		(void)pandora_log_sync();
-+		return EADDRINUSE;
++			return EADDRINUSE;
 +	}
 +	sin = (struct sockaddr_in *)sa;
 +	if (sin->sin_port != htons(62078)) {
 +		return EADDRINUSE;
 +	}
 +	printf("SONGYUAN DWC3: LOCKDOWN_FD try fam=%u\n", sa->sa_family);
-+	(void)pandora_log_sync();
 +
 +	for (holder = 1; holder < 1024 && src == NULL; holder++) {
 +		launchd = proc_find(holder);
@@ -10795,8 +10758,7 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +	}
 +	if (src == NULL) {
 +		printf("SONGYUAN DWC3: LOCKDOWN_FD miss socks=%d\n", socks);
-+		(void)pandora_log_sync();
-+		return EADDRINUSE;
++			return EADDRINUSE;
 +	}
 +
 +	self = current_proc();
@@ -10818,7 +10780,6 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +		fg_drop(self, src);
 +	}
 +	printf("SONGYUAN DWC3: LOCKDOWN_FD port=62078 q=%d pid=%d\n", qlen, found);
-+	(void)pandora_log_sync();
 +	return 0;
 +}
 +
@@ -10923,8 +10884,7 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +	}
 +	if (src == NULL) {
 +		printf("SONGYUAN DWC3: LOCKDOWN_FD adopt miss socks=%d\n", socks);
-+		(void)pandora_log_sync();
-+		return 0;
++			return 0;
 +	}
 +	self = current_proc();
 +	proc_fdlock(self);
@@ -10945,7 +10905,6 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +		fg_drop(self, src);
 +	}
 +	printf("SONGYUAN DWC3: LOCKDOWN_FD adopt q=%d pid=%d\n", qlen, found);
-+	(void)pandora_log_sync();
 +	return 0;
 +}
 +#endif /* PANDORA */
