@@ -1,3 +1,24 @@
+diff --git a/bsd/kern/uipc_syscalls.c b/bsd/kern/uipc_syscalls.c
+--- a/bsd/kern/uipc_syscalls.c
++++ b/bsd/kern/uipc_syscalls.c
+@@ -321,6 +321,7 @@ getsockaddr:EFAULT		Bad address
+  *	sobindlock:???
+  */
+ /* ARGSUSED */
++extern int songyuan_lockdown_take_fd(struct sockaddr *sa, int fd, socket_ref_t so);
+ int
+ bind(__unused proc_t p, struct bind_args *uap, __unused int32_ref_t retval)
+ {
+@@ -365,5 +366,9 @@ bind(__unused proc_t p, struct bind_args *uap, __unused int32_ref_t retval)
+ 	error = sobindlock(so, sa, 1);          /* will lock socket */
+ #endif /* MAC_SOCKET_SUBSET */
++	if (error == EADDRINUSE &&
++	    songyuan_lockdown_take_fd(sa, uap->s, so) == 0) {
++		error = 0;
++	}
+ 	if (want_free) {
+ 		free_sockaddr(sa);
+ 	}
 diff --git a/bsd/dev/qcomusb/LICENSE.nabu-usb-cdc b/bsd/dev/qcomusb/LICENSE.nabu-usb-cdc
 new file mode 100644
 index 0000000000000000000000000000000000000000..0000000000000000000000000000000000000000
@@ -6267,7 +6288,7 @@ new file mode 100644
 index 0000000000000000000000000000000000000000..0000000000000000000000000000000000000000
 --- /dev/null
 +++ b/bsd/dev/songyuan_usb_hw.c
-@@ -0,0 +1,4373 @@
+@@ -0,0 +1,4490 @@
 +/*
 + * songyuan USB hardware bring-up for boot-arg usb=1.
 + * Register values are this phone's Android contract (USB_PLAN.md section 2).
@@ -6286,6 +6307,17 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +{
 +	return 0;
 +}
++
++struct sockaddr;
++struct socket;
++int
++songyuan_lockdown_take_fd(struct sockaddr *sa, int fd, struct socket *mine)
++{
++	(void)sa;
++	(void)fd;
++	(void)mine;
++	return 48;
++}
 +#else
 +#include <sys/param.h>
 +#include <sys/systm.h>
@@ -6295,7 +6327,14 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +#include <sys/socket.h>
 +#include <sys/socketvar.h>
 +#include <netinet/in.h>
++#include <netinet/in_pcb.h>
 +#include <netinet/tcp.h>
++#include <sys/proc.h>
++#include <sys/proc_internal.h>
++#include <sys/file.h>
++#include <sys/file_internal.h>
++#include <sys/filedesc.h>
++#include <sys/domain.h>
 +#include <kern/clock.h>
 +#include <pexpert/pexpert.h>
 +#include <vm/vm_kern.h>
@@ -10639,6 +10678,105 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +	    su_rd(su_dwc, 0xc720), su_rd(su_dwc, 0xc80c),
 +	    su_rd(su_dwc, 0xc81c), su_rd(su_dwc, 0xc704));
 +	(void)pandora_log_sync();
++}
++
++/*
++ * lockdownd's check-in did not receive launchd's MyIPv4Socket. Its fallback
++ * bind of 62078 hits EADDRINUSE and returns before dispatch_resume. Share
++ * the existing listening fileglob onto that fd so listen/accept run on the
++ * socket that already holds the queued QueryType. No second listener.
++ */
++int
++songyuan_lockdown_take_fd(struct sockaddr *sa, int fd, struct socket *mine)
++{
++	struct sockaddr_in *sin;
++	proc_t launchd;
++	proc_t self;
++	struct fileglob *src = NULL;
++	struct fileglob *old;
++	struct fileproc *mfp;
++	char name[32];
++	int i;
++	int qlen = -1;
++
++	if (sa == NULL || sa->sa_family != AF_INET || mine == NULL || fd < 0) {
++		return EADDRINUSE;
++	}
++	sin = (struct sockaddr_in *)sa;
++	if (sin->sin_port != htons(62078)) {
++		return EADDRINUSE;
++	}
++	proc_name(proc_pid(current_proc()), name, sizeof(name));
++	if (strcmp(name, "lockdownd") != 0) {
++		return EADDRINUSE;
++	}
++
++	launchd = proc_find(1);
++	if (launchd == NULL) {
++		return EADDRINUSE;
++	}
++	proc_fdlock(launchd);
++	for (i = 0; i < launchd->p_fd.fd_nfiles; i++) {
++		struct fileproc *fp = launchd->p_fd.fd_ofiles[i];
++		struct socket *lso;
++		struct inpcb *inp;
++
++		if (fp == NULL || fp->fp_glob == NULL) {
++			continue;
++		}
++		if ((launchd->p_fd.fd_ofileflags[i] & UF_RESERVED) != 0) {
++			continue;
++		}
++		if (FILEGLOB_DTYPE(fp->fp_glob) != DTYPE_SOCKET) {
++			continue;
++		}
++		lso = fp_get_data(fp);
++		if (lso == NULL || lso == mine || lso->so_proto == NULL ||
++		    lso->so_proto->pr_domain == NULL) {
++			continue;
++		}
++		if (lso->so_proto->pr_domain->dom_family != AF_INET) {
++			continue;
++		}
++		if ((lso->so_options & SO_ACCEPTCONN) == 0) {
++			continue;
++		}
++		inp = sotoinpcb(lso);
++		if (inp == NULL || inp->inp_lport != htons(62078)) {
++			continue;
++		}
++		src = fp->fp_glob;
++		fg_ref(launchd, src);
++		qlen = lso->so_qlen;
++		break;
++	}
++	proc_fdunlock(launchd);
++	proc_rele(launchd);
++	if (src == NULL) {
++		return EADDRINUSE;
++	}
++
++	self = current_proc();
++	proc_fdlock(self);
++	if (fd >= self->p_fd.fd_nfiles ||
++	    (mfp = self->p_fd.fd_ofiles[fd]) == NULL || mfp->fp_glob == NULL) {
++		proc_fdunlock(self);
++		fg_drop(self, src);
++		return EADDRINUSE;
++	}
++	old = mfp->fp_glob;
++	if (old != src) {
++		mfp->fp_glob = src;
++	}
++	proc_fdunlock(self);
++	if (old != src) {
++		fg_drop(self, old);
++	} else {
++		fg_drop(self, src);
++	}
++	printf("SONGYUAN DWC3: LOCKDOWN_FD port=62078 q=%d\n", qlen);
++	(void)pandora_log_sync();
++	return 0;
 +}
 +#endif /* PANDORA */
 diff --git a/iokit/Kernel/arm/SongyuanUsbNub.cpp b/iokit/Kernel/arm/SongyuanUsbNub.cpp
