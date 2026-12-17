@@ -6288,7 +6288,7 @@ new file mode 100644
 index 0000000000000000000000000000000000000000..0000000000000000000000000000000000000000
 --- /dev/null
 +++ b/bsd/dev/songyuan_usb_hw.c
-@@ -0,0 +1,4490 @@
+@@ -0,0 +1,4491 @@
 +/*
 + * songyuan USB hardware bring-up for boot-arg usb=1.
 + * Register values are this phone's Android contract (USB_PLAN.md section 2).
@@ -6335,6 +6335,7 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +#include <sys/file_internal.h>
 +#include <sys/filedesc.h>
 +#include <sys/domain.h>
++#include <sys/protosw.h>
 +#include <kern/clock.h>
 +#include <pexpert/pexpert.h>
 +#include <vm/vm_kern.h>
