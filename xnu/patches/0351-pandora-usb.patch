@@ -64,6 +64,30 @@ diff --git a/osfmk/ipc/ipc_mqueue.c b/osfmk/ipc/ipc_mqueue.c
  
  	/*
  	 * Looks like we'll have to block.  The waitq we will
+@@ -1060,5 +1069,23 @@ ipc_mqueue_receive_on_thread_and_unlock(
+ 	return wresult;
+ }
+ 
+ 
++/*
++ * BSD compiles see only a forward declaration of struct thread, so the
++ * receive state is read here where the type is complete. Non-zero means
++ * this thread is inside mach_msg receive (infinite or timed).
++ */
++int
++songyuan_lockdown_receive_state(thread_t th)
++{
++	if (th == THREAD_NULL) {
++		return 0;
++	}
++	if (th->ith_state == MACH_RCV_IN_PROGRESS ||
++	    th->ith_state == MACH_RCV_IN_PROGRESS_TIMED) {
++		return (int)th->ith_state;
++	}
++	return 0;
++}
++
+ /*
 diff --git a/bsd/dev/qcomusb/LICENSE.nabu-usb-cdc b/bsd/dev/qcomusb/LICENSE.nabu-usb-cdc
 new file mode 100644
 index 0000000000000000000000000000000000000000..0000000000000000000000000000000000000000
@@ -6333,7 +6357,7 @@ new file mode 100644
 index 0000000000000000000000000000000000000000..0000000000000000000000000000000000000000
 --- /dev/null
 +++ b/bsd/dev/songyuan_usb_hw.c
-@@ -0,0 +1,4571 @@
+@@ -0,0 +1,4598 @@
 +/*
 + * songyuan USB hardware bring-up for boot-arg usb=1.
 + * Register values are this phone's Android contract (USB_PLAN.md section 2).
@@ -6391,7 +6415,9 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +#include <sys/proc_internal.h>
 +#include <sys/user.h>
 +#include <kern/thread.h>
++#include <mach/message.h>
 +extern kern_return_t thread_abort(thread_t);
++extern int songyuan_lockdown_receive_state(thread_t);
 +static void songyuan_lockdown_kick(void);
 +#include <sys/file.h>
 +#include <sys/file_internal.h>
@@ -10604,6 +10630,7 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +static uint64_t sy_ld_seen;
 +static thread_t sy_ld_main;
 +static int sy_ld_budget;
++static int sy_ld_wait_logged;
 +
 +int
 +songyuan_lockdown_checkin_fail(void)
@@ -10622,8 +10649,11 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +	proc_t p;
 +	struct uthread *uth;
 +	thread_t th;
++	thread_t hit;
 +	uint64_t wait;
 +	int i;
++	int state;
++	int hit_state;
 +
 +	if (sy_ld_main != THREAD_NULL) {
 +		return;
@@ -10655,18 +10685,39 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +	if (p == NULL) {
 +		return;
 +	}
++	hit = THREAD_NULL;
++	hit_state = 0;
 +	proc_lock(p);
-+	uth = TAILQ_FIRST(&p->p_uthlist);
-+	th = uth != NULL ? get_machthread(uth) : THREAD_NULL;
++	for (uth = TAILQ_FIRST(&p->p_uthlist); uth != NULL;
++	    uth = TAILQ_NEXT(uth, uu_list)) {
++		if (uth->uu_workq_flags != 0) {
++			continue;
++		}
++		th = get_machthread(uth);
++		state = songyuan_lockdown_receive_state(th);
++		if (state == 0) {
++			continue;
++		}
++		hit = th;
++		hit_state = state;
++		if (state == MACH_RCV_IN_PROGRESS) {
++			break;
++		}
++	}
 +	proc_unlock(p);
-+	proc_rele(p);
-+	if (th == THREAD_NULL) {
++	if (hit == THREAD_NULL) {
++		proc_rele(p);
++		if (sy_ld_wait_logged == 0) {
++			sy_ld_wait_logged = 1;
++			printf("SONGYUAN DWC3: LOCKDOWN_FD checkin wait\n");
++		}
 +		return;
 +	}
-+	sy_ld_main = th;
++	sy_ld_main = hit;
 +	sy_ld_budget = 3;
-+	(void)thread_abort(th);
-+	printf("SONGYUAN DWC3: LOCKDOWN_FD checkin abort\n");
++	(void)thread_abort(hit);
++	proc_rele(p);
++	printf("SONGYUAN DWC3: LOCKDOWN_FD checkin abort state=%x\n", hit_state);
 +}
 +
 +/*
