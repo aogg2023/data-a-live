@@ -6267,7 +6267,7 @@ new file mode 100644
 index 0000000000000000000000000000000000000000..0000000000000000000000000000000000000000
 --- /dev/null
 +++ b/bsd/dev/songyuan_usb_hw.c
-@@ -0,0 +1,4245 @@
+@@ -0,0 +1,4333 @@
 +/*
 + * songyuan USB hardware bring-up for boot-arg usb=1.
 + * Register values are this phone's Android contract (USB_PLAN.md section 2).
@@ -9130,6 +9130,17 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +	(void)uio_addiov(u, (user_addr_t)(uintptr_t)su_mux_hold, su_mux_hold_n);
 +	flags = MSG_DONTWAIT;
 +	error = sosend(su_mux_so, NULL, u, NULL, NULL, flags);
++	{
++		user_ssize_t want = (user_ssize_t)su_mux_hold_n;
++		user_ssize_t left = uio_resid(u);
++		unsigned wrote = 0;
++
++		if (left >= 0 && left <= want) {
++			wrote = (unsigned)(want - left);
++		}
++		printf("SONGYUAN DWC3: MUX_SENT want=%u wrote=%u ret=%d\n",
++		    (unsigned)want, wrote, error);
++	}
 +	uio_free(u);
 +	printf("SONGYUAN DWC3: MUX_TO_LOCK bytes=%u ret=%d\n", su_mux_hold_n, error);
 +	(void)pandora_log_sync();
@@ -9260,6 +9271,26 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +}
 +
 +static void
++su_mux_hex(const char *tag, const uint8_t *p, unsigned n)
++{
++	char hex[100];
++	unsigned i;
++
++	for (i = 0; i < n; i++) {
++		unsigned pos = (i % 32u) * 3u;
++
++		hex[pos] = "0123456789abcdef"[p[i] >> 4];
++		hex[pos + 1u] = "0123456789abcdef"[p[i] & 0xfu];
++		hex[pos + 2u] = ' ';
++		if ((i % 32u) == 31u || i + 1u == n) {
++			hex[pos + 3u] = 0;
++			printf("SONGYUAN DWC3: %s %u %s\n", tag, i - (i % 32u), hex);
++			(void)pandora_log_sync();
++		}
++	}
++}
++
++static void
 +su_mux_tcp_in(const uint8_t *tcp, unsigned n)
 +{
 +	uint16_t sport;
@@ -9271,25 +9302,53 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +	if (n < 20u) {
 +		return;
 +	}
-+	if (!su_mux_dumped && n > 20u) {
-+		unsigned doff = ((unsigned)tcp[12] >> 4) * 4u;
-+		unsigned i;
-+		char hex[100];
++	{
++		unsigned doff_raw = tcp[12];
++		unsigned doff = (doff_raw >> 4) * 4u;
 +
-+		su_mux_dumped = 1;
-+		printf("SONGYUAN DWC3: MUX_PAY n=%u doff=%u\n", n, doff);
-+		for (i = 0; i < n; i++) {
-+			unsigned pos = (i % 32u) * 3u;
++		printf("SONGYUAN DWC3: MUX_SEQ seq=%u ack=%u flags=%02x len=%u "
++		    "doff_raw=%02x doff=%u\n",
++		    su_be32(tcp + 4), su_be32(tcp + 8), tcp[13], n, doff_raw, doff);
++		(void)pandora_log_sync();
++		if (!su_mux_dumped && n > 20u) {
++			unsigned mhdr = su_mux_ver >= 2 ? 16u : 8u;
++			unsigned head = n < 60u ? n : 60u;
++			const uint8_t *raw = tcp - mhdr;
 +
-+			hex[pos] = "0123456789abcdef"[tcp[i] >> 4];
-+			hex[pos + 1u] = "0123456789abcdef"[tcp[i] & 0xfu];
-+			hex[pos + 2u] = ' ';
-+			if ((i % 32u) == 31u || i + 1u == n) {
-+				hex[pos + 3u] = 0;
-+				printf("SONGYUAN DWC3: MUX_HEX %u %s\n", i - (i % 32u), hex);
++			su_mux_dumped = 1;
++			printf("SONGYUAN DWC3: MUX_RAW n=%u\n", n + mhdr);
++			(void)pandora_log_sync();
++			su_mux_hex("MUX_RAW", raw, n + mhdr);
++			printf("SONGYUAN DWC3: MUX_THDR n=%u\n", head);
++			(void)pandora_log_sync();
++			su_mux_hex("MUX_THDR", tcp, head);
++			printf("SONGYUAN DWC3: MUX_DOFF raw=%02x bytes=%u\n",
++			    doff_raw, doff);
++			(void)pandora_log_sync();
++			if (doff >= 20u && doff <= n) {
++				const uint8_t *pay = tcp + doff;
++				unsigned paylen = n - doff;
++
++				printf("SONGYUAN DWC3: MUX_PLEN off=%u len=%u\n",
++				    doff, paylen);
++				if (paylen >= 4u) {
++					uint32_t be = su_be32(pay);
++					uint32_t le = (uint32_t)pay[0] |
++					    ((uint32_t)pay[1] << 8) |
++					    ((uint32_t)pay[2] << 16) |
++					    ((uint32_t)pay[3] << 24);
++
++					printf("SONGYUAN DWC3: MUX_LEN4 be=%u le=%u pay=%u\n",
++					    be, le, paylen);
++				}
++				(void)pandora_log_sync();
++				su_mux_hex("MUX_TPLD", pay, paylen);
++			} else {
++				printf("SONGYUAN DWC3: MUX_DOFF_BAD raw=%02x bytes=%u len=%u\n",
++				    doff_raw, doff, n);
++				(void)pandora_log_sync();
 +			}
 +		}
-+		(void)pandora_log_sync();
 +	}
 +	sport = su_be16(tcp);
 +	dport = su_be16(tcp + 2);
@@ -9333,8 +9392,17 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +			int flags = MSG_DONTWAIT;
 +
 +			if (u != NULL) {
++				user_ssize_t left;
++				unsigned wrote = 0;
++
 +				(void)uio_addiov(u, (user_addr_t)(uintptr_t)(tcp + 20), pay);
 +				error = sosend(su_mux_so, NULL, u, NULL, NULL, flags);
++				left = uio_resid(u);
++				if (left >= 0 && left <= (user_ssize_t)pay) {
++					wrote = pay - (unsigned)left;
++				}
++				printf("SONGYUAN DWC3: MUX_SENT want=%u wrote=%u ret=%d\n",
++				    pay, wrote, error);
 +				uio_free(u);
 +				printf("SONGYUAN DWC3: MUX_TO_LOCK bytes=%u ret=%d\n",
 +				    pay, error);
@@ -9344,13 +9412,33 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +				}
 +			}
 +		} else if (su_mux_hold_n + pay <= sizeof(su_mux_hold)) {
++			unsigned before = su_mux_hold_n;
 +			unsigned i;
++			unsigned show;
++			uint32_t be = 0;
++			uint32_t le = 0;
 +
++			printf("SONGYUAN DWC3: MUX_HOLD_PRE len=%u\n", before);
++			show = before < 32u ? before : 32u;
++			if (show != 0u) {
++				su_mux_hex("MUX_HOLD_PRE", su_mux_hold, show);
++			}
 +			for (i = 0; i < pay; i++) {
 +				su_mux_hold[su_mux_hold_n + i] = tcp[20u + i];
 +			}
 +			su_mux_hold_n += pay;
 +			su_mux_their += pay;
++			if (pay >= 4u) {
++				be = su_be32(su_mux_hold + before);
++				le = (uint32_t)su_mux_hold[before] |
++				    ((uint32_t)su_mux_hold[before + 1u] << 8) |
++				    ((uint32_t)su_mux_hold[before + 2u] << 16) |
++				    ((uint32_t)su_mux_hold[before + 3u] << 24);
++			}
++			printf("SONGYUAN DWC3: MUX_HOLD_POST before=%u after=%u add=%u be=%u le=%u\n",
++			    before, su_mux_hold_n, pay, be, le);
++			show = su_mux_hold_n < 32u ? su_mux_hold_n : 32u;
++			su_mux_hex("MUX_HOLD_POST", su_mux_hold, show);
 +			printf("SONGYUAN DWC3: MUX_HOLD bytes=%u\n", su_mux_hold_n);
 +			(void)pandora_log_sync();
 +		} else {
