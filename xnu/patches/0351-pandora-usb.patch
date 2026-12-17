@@ -8195,7 +8195,7 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +	uint64_t pa;
 +
 +	if (!*va) {
-+		kr = kmem_alloc(kernel_map, va, 0x2000,
++		kr = kmem_alloc(kernel_map, va, 0x1000,
 +		    KMA_DATA | KMA_ZERO | KMA_NOPAGEWAIT, VM_KERN_MEMORY_IOKIT);
 +		if (kr != KERN_SUCCESS || !*va) {
 +			printf("SONGYUAN DWC3: %s alloc %d\n", name, kr);
@@ -8204,7 +8204,7 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +	}
 +	pa = su_pa(*va);
 +	if (pa < 0x100000000ull || (pa & 0xfffu) != 0 ||
-+	    pa + 0x2000ull > (64ull << 30)) {
++	    pa + 0x1000ull > (64ull << 30)) {
 +		printf("SONGYUAN DWC3: %s pa %llx\n", name, pa);
 +			return -1;
 +	}
@@ -8352,8 +8352,10 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 + * 0xfffffff007bb3a71 (report length 0xd0).
 + *
 + * Index 3 is bConfigurationValue 4. Interface 0 is PTP, interface 1 is
-+ * AppleUSBMux (FF FE 02), interface 2 is AppleUSBEthernet (FF FD 01).
-+ * Ethernet endpoints are the next free bulk pair, 0x06 OUT and 0x86 IN.
++ * AppleUSBMux (FF FE 02). The Ethernet interface FF FD 01 is not included:
++ * k_usb93 enabled bulk 0x06/0x86 (DALEPENA 0x399b, OUT armed 512 bytes from
++ * 0.642s) and the CPU stopped at scanout. k_usb91 and k_usb92 kept
++ * DALEPENA 0x099b and scanned frames.
 + */
 +static const uint8_t su_cfg_ptp[] = {
 +	9, 2, 0x27, 0, 1, 1, 4, 0xc0, 0xfa,
@@ -8392,17 +8394,14 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +	7, 5, 0x85, 0x02, 0x00, 0x02, 0
 +};
 +static const uint8_t su_cfg_ptp_mux_eth[] = {
-+	9, 2, 0x55, 0, 3, 4, 7, 0xc0, 0xfa,
++	9, 2, 0x3e, 0, 2, 4, 7, 0xc0, 0xfa,
 +	9, 4, 0, 0, 3, 0x06, 0x01, 0x01, 0,
 +	7, 5, 0x02, 0x02, 0x00, 0x02, 0,
 +	7, 5, 0x81, 0x02, 0x00, 0x02, 0,
 +	7, 5, 0x83, 0x03, 0x40, 0x00, 0x0a,
 +	9, 4, 1, 0, 2, 0xff, 0xfe, 0x02, 0,
 +	7, 5, 0x04, 0x02, 0x00, 0x02, 0,
-+	7, 5, 0x85, 0x02, 0x00, 0x02, 0,
-+	9, 4, 2, 0, 2, 0xff, 0xfd, 0x01, 0,
-+	7, 5, 0x06, 0x02, 0x00, 0x02, 0,
-+	7, 5, 0x86, 0x02, 0x00, 0x02, 0
++	7, 5, 0x85, 0x02, 0x00, 0x02, 0
 +};
 +static const uint8_t su_hid_report[] = {
 +	0x06, 0x00, 0xff, 0x09, 0x01, 0xa1, 0x01, 0x75, 0x08, 0x26, 0x80, 0x00,
@@ -8647,16 +8646,14 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +	unsigned armed_len;
 +};
 +
-+#define SU_PIPE_COUNT	7u
++#define SU_PIPE_COUNT	5u
 +
 +static struct su_pipe su_pipes[SU_PIPE_COUNT] = {
 +	{ 0x02u, 512u, 0x300u, 0x320u, 0u, 0u },
 +	{ 0x81u, 512u, 0x520u, 0x540u, 0u, 0u },
 +	{ 0x83u, 64u, 0x740u, 0x760u, 0u, 0u },
 +	{ 0x04u, 512u, 0x7c0u, 0x7e0u, 0u, 0u },
-+	{ 0x85u, 512u, 0x9e0u, 0xa00u, 0u, 0u },
-+	{ 0x06u, 512u, 0xc00u, 0xc20u, 0u, 0u },
-+	{ 0x86u, 512u, 0xe20u, 0xe40u, 0u, 0u }
++	{ 0x85u, 512u, 0x9e0u, 0xa00u, 0u, 0u }
 +};
 +
 +static struct su_pipe *
@@ -10058,9 +10055,6 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +	if (value == 3u || value == 4u) {
 +		rc |= su_pipe_arm(&su_pipes[3], su_pipes[3].mps);
 +	}
-+	if (value == 4u) {
-+		rc |= su_pipe_arm(&su_pipes[5], su_pipes[5].mps);
-+	}
 +	return rc;
 +}
 +
@@ -10121,11 +10115,6 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +		rc |= su_ep_enable(0x04u, 2u, 0x200u, 0u);
 +		rc |= su_ep_enable(0x85u, 2u, 0x200u, 0u);
 +		mask |= (1u << 8) | (1u << 11);
-+	}
-+	if (value == 4u) {
-+		rc |= su_ep_enable(0x06u, 2u, 0x200u, 0u);
-+		rc |= su_ep_enable(0x86u, 2u, 0x200u, 0u);
-+		mask |= (1u << 12) | (1u << 13);
 +	}
 +	if (rc != 0) {
 +		su_wr(su_dwc, 0xc720, 3u);
@@ -10858,10 +10847,10 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +	if (su_dma_page(&su_trb, &su_trb_pa, "TRB")) {
 +		return -1;
 +	}
-+	bzero((void *)su_trb, 0x2000);
-+	flush_dcache64(su_trb_pa, 0x2000, 1);
++	bzero((void *)su_trb, 0x1000);
++	flush_dcache64(su_trb_pa, 0x1000, 1);
 +	if (!su_trb_uc) {
-+		su_trb_uc = ml_io_map_unmappable((vm_offset_t)su_trb_pa, 0x2000,
++		su_trb_uc = ml_io_map_unmappable((vm_offset_t)su_trb_pa, 0x1000,
 +		    VM_WIMG_WCOMB);
 +	}
 +	if (!su_trb_uc) {
