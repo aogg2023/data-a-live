@@ -6288,7 +6288,7 @@ new file mode 100644
 index 0000000000000000000000000000000000000000..0000000000000000000000000000000000000000
 --- /dev/null
 +++ b/bsd/dev/songyuan_usb_hw.c
-@@ -0,0 +1,4491 @@
+@@ -0,0 +1,4502 @@
 +/*
 + * songyuan USB hardware bring-up for boot-arg usb=1.
 + * Register values are this phone's Android contract (USB_PLAN.md section 2).
@@ -10698,6 +10698,9 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +	struct fileproc *mfp;
 +	char name[32];
 +	int i;
++	int holder;
++	int found = 0;
++	int socks = 0;
 +	int qlen = -1;
 +
 +	if (sa == NULL || sa->sa_family != AF_INET || mine == NULL || fd < 0) {
@@ -10709,51 +10712,59 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +	}
 +	proc_name(proc_pid(current_proc()), name, sizeof(name));
 +	if (strcmp(name, "lockdownd") != 0) {
++		printf("SONGYUAN DWC3: LOCKDOWN_FD skip name=%s\n", name);
++		(void)pandora_log_sync();
 +		return EADDRINUSE;
 +	}
 +
-+	launchd = proc_find(1);
-+	if (launchd == NULL) {
-+		return EADDRINUSE;
-+	}
-+	proc_fdlock(launchd);
-+	for (i = 0; i < launchd->p_fd.fd_nfiles; i++) {
-+		struct fileproc *fp = launchd->p_fd.fd_ofiles[i];
-+		struct socket *lso;
-+		struct inpcb *inp;
++	for (holder = 1; holder < 1024 && src == NULL; holder++) {
++		launchd = proc_find(holder);
++		if (launchd == NULL) {
++			continue;
++		}
++		proc_fdlock(launchd);
++		for (i = 0; i < launchd->p_fd.fd_nfiles; i++) {
++			struct fileproc *fp = launchd->p_fd.fd_ofiles[i];
++			struct socket *lso;
++			struct inpcb *inp;
++			int family;
 +
-+		if (fp == NULL || fp->fp_glob == NULL) {
-+			continue;
++			if (fp == NULL || fp->fp_glob == NULL) {
++				continue;
++			}
++			if ((launchd->p_fd.fd_ofileflags[i] & UF_RESERVED) != 0) {
++				continue;
++			}
++			if (FILEGLOB_DTYPE(fp->fp_glob) != DTYPE_SOCKET) {
++				continue;
++			}
++			socks++;
++			lso = fp_get_data(fp);
++			if (lso == NULL || lso == mine || lso->so_proto == NULL ||
++			    lso->so_proto->pr_domain == NULL) {
++				continue;
++			}
++			family = lso->so_proto->pr_domain->dom_family;
++			if (family != AF_INET && family != AF_INET6) {
++				continue;
++			}
++			inp = sotoinpcb(lso);
++			if (inp == NULL || inp->inp_lport != htons(62078) ||
++			    inp->inp_fport != 0) {
++				continue;
++			}
++			src = fp->fp_glob;
++			fg_ref(launchd, src);
++			qlen = lso->so_qlen;
++			found = holder;
++			break;
 +		}
-+		if ((launchd->p_fd.fd_ofileflags[i] & UF_RESERVED) != 0) {
-+			continue;
-+		}
-+		if (FILEGLOB_DTYPE(fp->fp_glob) != DTYPE_SOCKET) {
-+			continue;
-+		}
-+		lso = fp_get_data(fp);
-+		if (lso == NULL || lso == mine || lso->so_proto == NULL ||
-+		    lso->so_proto->pr_domain == NULL) {
-+			continue;
-+		}
-+		if (lso->so_proto->pr_domain->dom_family != AF_INET) {
-+			continue;
-+		}
-+		if ((lso->so_options & SO_ACCEPTCONN) == 0) {
-+			continue;
-+		}
-+		inp = sotoinpcb(lso);
-+		if (inp == NULL || inp->inp_lport != htons(62078)) {
-+			continue;
-+		}
-+		src = fp->fp_glob;
-+		fg_ref(launchd, src);
-+		qlen = lso->so_qlen;
-+		break;
++		proc_fdunlock(launchd);
++		proc_rele(launchd);
 +	}
-+	proc_fdunlock(launchd);
-+	proc_rele(launchd);
 +	if (src == NULL) {
++		printf("SONGYUAN DWC3: LOCKDOWN_FD miss socks=%d\n", socks);
++		(void)pandora_log_sync();
 +		return EADDRINUSE;
 +	}
 +
@@ -10775,7 +10786,7 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +	} else {
 +		fg_drop(self, src);
 +	}
-+	printf("SONGYUAN DWC3: LOCKDOWN_FD port=62078 q=%d\n", qlen);
++	printf("SONGYUAN DWC3: LOCKDOWN_FD port=62078 q=%d pid=%d\n", qlen, found);
 +	(void)pandora_log_sync();
 +	return 0;
 +}
