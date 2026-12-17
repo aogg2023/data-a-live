@@ -6267,7 +6267,7 @@ new file mode 100644
 index 0000000000000000000000000000000000000000..0000000000000000000000000000000000000000
 --- /dev/null
 +++ b/bsd/dev/songyuan_usb_hw.c
-@@ -0,0 +1,4333 @@
+@@ -0,0 +1,4373 @@
 +/*
 + * songyuan USB hardware bring-up for boot-arg usb=1.
 + * Register values are this phone's Android contract (USB_PLAN.md section 2).
@@ -8937,6 +8937,9 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +static unsigned su_mux_retry;
 +static unsigned su_mux_wait_n;
 +static int su_mux_dumped;
++static unsigned su_mux_peer_n;
++static unsigned su_mux_peer_tick;
++static int su_mux_eof_noted;
 +static uint16_t su_mux_sport;
 +static uint16_t su_mux_dport;
 +static uint32_t su_mux_our;
@@ -8984,7 +8987,35 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +	su_mux_retry = 0;
 +	su_mux_wait_n = 0;
 +	su_mux_dumped = 0;
++	su_mux_peer_n = 0;
++	su_mux_peer_tick = 0;
++	su_mux_eof_noted = 0;
 +	su_mux_ver = 0;
++}
++
++static void
++su_mux_peer(const char *why)
++{
++	short st;
++	u_short soerr;
++	pid_t pid;
++	u_int32_t snd;
++	u_int32_t rcv;
++
++	if (su_mux_so == NULL || su_mux_peer_n >= 4u) {
++		return;
++	}
++	socket_lock(su_mux_so, 1);
++	st = su_mux_so->so_state;
++	soerr = su_mux_so->so_error;
++	pid = su_mux_so->last_pid;
++	snd = su_mux_so->so_snd.sb_cc;
++	rcv = su_mux_so->so_rcv.sb_cc;
++	socket_unlock(su_mux_so, 1);
++	su_mux_peer_n++;
++	printf("SONGYUAN DWC3: MUX_PEER %s pid=%d st=%04x err=%u snd=%u rcv=%u\n",
++	    why, (int)pid, (unsigned)st & 0xffffu, (unsigned)soerr, snd, rcv);
++	(void)pandora_log_sync();
 +}
 +
 +static void
@@ -9146,6 +9177,7 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +	(void)pandora_log_sync();
 +	if (error == 0) {
 +		su_mux_hold_n = 0;
++		su_mux_peer("sent");
 +	}
 +	return error;
 +}
@@ -9229,6 +9261,10 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +	if (su_mux_tcp != 2 || su_mux_so == NULL) {
 +		return;
 +	}
++	su_mux_peer_tick++;
++	if (su_mux_peer_tick == 20u || su_mux_peer_tick == 200u) {
++		su_mux_peer("later");
++	}
 +	if (su_mux_hold_n != 0u) {
 +		error = su_mux_flush();
 +		if (error == EAGAIN || error == EWOULDBLOCK) {
@@ -9263,6 +9299,10 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +		return;
 +	}
 +	if (got <= 0) {
++		if (!su_mux_eof_noted) {
++			su_mux_eof_noted = 1;
++			su_mux_peer("eof");
++		}
 +		return;
 +	}
 +	su_mux_tcp_send((uint8_t)(TH_ACK | TH_PUSH), buf, (unsigned)got);
