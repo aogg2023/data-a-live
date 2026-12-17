@@ -6333,7 +6333,7 @@ new file mode 100644
 index 0000000000000000000000000000000000000000..0000000000000000000000000000000000000000
 --- /dev/null
 +++ b/bsd/dev/songyuan_usb_hw.c
-@@ -0,0 +1,4574 @@
+@@ -0,0 +1,4571 @@
 +/*
 + * songyuan USB hardware bring-up for boot-arg usb=1.
 + * Register values are this phone's Android contract (USB_PLAN.md section 2).
@@ -6392,6 +6392,7 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +#include <sys/user.h>
 +#include <kern/thread.h>
 +extern kern_return_t thread_abort(thread_t);
++static void songyuan_lockdown_kick(void);
 +#include <sys/file.h>
 +#include <sys/file_internal.h>
 +#include <sys/filedesc.h>
@@ -10621,7 +10622,6 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +	proc_t p;
 +	struct uthread *uth;
 +	thread_t th;
-+	int state;
 +	uint64_t wait;
 +	int i;
 +
@@ -10658,18 +10658,15 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +	proc_lock(p);
 +	uth = TAILQ_FIRST(&p->p_uthlist);
 +	th = uth != NULL ? get_machthread(uth) : THREAD_NULL;
-+	state = th != THREAD_NULL ? (int)th->ith_state : 0;
 +	proc_unlock(p);
 +	proc_rele(p);
-+	if (th == THREAD_NULL ||
-+	    (state != (int)MACH_RCV_IN_PROGRESS &&
-+	    state != (int)MACH_RCV_IN_PROGRESS_TIMED)) {
++	if (th == THREAD_NULL) {
 +		return;
 +	}
 +	sy_ld_main = th;
 +	sy_ld_budget = 3;
 +	(void)thread_abort(th);
-+	printf("SONGYUAN DWC3: LOCKDOWN_FD checkin abort state=%x\n", state);
++	printf("SONGYUAN DWC3: LOCKDOWN_FD checkin abort\n");
 +}
 +
 +/*
