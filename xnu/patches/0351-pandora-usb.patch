@@ -6267,7 +6267,7 @@ new file mode 100644
 index 0000000000000000000000000000000000000000..0000000000000000000000000000000000000000
 --- /dev/null
 +++ b/bsd/dev/songyuan_usb_hw.c
-@@ -0,0 +1,4223 @@
+@@ -0,0 +1,4245 @@
 +/*
 + * songyuan USB hardware bring-up for boot-arg usb=1.
 + * Register values are this phone's Android contract (USB_PLAN.md section 2).
@@ -8936,6 +8936,7 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +static unsigned su_mux_hold_n;
 +static unsigned su_mux_retry;
 +static unsigned su_mux_wait_n;
++static int su_mux_dumped;
 +static uint16_t su_mux_sport;
 +static uint16_t su_mux_dport;
 +static uint32_t su_mux_our;
@@ -8982,6 +8983,7 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +	su_mux_hold_n = 0;
 +	su_mux_retry = 0;
 +	su_mux_wait_n = 0;
++	su_mux_dumped = 0;
 +	su_mux_ver = 0;
 +}
 +
@@ -9268,6 +9270,26 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +
 +	if (n < 20u) {
 +		return;
++	}
++	if (!su_mux_dumped && n > 20u) {
++		unsigned doff = ((unsigned)tcp[12] >> 4) * 4u;
++		unsigned i;
++		char hex[100];
++
++		su_mux_dumped = 1;
++		printf("SONGYUAN DWC3: MUX_PAY n=%u doff=%u\n", n, doff);
++		for (i = 0; i < n; i++) {
++			unsigned pos = (i % 32u) * 3u;
++
++			hex[pos] = "0123456789abcdef"[tcp[i] >> 4];
++			hex[pos + 1u] = "0123456789abcdef"[tcp[i] & 0xfu];
++			hex[pos + 2u] = ' ';
++			if ((i % 32u) == 31u || i + 1u == n) {
++				hex[pos + 3u] = 0;
++				printf("SONGYUAN DWC3: MUX_HEX %u %s\n", i - (i % 32u), hex);
++			}
++		}
++		(void)pandora_log_sync();
 +	}
 +	sport = su_be16(tcp);
 +	dport = su_be16(tcp + 2);
