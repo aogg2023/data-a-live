@@ -64,7 +64,7 @@ diff --git a/osfmk/ipc/ipc_mqueue.c b/osfmk/ipc/ipc_mqueue.c
  
  	/*
  	 * Looks like we'll have to block.  The waitq we will
-@@ -1060,5 +1069,23 @@ ipc_mqueue_receive_on_thread_and_unlock(
+@@ -1060,5 +1069,24 @@ ipc_mqueue_receive_on_thread_and_unlock(
  	return wresult;
  }
  
@@ -74,6 +74,7 @@ diff --git a/osfmk/ipc/ipc_mqueue.c b/osfmk/ipc/ipc_mqueue.c
 + * receive state is read here where the type is complete. Non-zero means
 + * this thread is inside mach_msg receive (infinite or timed).
 + */
++extern int songyuan_lockdown_receive_state(thread_t th);
 +int
 +songyuan_lockdown_receive_state(thread_t th)
 +{
@@ -6357,7 +6358,7 @@ new file mode 100644
 index 0000000000000000000000000000000000000000..0000000000000000000000000000000000000000
 --- /dev/null
 +++ b/bsd/dev/songyuan_usb_hw.c
-@@ -0,0 +1,4598 @@
+@@ -0,0 +1,4614 @@
 +/*
 + * songyuan USB hardware bring-up for boot-arg usb=1.
 + * Register values are this phone's Android contract (USB_PLAN.md section 2).
@@ -9258,6 +9259,8 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +		}
 +}
 +
++static void su_mux_hex(const char *tag, const uint8_t *p, unsigned n);
++
 +static int
 +su_mux_arm_local(int report)
 +{
@@ -9370,6 +9373,7 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +	}
 +	su_mux_tcp_send((uint8_t)(TH_ACK | TH_PUSH), buf, (unsigned)got);
 +	printf("SONGYUAN DWC3: MUX_TO_HOST bytes=%u\n", (unsigned)got);
++	su_mux_hex("MUX_TO_HOST", buf, (unsigned)got);
 +}
 +
 +static void
@@ -10638,8 +10642,8 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +	if (sy_ld_budget <= 0 || current_thread() != sy_ld_main) {
 +		return 0;
 +	}
-+	sy_ld_budget--;
-+	printf("SONGYUAN DWC3: LOCKDOWN_FD checkin fail %d\n", 3 - sy_ld_budget);
++	sy_ld_budget = 0;
++	printf("SONGYUAN DWC3: LOCKDOWN_FD checkin fail 1\n");
 +	return 1;
 +}
 +
@@ -10714,7 +10718,7 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +		return;
 +	}
 +	sy_ld_main = hit;
-+	sy_ld_budget = 3;
++	sy_ld_budget = 1;
 +	(void)thread_abort(hit);
 +	proc_rele(p);
 +	printf("SONGYUAN DWC3: LOCKDOWN_FD checkin abort state=%x\n", hit_state);
@@ -10735,6 +10739,7 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +	struct fileglob *src = NULL;
 +	struct fileglob *old;
 +	struct fileproc *mfp;
++	struct socket *held = NULL;
 +	char name[32];
 +	int i;
 +	int holder;
@@ -10796,6 +10801,7 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +				continue;
 +			}
 +			src = fp->fp_glob;
++			held = lso;
 +			fg_ref(launchd, src);
 +			qlen = lso->so_qlen;
 +			found = holder;
@@ -10827,7 +10833,8 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +	} else {
 +		fg_drop(self, src);
 +	}
-+	printf("SONGYUAN DWC3: LOCKDOWN_FD port=62078 q=%d pid=%d\n", qlen, found);
++	printf("SONGYUAN DWC3: LOCKDOWN_FD port=62078 q=%d pid=%d so=%p\n",
++	    qlen, found, held);
 +	return 0;
 +}
 +
@@ -10846,6 +10853,7 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +	struct fileglob *src = NULL;
 +	struct fileglob *old;
 +	struct fileproc *mfp;
++	struct socket *held = NULL;
 +	char name[32];
 +	int i;
 +	int holder;
@@ -10877,7 +10885,14 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +			    (inp = sotoinpcb(so)) != NULL && inp->inp_fport == 0) {
 +				if (inp->inp_lport == 0 ||
 +				    inp->inp_lport == htons(62078)) {
++					int fam = family;
++					unsigned lport = ntohs(inp->inp_lport);
++					unsigned fport = ntohs(inp->inp_fport);
++
 +					proc_fdunlock(self);
++					printf("SONGYUAN DWC3: LOCKDOWN_FD adopt skip "
++					    "fd=%d fam=%d lport=%u fport=%u\n",
++					    fd, fam, lport, fport);
 +					return 0;
 +				}
 +			}
@@ -10922,6 +10937,7 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +				continue;
 +			}
 +			src = fp->fp_glob;
++			held = lso;
 +			fg_ref(launchd, src);
 +			qlen = lso->so_qlen;
 +			found = holder;
@@ -10952,7 +10968,8 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +	} else {
 +		fg_drop(self, src);
 +	}
-+	printf("SONGYUAN DWC3: LOCKDOWN_FD adopt q=%d pid=%d\n", qlen, found);
++	printf("SONGYUAN DWC3: LOCKDOWN_FD adopt q=%d pid=%d fd=%d so=%p\n",
++	    qlen, found, fd, held);
 +	return 0;
 +}
 +#endif /* PANDORA */
