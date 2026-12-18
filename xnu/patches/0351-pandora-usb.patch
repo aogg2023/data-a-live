@@ -6355,7 +6355,7 @@ new file mode 100644
 index 0000000000000000000000000000000000000000..0000000000000000000000000000000000000000
 --- /dev/null
 +++ b/bsd/dev/songyuan_usb_hw.c
-@@ -0,0 +1,4647 @@
+@@ -0,0 +1,4651 @@
 +/*
 + * songyuan USB hardware bring-up for boot-arg usb=1.
 + * Register values are this phone's Android contract (USB_PLAN.md section 2).
@@ -9525,7 +9525,11 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +	}
 +	if ((flags & TH_SYN) != 0u) {
 +		if (su_mux_tcp != 0) {
-+			return;
++			if (sport == su_mux_sport && dport == su_mux_dport) {
++				return;
++			}
++			printf("SONGYUAN DWC3: MUX_NEW sport=%u\n", sport);
++			su_mux_close();
 +		}
 +		su_mux_sport = sport;
 +		su_mux_dport = dport;
