@@ -64,6 +64,28 @@ diff --git a/osfmk/ipc/ipc_mqueue.c b/osfmk/ipc/ipc_mqueue.c
  
  	/*
  	 * Looks like we'll have to block.  The waitq we will
+@@ -1079,7 +1088,21 @@ ipc_mqueue_receive_on_thread_and_unlock(
+ 	/* Its callers responsibility to call turnstile_complete to get the turnstile back */
+ 
+ 	return wresult;
+ }
+ 
+ 
++extern int songyuan_lockdown_receive_state(thread_t th);
++int
++songyuan_lockdown_receive_state(thread_t th)
++{
++	if (th == THREAD_NULL) {
++		return 0;
++	}
++	if (th->ith_state == MACH_RCV_IN_PROGRESS ||
++	    th->ith_state == MACH_RCV_IN_PROGRESS_TIMED) {
++		return (int)th->ith_state;
++	}
++	return 0;
++}
++
+ /*
 diff --git a/bsd/dev/qcomusb/LICENSE.nabu-usb-cdc b/bsd/dev/qcomusb/LICENSE.nabu-usb-cdc
 new file mode 100644
 index 0000000000000000000000000000000000000000..0000000000000000000000000000000000000000
@@ -6333,7 +6355,7 @@ new file mode 100644
 index 0000000000000000000000000000000000000000..0000000000000000000000000000000000000000
 --- /dev/null
 +++ b/bsd/dev/songyuan_usb_hw.c
-@@ -0,0 +1,4574 @@
+@@ -0,0 +1,4576 @@
 +/*
 + * songyuan USB hardware bring-up for boot-arg usb=1.
 + * Register values are this phone's Android contract (USB_PLAN.md section 2).
@@ -6392,6 +6414,8 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +#include <sys/user.h>
 +#include <kern/thread.h>
 +extern kern_return_t thread_abort(thread_t);
++extern int songyuan_lockdown_receive_state(thread_t);
++static void songyuan_lockdown_kick(void);
 +#include <sys/file.h>
 +#include <sys/file_internal.h>
 +#include <sys/filedesc.h>
@@ -10658,7 +10682,7 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +	proc_lock(p);
 +	uth = TAILQ_FIRST(&p->p_uthlist);
 +	th = uth != NULL ? get_machthread(uth) : THREAD_NULL;
-+	state = th != THREAD_NULL ? (int)th->ith_state : 0;
++	state = songyuan_lockdown_receive_state(th);
 +	proc_unlock(p);
 +	proc_rele(p);
 +	if (th == THREAD_NULL ||
