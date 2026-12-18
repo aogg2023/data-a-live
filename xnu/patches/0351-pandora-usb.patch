@@ -10680,7 +10680,7 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +			return -1;
 +	}
 +	su_usb_read_id();
-+	printf("SONGYUAN DWC3: DEVICE_INIT_BEGIN mux-stream-108\n");
++	printf("SONGYUAN DWC3: DEVICE_INIT_BEGIN mux-stream-109\n");
 +	id = su_rd(su_dwc, 0xc120);
 +	printf("SONGYUAN DWC3: GSNPSID=%08x\n", id);
 +	if (id != 0x33313130u) {
@@ -12094,7 +12094,7 @@ diff --git a/bsd/dev/pandora_cachevol.c b/bsd/dev/pandora_cachevol.c
 diff --git a/bsd/kern/sweet_amfi.c b/bsd/kern/sweet_amfi.c
 --- a/bsd/kern/sweet_amfi.c
 +++ b/bsd/kern/sweet_amfi.c
-@@ -297,6 +297,196 @@
+@@ -297,6 +297,197 @@
   * data (container paths, extension tokens) fail with ENOENT. The first
   * use of each operation number is logged.
   */
@@ -12288,10 +12288,11 @@ diff --git a/bsd/kern/sweet_amfi.c b/bsd/kern/sweet_amfi.c
 +}
 +
 +
++#include "sy_aks_lab.h"
  static uint64_t sweet_sandbox_seen;
  
  static int
-@@ -309,9 +499,13 @@
+@@ -309,9 +500,13 @@
  		printf("SWEET Sandbox: %s op %d\n", name, call);
  	}
  	switch (call) {
@@ -12308,3 +12309,158 @@ diff --git a/bsd/kern/sweet_amfi.c b/bsd/kern/sweet_amfi.c
  	case 0x43:      /* container expected */
  		return ENOENT;
  	default:
+diff --git a/bsd/kern/sy_aks_lab.h b/bsd/kern/sy_aks_lab.h
+new file mode 100644
+--- /dev/null
++++ b/bsd/kern/sy_aks_lab.h
+@@ -0,0 +1,96 @@
++/* Disposable development volume only. No persistent keybag and no host secrets.
++ * Do not enable this profile on an existing /private/var. */
++#include <libkern/crypto/aes.h>
++#include <pexpert/pexpert.h>
++
++static void
++sy_erase(void *p, unsigned n)
++{
++	volatile uint8_t *v = (volatile uint8_t *)p;
++	while (n--) {
++		*v++ = 0;
++	}
++}
++
++/* RFC 3394, n=4. Caller supplies exactly 32 (wrap) or 40 (unwrap) bytes.
++ * No plaintext is returned before authenticating the complete wrapped key. */
++static int
++sy_kw(int wrap, const uint8_t *key, const uint8_t *input, uint8_t *output)
++{
++	union {
++		aes_encrypt_ctx enc;
++		aes_decrypt_ctx dec;
++	} ctx;
++	uint8_t tmp[40], in[16], out[16];
++	int err = wrap ? aes_encrypt_key256(key, &ctx.enc) : aes_decrypt_key256(key, &ctx.dec);
++	if (wrap) {
++		memset(tmp, 0xa6, 8);
++		memcpy(tmp + 8, input, 32);
++	} else {
++		memcpy(tmp, input, 40);
++	}
++	for (unsigned s = 0; s < 24 && !err; ++s) {
++		unsigned t = wrap ? s + 1 : 24 - s;
++		unsigned i = 8 + 8 * ((t - 1) % 4);
++		memcpy(in, tmp, 8);
++		memcpy(in + 8, tmp + i, 8);
++		if (wrap) {
++			err = aes_encrypt(in, out, &ctx.enc);
++		} else {
++			in[7] ^= (uint8_t)t;
++			err = aes_decrypt(in, out, &ctx.dec);
++		}
++		if (!err) {
++			if (wrap) {
++				out[7] ^= (uint8_t)t;
++			}
++			memcpy(tmp, out, 8);
++			memcpy(tmp + i, out + 8, 8);
++		}
++	}
++	if (!wrap) {
++		unsigned diff = 0;
++		for (unsigned i = 0; i < 8; ++i) {
++			diff |= tmp[i] ^ 0xa6u;
++		}
++		err |= (int)diff;
++	}
++	if (!err) {
++		memcpy(output, tmp + (wrap ? 0 : 8), wrap ? 40 : 32);
++	}
++	sy_erase(&ctx, sizeof(ctx));
++	sy_erase(tmp, sizeof(tmp));
++	sy_erase(in, sizeof(in));
++	sy_erase(out, sizeof(out));
++	return err != 0;
++}
++
++static LCK_MTX_DECLARE(sy_aks_lock, &sy_photo_group);
++static uint8_t sy_aks_keys[6][32];
++static int sy_aks_ready;
++int sy_aks_lab_service(int, uint64_t, const void *, void *);
++int
++sy_aks_lab_service(int wrap, uint64_t cls, const void *input, void *output)
++{
++	int lab = 0;
++	if (!PE_parse_boot_argn("sy_aks_lab", &lab, sizeof(lab)) || lab != 1 ||
++	    cls < 6 || cls > 11) {
++		return -1;
++	}
++	proc_t caller = proc_self();
++	if (!caller) {
++		return -1;
++	}
++	int allowed = sy_photo_binary(caller, "com.apple.securityd", "/usr/libexec/securityd");
++	proc_rele(caller);
++	if (!allowed) {
++		return -1;
++	}
++	lck_mtx_lock(&sy_aks_lock);
++	if (!sy_aks_ready) {
++		read_random(sy_aks_keys, sizeof(sy_aks_keys));
++		sy_aks_ready = 1;
++	}
++	lck_mtx_unlock(&sy_aks_lock);
++	return sy_kw(wrap, sy_aks_keys[cls - 6], input, output);
++}
+diff --git a/iokit/Kernel/arm/SweetKeyStore.cpp b/iokit/Kernel/arm/SweetKeyStore.cpp
+--- a/iokit/Kernel/arm/SweetKeyStore.cpp
++++ b/iokit/Kernel/arm/SweetKeyStore.cpp
+@@ -170,6 +170,39 @@
+ 	       (uint32_t)args->structureOutputDescriptor->getLength() : args->structureOutputSize;
+ }
+ 
++extern "C" int sy_aks_lab_service(int, uint64_t, const void *, void *);
++
++static IOReturn
++sy_aks_request(bool wrap, IOExternalMethodArguments *a)
++{
++	uint32_t count = a->scalarOutputCount;
++	uint32_t size = a->structureOutputSize;
++	a->scalarOutputCount = 0;
++	a->structureOutputSize = 0;
++	a->structureOutputDescriptorSize = 0;
++	if (a->scalarInputCount != 2 || !a->scalarInput || a->scalarInput[0] != 0 ||
++	    !a->structureInput || !a->structureOutput ||
++	    a->structureInputDescriptor || a->structureOutputDescriptor ||
++	    a->structureInputSize != (wrap ? 32u : 40u) ||
++	    (wrap ? (count != 1 || !a->scalarOutput) : count != 0)) {
++		return kIOReturnBadArgument;
++	}
++	if (size < (wrap ? 40u : 32u)) {
++		return kIOReturnNoSpace;
++	}
++	uint64_t cls = a->scalarInput[1];
++	int e = sy_aks_lab_service(wrap, cls, a->structureInput, a->structureOutput);
++	if (e) {
++		return e < 0 ? kIOReturnUnsupported : kIOReturnError;
++	}
++	if (wrap) {
++		a->scalarOutput[0] = cls;
++		a->scalarOutputCount = 1;
++	}
++	a->structureOutputSize = wrap ? 40 : 32;
++	return kIOReturnSuccess;
++}
++
+ IOReturn
+ AppleKeyStoreUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments *args,
+     __unused IOExternalMethodDispatch *dispatch, __unused OSObject *target,
+@@ -184,6 +217,10 @@
+ 	uint64_t arg0 = in_scalars > 0 ? args->scalarInput[0] : 0;
+ 
+ 	switch (selector) {
++	case kAKSWrapKey:
++	case kAKSUnwrapKey:
++		ret = sy_aks_request(selector == kAKSWrapKey, args);
++		break;
+ 	case kAKSOpen:
+ 	case kAKSUnloadBag:
+ 	case kAKSSetSystem:
