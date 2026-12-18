@@ -9436,7 +9436,7 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +		return;
 +	}
 +	got = su_mux_ensure_result(buf, (unsigned)got, sizeof(buf));
-+	su_mux_tcp_send((uint8_t)(TH_ACK | TH_PUSH), buf, (unsigned)got);
++	su_mux_tcp_send(TH_ACK, buf, (unsigned)got);
 +	printf("SONGYUAN DWC3: MUX_TO_HOST bytes=%u\n", (unsigned)got);
 +}
 +
