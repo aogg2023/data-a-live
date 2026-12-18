@@ -6355,7 +6355,7 @@ new file mode 100644
 index 0000000000000000000000000000000000000000..0000000000000000000000000000000000000000
 --- /dev/null
 +++ b/bsd/dev/songyuan_usb_hw.c
-@@ -0,0 +1,4687 @@
+@@ -0,0 +1,4698 @@
 +/*
 + * songyuan USB hardware bring-up for boot-arg usb=1.
 + * Register values are this phone's Android contract (USB_PLAN.md section 2).
@@ -9259,10 +9259,20 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +static void
 +su_mux_so_drop(void)
 +{
-+	if (su_mux_so != NULL) {
-+		(void)soclose(su_mux_so);
-+		su_mux_so = NULL;
++	struct socket *so;
++
++	so = su_mux_so;
++	su_mux_so = NULL;
++	if (so == NULL) {
++		return;
 +	}
++	/* Same as su_mux_close: a waiting close on this thread stalls boot. */
++	socket_lock(so, 1);
++	so->so_state |= SS_NBIO;
++	so->so_options |= SO_LINGER;
++	so->so_linger = 0;
++	socket_unlock(so, 1);
++	(void)soclose(so);
 +}
 +
 +static int
@@ -9543,17 +9553,18 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +	if ((flags & TH_SYN) != 0u) {
 +		if (su_mux_tcp != 0 && sport == su_mux_sport &&
 +		    dport == su_mux_dport) {
-+			uint32_t saved = su_mux_our;
-+
-+			su_mux_our = 0;
-+			su_mux_their = seq + 1u;
-+			su_mux_tcp_send((uint8_t)(TH_SYN | TH_ACK), NULL, 0);
-+			if (saved > su_mux_our) {
-+				su_mux_our = saved;
-+			}
++			/* Keep the sequence. A SYN-ACK with seq 0 makes the
++			 * host drop this connection and open another one.
++			 */
 +			return;
 +		}
-+		if (su_mux_tcp != 0) {
++		if (su_mux_tcp != 0 && su_mux_tcp != 2) {
++			/* First connection is not up yet. Closing it here
++			 * stalls the boot on the self-check page.
++			 */
++			return;
++		}
++		if (su_mux_tcp == 2) {
 +			printf("SONGYUAN DWC3: MUX_NEW sport=%u\n", sport);
 +			su_mux_close();
 +		}
