@@ -10680,7 +10680,7 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +			return -1;
 +	}
 +	su_usb_read_id();
-+	printf("SONGYUAN DWC3: DEVICE_INIT_BEGIN mux-stream-107\n");
++	printf("SONGYUAN DWC3: DEVICE_INIT_BEGIN mux-stream-108\n");
 +	id = su_rd(su_dwc, 0xc120);
 +	printf("SONGYUAN DWC3: GSNPSID=%08x\n", id);
 +	if (id != 0x33313130u) {
@@ -12094,7 +12094,7 @@ diff --git a/bsd/dev/pandora_cachevol.c b/bsd/dev/pandora_cachevol.c
 diff --git a/bsd/kern/sweet_amfi.c b/bsd/kern/sweet_amfi.c
 --- a/bsd/kern/sweet_amfi.c
 +++ b/bsd/kern/sweet_amfi.c
-@@ -297,6 +297,194 @@
+@@ -297,6 +297,196 @@
   * data (container paths, extension tokens) fail with ENOENT. The first
   * use of each operation number is logged.
   */
@@ -12138,8 +12138,10 @@ diff --git a/bsd/kern/sweet_amfi.c b/bsd/kern/sweet_amfi.c
 +{
 +	uint64_t a[7];
 +	char cls[80];
++	vm_size_t copied = 0;
 +	if (copyin(arg, a, sizeof(a)) || a[3] || a[5] || a[6] ||
-+	    copyinstr(a[0], cls, sizeof(cls), NULL) ||
++	    copyinstr(a[0], cls, sizeof(cls), &copied) ||
++	    copied != sizeof("com.apple.tcc.kTCCServicePhotos") ||
 +	    strcmp(cls, "com.apple.tcc.kTCCServicePhotos") != 0) {
 +		return ENOENT;
 +	}
@@ -12148,7 +12150,7 @@ diff --git a/bsd/kern/sweet_amfi.c b/bsd/kern/sweet_amfi.c
 +	 * photo service tickets only. Never install a filesystem extension. */
 +	if (a[1] == 0 && a[2]) {
 +		char marker[2];
-+		if (copyinstr(a[2], marker, sizeof(marker), NULL) ||
++		if (copyinstr(a[2], marker, sizeof(marker), &copied) || copied != sizeof(marker) ||
 +		    marker[0] != '/' || marker[1]) {
 +			return ENOENT;
 +		}
@@ -12289,7 +12291,7 @@ diff --git a/bsd/kern/sweet_amfi.c b/bsd/kern/sweet_amfi.c
  static uint64_t sweet_sandbox_seen;
  
  static int
-@@ -309,9 +497,13 @@
+@@ -309,9 +499,13 @@
  		printf("SWEET Sandbox: %s op %d\n", name, call);
  	}
  	switch (call) {
