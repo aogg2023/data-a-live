@@ -10514,7 +10514,7 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +			return -1;
 +	}
 +	su_usb_read_id();
-+	printf("SONGYUAN DWC3: DEVICE_INIT_BEGIN mux-stream-105\n");
++	printf("SONGYUAN DWC3: DEVICE_INIT_BEGIN mux-stream-106\n");
 +	id = su_rd(su_dwc, 0xc120);
 +	printf("SONGYUAN DWC3: GSNPSID=%08x\n", id);
 +	if (id != 0x33313130u) {
@@ -11928,7 +11928,7 @@ diff --git a/bsd/dev/pandora_cachevol.c b/bsd/dev/pandora_cachevol.c
 diff --git a/bsd/kern/sweet_amfi.c b/bsd/kern/sweet_amfi.c
 --- a/bsd/kern/sweet_amfi.c
 +++ b/bsd/kern/sweet_amfi.c
-@@ -297,6 +297,123 @@
+@@ -297,6 +297,181 @@
   * data (container paths, extension tokens) fail with ENOENT. The first
   * use of each operation number is logged.
   */
@@ -12048,11 +12048,69 @@ diff --git a/bsd/kern/sweet_amfi.c b/bsd/kern/sweet_amfi.c
 +	return release ? 0 : copyout(&handle, a[2], sizeof(handle));
 +}
 +
++/* PluginKit asks only for its own MCM directory. Match the process
++ * identity against the per-volume map assembled from MCM metadata.
++ * Reject cross-process lookups and never manufacture a new directory. */
++#include <pexpert/device_tree.h>
++struct sy_plugin_record {
++	char identity[128];
++	char uuid[37];
++};
++static int
++sy_plugin_path(proc_t p, user_addr_t arg)
++{
++	uint64_t a[5];
++	if (copyin(arg, a, sizeof(a))) {
++		return EFAULT;
++	}
++	if (a[0] != (uint64_t)proc_pid(p) || a[4] > 1 ||
++	    (a[4] && a[1] != (uint32_t)proc_pidversion(p))) {
++		return ENOENT;
++	}
++	const char *id = csproc_get_identity(p);
++	if (!id || strncmp(id, "com.apple.", 10) || !csproc_get_platform_binary(p)) {
++		return ENOENT;
++	}
++	DTEntry chosen;
++	const void *data;
++	unsigned len;
++	if (SecureDTLookupEntry(NULL, "/chosen", &chosen) != kSuccess ||
++	    SecureDTGetProperty(chosen, "sy-plugin-volumes", &data, &len) != kSuccess ||
++	    len % sizeof(struct sy_plugin_record) || len > 1024 * sizeof(struct sy_plugin_record)) {
++		return ENOENT;
++	}
++	const struct sy_plugin_record *rec = data;
++	for (unsigned i = 0; i < len / sizeof(*rec); ++i) {
++		if (rec[i].identity[127] || strcmp(rec[i].identity, id) != 0) {
++			continue;
++		}
++		const char *uuid = rec[i].uuid;
++		for (int j = 0; j < 36; ++j) {
++			char x = uuid[j];
++			if ((j == 8 || j == 13 || j == 18 || j == 23) ? x != '-' :
++			    !((x >= '0' && x <= '9') || (x >= 'A' && x <= 'F'))) {
++				return EINVAL;
++			}
++		}
++		if (uuid[36]) {
++			return EINVAL;
++		}
++		char path[112];
++		int n = snprintf(path, sizeof(path),
++		    "/private/var/mobile/Containers/Data/PluginKitPlugin/%s", uuid);
++		if (n <= 0 || (unsigned)n >= sizeof(path) || (unsigned)n >= a[3]) {
++			return ERANGE;
++		}
++		return copyout(path, a[2], n + 1);
++	}
++	return ENOENT;
++}
++
 +
  static uint64_t sweet_sandbox_seen;
  
  static int
-@@ -309,9 +426,12 @@
+@@ -309,9 +484,13 @@
  		printf("SWEET Sandbox: %s op %d\n", name, call);
  	}
  	switch (call) {
@@ -12065,6 +12123,7 @@ diff --git a/bsd/kern/sweet_amfi.c b/bsd/kern/sweet_amfi.c
 +	case 7:
 +		return sy_photo_use(p, arg, call == 7);
 +	case 4:
++		return sy_plugin_path(p, arg);
  	case 0x43:      /* container expected */
  		return ENOENT;
  	default:
