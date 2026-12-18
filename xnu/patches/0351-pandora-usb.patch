@@ -6355,7 +6355,7 @@ new file mode 100644
 index 0000000000000000000000000000000000000000..0000000000000000000000000000000000000000
 --- /dev/null
 +++ b/bsd/dev/songyuan_usb_hw.c
-@@ -0,0 +1,4610 @@
+@@ -0,0 +1,4647 @@
 +/*
 + * songyuan USB hardware bring-up for boot-arg usb=1.
 + * Register values are this phone's Android contract (USB_PLAN.md section 2).
@@ -9113,27 +9113,68 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +static void su_mux_hex(const char *tag, const uint8_t *p, unsigned n);
 +static int su_mux_reply_dumped;
 +
-+/* Internet checksum. Addresses are 0, as this mux header has no IP header.
-+ * Control segments stay at checksum 0: the host already accepts those.
-+ * Only a segment that carries bytes gets a sum, which is the first packet
-+ * the host has not answered.
-+ */
-+static uint16_t
-+su_tcp_sum(const uint8_t *tcp, unsigned n)
++static int
++su_find_bytes(const uint8_t *b, unsigned n, const char *s)
 +{
-+	uint32_t sum = 6u + n;
++	unsigned m = 0;
 +	unsigned i;
++	unsigned j;
 +
-+	for (i = 0; i + 1u < n; i += 2u) {
-+		sum += ((uint32_t)tcp[i] << 8) | tcp[i + 1u];
++	while (s[m] != 0) {
++		m++;
 +	}
-+	if (i < n) {
-+		sum += (uint32_t)tcp[i] << 8;
++	if (m == 0u || m > n) {
++		return -1;
 +	}
-+	while ((sum >> 16) != 0u) {
-+		sum = (sum & 0xffffu) + (sum >> 16);
++	for (i = 0; i + m <= n; i++) {
++		for (j = 0; j < m && b[i + j] == (uint8_t)s[j]; j++) {
++		}
++		if (j == m) {
++			return (int)i;
++		}
 +	}
-+	return (uint16_t)~sum;
++	return -1;
++}
++
++/* lockdownd's QueryType reply has Request and Type, and no Result.
++ * The host stops when Result is absent. Insert Success and fix the
++ * 4-byte plist length in front of the XML.
++ */
++static unsigned
++su_mux_ensure_result(uint8_t *b, unsigned n, unsigned cap)
++{
++	static const char add[] = "\t<key>Result</key>\n\t<string>Success</string>\n";
++	unsigned addn = (unsigned)sizeof(add) - 1u;
++	int qt;
++	int rs;
++	int end;
++	unsigned i;
++	uint32_t len;
++
++	if (n < 8u || n + addn > cap) {
++		return n;
++	}
++	qt = su_find_bytes(b, n, "<string>QueryType</string>");
++	rs = su_find_bytes(b, n, "<key>Result</key>");
++	end = su_find_bytes(b, n, "</dict>");
++	if (qt < 0 || rs >= 0 || end < 0) {
++		return n;
++	}
++	len = su_be32(b);
++	if (len + 4u != n) {
++		return n;
++	}
++	for (i = n; i > (unsigned)end; ) {
++		i--;
++		b[i + addn] = b[i];
++	}
++	for (i = 0; i < addn; i++) {
++		b[(unsigned)end + i] = (uint8_t)add[i];
++	}
++	n += addn;
++	su_wbe32(b, len + addn);
++	printf("SONGYUAN DWC3: MUX_RESULT added %u now=%u\n", addn, n);
++	return n;
 +}
 +
 +static void
@@ -9161,11 +9202,6 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +		if (su_mux_reply_dumped == 0) {
 +			su_mux_reply_dumped = 1;
 +			su_mux_hex("MUX_REPLY", data, n);
-+		}
-+		{
-+			uint16_t sum = su_tcp_sum(body, 20u + n);
-+
-+			su_wbe16(body + 16, sum != 0u ? sum : 0xffffu);
 +		}
 +	}
 +	su_mux_emit(6u, body, 20u + n);
@@ -9399,6 +9435,7 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +		}
 +		return;
 +	}
++	got = su_mux_ensure_result(buf, (unsigned)got, sizeof(buf));
 +	su_mux_tcp_send((uint8_t)(TH_ACK | TH_PUSH), buf, (unsigned)got);
 +	printf("SONGYUAN DWC3: MUX_TO_HOST bytes=%u\n", (unsigned)got);
 +}
