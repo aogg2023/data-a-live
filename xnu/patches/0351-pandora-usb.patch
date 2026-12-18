@@ -1,91 +1,94 @@
 diff --git a/bsd/kern/uipc_syscalls.c b/bsd/kern/uipc_syscalls.c
 --- a/bsd/kern/uipc_syscalls.c
 +++ b/bsd/kern/uipc_syscalls.c
-@@ -321,6 +321,7 @@ getsockaddr:EFAULT		Bad address
-  *	sobindlock:???
-  */
- /* ARGSUSED */
-+extern int songyuan_lockdown_take_fd(struct sockaddr *sa, int fd, socket_ref_t so);
- int
- bind(__unused proc_t p, struct bind_args *uap, __unused int32_ref_t retval)
- {
-@@ -365,5 +366,9 @@ bind(__unused proc_t p, struct bind_args *uap, __unused int32_ref_t retval)
+@@ -365,6 +365,13 @@
+ #else
  	error = sobindlock(so, sa, 1);          /* will lock socket */
  #endif /* MAC_SOCKET_SUBSET */
-+	if ((error == 0 || error == EADDRINUSE) &&
-+	    songyuan_lockdown_take_fd(sa, uap->s, so) == 0) {
-+		error = 0;
++#if defined(PANDORA)
++	if (sa && sa->sa_family == AF_INET && sa->sa_len >= sizeof(struct sockaddr_in) &&
++	    ((struct sockaddr_in *)sa)->sin_port == htons(62078) && so->so_type == SOCK_STREAM) {
++		extern void songyuan_ld_event(unsigned, const char *, long long, int);
++		songyuan_ld_event(0, "bind", 0, error);
 +	}
++#endif
  	if (want_free) {
  		free_sockaddr(sa);
  	}
-@@ -2524,14 +2524,18 @@
- /* ARGSUSED */
-+extern int songyuan_lockdown_adopt(int fd);
- int
- setsockopt(proc_ref_t p, setsockopt_args_ref_t uap,
-     __unused int32_ref_t retval)
- {
- 	socket_ref_t so;
- 	struct sockopt sopt;
- 	int error;
+@@ -410,6 +417,12 @@
+ 		error = EBADF;
+ 	}
  
- 	AUDIT_ARG(fd, uap->s);
- 	if (uap->val == 0 && uap->valsize != 0) {
- 		return EFAULT;
- 	}
-+	if (uap->level == 0xffff && uap->name == 0x1102) {
-+		(void)songyuan_lockdown_adopt(uap->s);
++#if defined(PANDORA)
++	if (!error && so) {
++		extern void songyuan_service_listen(int, socket_ref_t);
++		songyuan_service_listen(uap->s, so);
 +	}
- 	/* No bounds checking on size (it's unsigned) */
-diff --git a/osfmk/ipc/ipc_mqueue.c b/osfmk/ipc/ipc_mqueue.c
---- a/osfmk/ipc/ipc_mqueue.c
-+++ b/osfmk/ipc/ipc_mqueue.c
-@@ -959,13 +959,22 @@ ipc_mqueue_receive_on_thread_and_unlock(
- 	if (!waitq_is_valid(waitq)) {
- 		/* someone raced us to destroy this mqueue/port! */
- 		io_unlock(object);
- 		/*
- 		 * ipc_mqueue_receive_results updates the thread's ith_state
- 		 * TODO: differentiate between rights being moved and
- 		 * rights/ports being destroyed (21885327)
- 		 */
- 		return THREAD_RESTART;
++#endif
+ 	file_drop(uap->s);
+ 	return error;
+ }
+@@ -636,6 +649,16 @@
  	}
+ 
+ 	(void) soacceptlock(so, &sa, 0);
++#if defined(PANDORA)
++	extern unsigned songyuan_ld_peer(struct socket *);
++	extern void songyuan_ld_event(unsigned, const char *, long long, int);
++	unsigned sy_peer = dosocklock ? songyuan_ld_peer(so) : 0;
++	extern uint32_t songyuan_service_tuple(struct socket *, struct socket *);
++	extern void songyuan_service_accepted(uint32_t, uint64_t, uint64_t, int);
++	uint32_t sy_pair = dosocklock && !sy_peer ? songyuan_service_tuple(head, so) : 0;
++	uint64_t sy_parent = sy_pair ? head->so_gencnt : 0;
++	uint64_t sy_child = sy_pair ? so->so_gencnt : 0;
++#endif
+ 	socket_unlock(head, 1);
+ 	if (sa == NULL) {
+ 		namelen = 0;
+@@ -670,6 +693,9 @@
+ 	 * disallow further operations on it.
+ 	 */
+ 	if (so->so_flags & SOF_DEFUNCT) {
++#if defined(PANDORA)
++		sy_pair = 0;
++#endif
+ 		sodefunct(current_proc(), so,
+ 		    SHUTDOWN_SOCKET_LEVEL_DISCONNECT_INTERNAL);
+ 	}
+@@ -682,6 +708,13 @@
+ 	procfdtbl_releasefd(p, newfd, NULL);
+ 	fp_drop(p, newfd, fp, 1);
+ 	proc_fdunlock(p);
++#if defined(PANDORA)
++	if (sy_peer) {
++		songyuan_ld_event(sy_peer, "accept", 0, error);
++	} else if (!error && sy_pair) {
++		songyuan_service_accepted(sy_pair, sy_parent, sy_child, newfd);
++	}
++#endif
+ 
+ out:
+ 	if (error == 0 && ENTR_SHOULDTRACE) {
+@@ -2675,7 +2708,19 @@
+ 			error = 0;
+ 		}
+ 	}
++#if defined(PANDORA)
 +	{
-+		extern int songyuan_lockdown_checkin_fail(void);
-+		if (!((option64 & MACH_RCV_TIMEOUT) && rcv_timeout == 0) &&
-+		    songyuan_lockdown_checkin_fail()) {
-+			io_unlock(object);
-+			thread->ith_state = MACH_RCV_INVALID_NAME;
-+			return THREAD_NOT_WAITING;
++		extern int songyuan_ld_listener(struct socket *);
++		extern void songyuan_ld_event(unsigned, const char *, long long, int);
++		int sy_listener = !error && songyuan_ld_listener(so);
++#endif
+ 	socket_unlock(so, 1);
++#if defined(PANDORA)
++		if (sy_listener) {
++			songyuan_ld_event(0, "name", 0, 0);
 +		}
 +	}
- 
- 	/*
- 	 * Looks like we'll have to block.  The waitq we will
-@@ -1079,7 +1088,21 @@ ipc_mqueue_receive_on_thread_and_unlock(
- 	/* Its callers responsibility to call turnstile_complete to get the turnstile back */
- 
- 	return wresult;
- }
- 
- 
-+extern int songyuan_lockdown_receive_state(thread_t th);
-+int
-+songyuan_lockdown_receive_state(thread_t th)
-+{
-+	if (th == THREAD_NULL) {
-+		return 0;
-+	}
-+	if (th->ith_state == MACH_RCV_IN_PROGRESS ||
-+	    th->ith_state == MACH_RCV_IN_PROGRESS_TIMED) {
-+		return (int)th->ith_state;
-+	}
-+	return 0;
-+}
-+
- /*
++#endif
+ 	if (error) {
+ 		goto bad;
+ 	}
 diff --git a/bsd/dev/qcomusb/LICENSE.nabu-usb-cdc b/bsd/dev/qcomusb/LICENSE.nabu-usb-cdc
 new file mode 100644
 index 0000000000000000000000000000000000000000..0000000000000000000000000000000000000000
@@ -6352,10 +6355,9 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +#endif /* PANDORA */
 diff --git a/bsd/dev/songyuan_usb_hw.c b/bsd/dev/songyuan_usb_hw.c
 new file mode 100644
-index 0000000000000000000000000000000000000000..0000000000000000000000000000000000000000
 --- /dev/null
 +++ b/bsd/dev/songyuan_usb_hw.c
-@@ -0,0 +1,4730 @@
+@@ -0,0 +1,7327 @@
 +/*
 + * songyuan USB hardware bring-up for boot-arg usb=1.
 + * Register values are this phone's Android contract (USB_PLAN.md section 2).
@@ -6375,33 +6377,18 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +	return 0;
 +}
 +
-+struct sockaddr;
 +struct socket;
-+int
-+songyuan_lockdown_take_fd(struct sockaddr *sa, int fd, struct socket *mine)
-+{
-+	(void)sa;
-+	(void)fd;
-+	(void)mine;
-+	return 48;
-+}
-+
-+int
-+songyuan_lockdown_adopt(int fd)
++void songyuan_service_listen(int fd, struct socket *so);
++void songyuan_service_listen(int fd, struct socket *so)
 +{
 +	(void)fd;
-+	return 0;
-+}
-+
-+int
-+songyuan_lockdown_checkin_fail(void)
-+{
-+	return 0;
++	(void)so;
 +}
 +#else
 +#include <sys/param.h>
 +#include <sys/systm.h>
 +#include <sys/errno.h>
++#include <sys/fcntl.h>
 +#include <sys/vnode.h>
 +#include <sys/uio_internal.h>
 +#include <sys/socket.h>
@@ -6414,15 +6401,14 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +#include <sys/user.h>
 +#include <kern/thread.h>
 +#include <kern/sched_prim.h>
-+extern kern_return_t thread_abort(thread_t);
-+extern int songyuan_lockdown_receive_state(thread_t);
-+static void songyuan_lockdown_kick(void);
 +#include <sys/file.h>
 +#include <sys/file_internal.h>
 +#include <sys/filedesc.h>
 +#include <sys/domain.h>
 +#include <sys/protosw.h>
 +#include <kern/clock.h>
++#include <kern/locks.h>
++#include <kern/kalloc.h>
 +#include <pexpert/pexpert.h>
 +#include <vm/vm_kern.h>
 +#include <vm/pmap.h>
@@ -6434,6 +6420,12 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +extern void ml_io_unmap(vm_offset_t, vm_size_t);
 +extern ppnum_t pmap_find_phys(pmap_t, addr64_t);
 +extern bool pandora_log_sync(void);
++extern int songyuan_usb_hostio_publish(void);
++extern void songyuan_usb_hostio_set_active(int active);
++extern int pandora_mkdir(const char *path, int mode);
++extern uint32_t sweet_log_copy(uint64_t *pos, char *out, uint32_t max);
++extern kern_return_t kernel_thread_start(thread_continue_t, void *, thread_t *);
++extern void thread_deallocate(thread_t);
 +
 +#define SU_GCC_PA	0x00100000u
 +#define SU_GCC_SIZE	0x00052000u
@@ -6558,6 +6550,45 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +static uint32_t su_ev_off;
 +static uint32_t su_ev_last;
 +static unsigned su_drain_took;
++static unsigned su_bulk_recent;
++static unsigned su_out_rejects;
++static unsigned su_trace_count[7];
++
++/* Only the device worker updates these counters. Bound normal traffic
++ * logging while retaining the first packets and all exceptional states. */
++static int
++su_trace_packet(unsigned *counter)
++{
++	unsigned seq = (*counter)++;
++	return seq < 128u || (seq & 16383u) == 0;
++}
++
++static unsigned
++su_bulk_interval_us(unsigned *recent, unsigned events)
++{
++	if (*recent) {
++		--*recent;
++		return events ? 125u : 500u;
++	}
++	return events ? 2000u : 10000u;
++}
++
++/* -4 means that the command completed with a rejection. A timeout (-3)
++ * has unknown DMA ownership and must not be resubmitted here. */
++static int
++su_out_retry(int rc, unsigned *rejects)
++{
++	if (rc == 0) {
++		*rejects = 0;
++		return 0;
++	}
++	if (rc != -4 || *rejects >= 3u) {
++		return 0;
++	}
++	++*rejects;
++	return 1;
++}
++
 +static unsigned su_evt_n;
 +static unsigned su_setup_seen;
 +static unsigned su_ep0_active;
@@ -6583,6 +6614,11 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +static unsigned su_feature_bm;
 +static unsigned su_feature_index;
 +static unsigned su_eps_live;
++static unsigned su_ss;
++static unsigned su_ep0_mps = 64;
++static vm_offset_t su_ssbuf;
++static uint64_t su_ssbuf_pa;
++static vm_offset_t su_ssbuf_uc;
 +static const uint8_t *su_in_src;
 +static unsigned su_in_total;
 +static unsigned su_host_len;
@@ -7768,12 +7804,1082 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +	    (ttbr & 0x0000ffffffffffffull) == su_pa(su_pt)));
 +}
 +
++/* A-batch mitee/Gunyah probes. Print only. Called before USB PHY maps. */
++/* A-batch RM query. Prints label 261. Called before USB PHY maps. */
++/* A-batch RX recv. Prints TX send and RX recv registers. */
++/* A-batch info area. Prints 806a and RM type 3 caps. */
++/* A-batch info area. Byte-reads RM type 3 caps. */
++/* A-batch info area. Volatile byte-reads RM type 3 caps. */
++/* A-batch info area. Polls RM RX after a successful send. */
++/* A-batch info area. Prints RM RX, info records, and GICD enable bits. */
++/* A-batch info area. Prints poll-after GICD pending, type2 bytes, identify. */
++/* A-batch info area. Prints rc 0 recv even when ready is 0. */
++/* A-batch info area. LOOKUP oemvm then GET_HYP that vmid. */
++/* A-batch info area. LOOKUP qcom,oemvm URI GUID then GET_HYP 49. */
++/* A-batch info area. LOOKUP qcom,oemvm URI GUID then GET_HYP/GET_ID 49. */
++#define SY_RM_MSG       0xf0u
++#define SY_RM_FRAG      0xe8u
++#define SY_RM_REPLY_MAX 4096u
++#define SY_RM_API       0x21u
++#define SY_RM_GET_HYP   0x56000020u
++#define SY_RM_GET_VMID  0x56000024u
++#define SY_RM_GET_ID    0x56000010u
++#define SY_RM_LOOKUP_URI  0x56000011u
++#define SY_RM_LOOKUP_GUID 0x56000012u
++#define SY_RM_LOOKUP_NAME 0x56000013u
++#define SY_RM_LABEL_261 261u
++#define SY_INFO_MAP_MAX 0x20000u
++#define SY_GICD_PA      0x17000000ull
++#define SY_GICD_SIZE    0x10000u
++#define SY_GICD_ISENABLER31 0x17cu
++#define SY_GICD_ISPENDR31   0x27cu
++
++static uint8_t sy_rm_tx[SY_RM_MSG] __attribute__((aligned(8)));
++static uint8_t sy_rm_rx[SY_RM_MSG] __attribute__((aligned(8)));
++static uint8_t sy_rm_reply[SY_RM_REPLY_MAX] __attribute__((aligned(8)));
++
++static void
++sy_hvc(uint64_t *x0, uint64_t *x1, uint64_t *x2, uint64_t *x3, uint64_t x4)
++{
++	register uint64_t r0 __asm("x0") = *x0;
++	register uint64_t r1 __asm("x1") = *x1;
++	register uint64_t r2 __asm("x2") = *x2;
++	register uint64_t r3 __asm("x3") = *x3;
++	register uint64_t r4 __asm("x4") = x4;
++	register uint64_t r5 __asm("x5") = 0;
++	register uint64_t r6 __asm("x6") = 0;
++	register uint64_t r7 __asm("x7") = 0;
++	__asm__ volatile(
++		"hvc #0"
++		: "+r"(r0), "+r"(r1), "+r"(r2), "+r"(r3),
++		  "+r"(r4), "+r"(r5), "+r"(r6), "+r"(r7)
++		:
++		: "memory");
++	*x0 = r0;
++	*x1 = r1;
++	*x2 = r2;
++	*x3 = r3;
++}
++
++static uint8_t
++sy_ld8(const volatile uint8_t *p)
++{
++	return *p;
++}
++
++static uint32_t
++sy_ld32(const volatile uint32_t *p)
++{
++	return *p;
++}
++
++static void
++sy_copy_bytes(uint8_t *dst, const volatile uint8_t *src, unsigned n)
++{
++	unsigned i;
++	for (i = 0; i < n; i++) {
++		dst[i] = sy_ld8(src + i);
++	}
++}
++
++static void
++sy_print_bytes(const char *tag, const uint8_t *p, unsigned n)
++{
++	char line[3 * 64 + 1];
++	unsigned i;
++	unsigned o = 0;
++	for (i = 0; i < n && o + 3 < sizeof(line); i++) {
++		static const char hex[] = "0123456789abcdef";
++		line[o++] = hex[p[i] >> 4];
++		line[o++] = hex[p[i] & 0xf];
++		line[o++] = (i + 1u == n) ? '\0' : ' ';
++	}
++	if (n == 0) {
++		line[0] = '\0';
++	}
++	printf("%s %s\n", tag, line);
++}
++
++static int
++sy_parse_hex64(const char *s, uint64_t *out)
++{
++	uint64_t v = 0;
++	unsigned i;
++	if (s == NULL || s[0] == '\0') {
++		return 0;
++	}
++	for (i = 0; i < 16; i++) {
++		char c = s[i];
++		unsigned d;
++		if (c >= '0' && c <= '9') {
++			d = (unsigned)(c - '0');
++		} else if (c >= 'a' && c <= 'f') {
++			d = (unsigned)(c - 'a' + 10);
++		} else if (c >= 'A' && c <= 'F') {
++			d = (unsigned)(c - 'A' + 10);
++		} else {
++			return 0;
++		}
++		v = (v << 4) | d;
++	}
++	if (s[16] != '\0') {
++		return 0;
++	}
++	*out = v;
++	return 1;
++}
++
++static uint16_t
++sy_le16(const uint8_t *p)
++{
++	return (uint16_t)p[0] | ((uint16_t)p[1] << 8);
++}
++
++static uint16_t
++sy_le16_vol(const volatile uint8_t *p)
++{
++	return (uint16_t)sy_ld8(p) | ((uint16_t)sy_ld8(p + 1) << 8);
++}
++
++static uint32_t
++sy_le32(const uint8_t *p)
++{
++	return (uint32_t)p[0] | ((uint32_t)p[1] << 8) |
++	    ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
++}
++
++static uint32_t
++sy_le32_vol(const volatile uint8_t *p)
++{
++	return (uint32_t)sy_ld8(p) | ((uint32_t)sy_ld8(p + 1) << 8) |
++	    ((uint32_t)sy_ld8(p + 2) << 16) | ((uint32_t)sy_ld8(p + 3) << 24);
++}
++
++static uint64_t
++sy_le64(const uint8_t *p)
++{
++	return (uint64_t)sy_le32(p) | ((uint64_t)sy_le32(p + 4) << 32);
++}
++
++static void
++sy_put_le16(uint8_t *p, uint16_t v)
++{
++	p[0] = (uint8_t)v;
++	p[1] = (uint8_t)(v >> 8);
++}
++
++static void
++sy_put_le32(uint8_t *p, uint32_t v)
++{
++	p[0] = (uint8_t)v;
++	p[1] = (uint8_t)(v >> 8);
++	p[2] = (uint8_t)(v >> 16);
++	p[3] = (uint8_t)(v >> 24);
++}
++
++static void
++sy_msgq_send_raw(uint64_t cap, uint64_t size, void *buf, uint64_t flags,
++    uint64_t *a0, uint64_t *a1, uint64_t *a2, uint64_t *a3)
++{
++	unsigned i;
++	*a0 = 0xc600801bull;
++	*a1 = cap;
++	*a2 = size;
++	*a3 = (uint64_t)(uintptr_t)buf;
++	for (i = 0; i < 100; i++) {
++		*a0 = 0xc600801bull;
++		*a1 = cap;
++		*a2 = size;
++		*a3 = (uint64_t)(uintptr_t)buf;
++		sy_hvc(a0, a1, a2, a3, flags);
++		if (*a0 != 0x3dull) {
++			break;
++		}
++		delay(1);
++	}
++}
++
++static void
++sy_msgq_recv_raw(uint64_t cap, void *buf, uint64_t size,
++    uint64_t *a0, uint64_t *a1, uint64_t *a2, uint64_t *a3)
++{
++	*a0 = 0xc600801cull;
++	*a1 = cap;
++	*a2 = (uint64_t)(uintptr_t)buf;
++	*a3 = size;
++	sy_hvc(a0, a1, a2, a3, 0);
++}
++
++static int
++sy_rm_recv_reply(uint64_t rx, uint16_t seq, uint32_t msg_id,
++    uint32_t *err_code, unsigned *reply_len, uint64_t *recv_rc,
++    int have_first, uint64_t first_rc, uint64_t first_size, uint64_t first_ready)
++{
++	unsigned i;
++	unsigned got = 0;
++	unsigned extra = 0;
++	unsigned seen = 0;
++	unsigned hits = 0;
++	unsigned printed = 0;
++	uint64_t a0, a1, a2, a3;
++	uint64_t rsz = 0;
++
++	*err_code = 0xffffffffu;
++	*reply_len = 0;
++	*recv_rc = first_rc;
++	for (i = 0; i < 5000; i++) {
++		unsigned t;
++		unsigned frag;
++		unsigned hdr;
++		unsigned body;
++		if (have_first && i == 0) {
++			a0 = first_rc;
++			a2 = first_ready;
++			rsz = first_size;
++		} else {
++			sy_msgq_recv_raw(rx, sy_rm_rx, SY_RM_MSG, &a0, &a1, &a2, &a3);
++			rsz = a1;
++			*recv_rc = a0;
++		}
++		if (a0 == 0) {
++			hits++;
++			if (printed < 4u) {
++				printf("PROBE_M: rx n %u rc %llx size %llx ready %llx\n",
++				    i, (unsigned long long)a0,
++				    (unsigned long long)rsz,
++				    (unsigned long long)a2);
++				if (rsz != 0) {
++					sy_print_bytes("PROBE_M: rx16", sy_rm_rx,
++					    rsz < 16u ? (unsigned)rsz : 16u);
++				}
++				printed++;
++			}
++		} else if (a0 != 0x3cull && a0 != 32ull) {
++			hits++;
++			if (printed < 4u) {
++				printf("PROBE_G: rx n %u rc %llx size %llx ready %llx\n",
++				    i, (unsigned long long)a0,
++				    (unsigned long long)rsz,
++				    (unsigned long long)a2);
++				printed++;
++			}
++		}
++		if (a0 == 32 || a0 == 0x3cull || (a0 == 0 && rsz == 0)) {
++			delay(1000);
++			continue;
++		}
++		if (a0 != 0) {
++			delay(1000);
++			continue;
++		}
++		if (rsz < 8 || sy_rm_rx[0] != SY_RM_API) {
++			continue;
++		}
++		t = sy_rm_rx[1] & 3u;
++		frag = sy_rm_rx[1] >> 2;
++		if (t == 3) {
++			continue;
++		}
++		if (t == 2) {
++			if (sy_le16(sy_rm_rx + 2) != seq || sy_le32(sy_rm_rx + 4) != msg_id) {
++				continue;
++			}
++			if (rsz < 12) {
++				printf("PROBE_G: hits %u printed %u\n", hits, printed);
++				return -3;
++			}
++			*err_code = sy_le32(sy_rm_rx + 8);
++			hdr = 12;
++			extra = frag;
++			seen = 0;
++			got = 0;
++		} else if (t == 0 && extra != 0) {
++			if (sy_le16(sy_rm_rx + 2) != seq || sy_le32(sy_rm_rx + 4) != msg_id) {
++				continue;
++			}
++			hdr = 8;
++			seen++;
++		} else {
++			continue;
++		}
++		body = (unsigned)rsz - hdr;
++		if (got + body > SY_RM_REPLY_MAX) {
++			printf("PROBE_G: hits %u printed %u\n", hits, printed);
++			return -4;
++		}
++		bcopy(sy_rm_rx + hdr, sy_rm_reply + got, body);
++		got += body;
++		if (t == 2 && extra == 0) {
++			*reply_len = got;
++			printf("PROBE_G: hits %u printed %u\n", hits, printed);
++			return 0;
++		}
++		if (t == 0 && seen == extra) {
++			*reply_len = got;
++			printf("PROBE_G: hits %u printed %u\n", hits, printed);
++			return 0;
++		}
++	}
++	printf("PROBE_G: hits %u printed %u\n", hits, printed);
++	return -5;
++}
++
++static int
++sy_rm_call(uint64_t tx, uint64_t rx, uint16_t seq, uint32_t msg_id,
++    const uint8_t *req, unsigned req_len, uint32_t *err_code,
++    unsigned *reply_len, uint64_t *send_rc, uint64_t *recv_rc)
++{
++	uint64_t a0, a1, a2, a3;
++
++	*err_code = 0xffffffffu;
++	*reply_len = 0;
++	*send_rc = 0xffffffffull;
++	*recv_rc = 0xffffffffull;
++	if (req_len > SY_RM_FRAG) {
++		return -1;
++	}
++	bzero(sy_rm_tx, sizeof(sy_rm_tx));
++	sy_rm_tx[0] = SY_RM_API;
++	sy_rm_tx[1] = 1;
++	sy_put_le16(sy_rm_tx + 2, seq);
++	sy_put_le32(sy_rm_tx + 4, msg_id);
++	if (req_len) {
++		bcopy(req, sy_rm_tx + 8, req_len);
++	}
++	sy_msgq_send_raw(tx, 8u + req_len, sy_rm_tx, 1, &a0, &a1, &a2, &a3);
++	*send_rc = a0;
++	if (a0 != 0) {
++		return -2;
++	}
++	return sy_rm_recv_reply(rx, seq, msg_id, err_code, reply_len, recv_rc,
++	    0, 0, 0, 0);
++}
++
++static void
++sy_scan_hyp(unsigned reply_len, uint32_t *n, unsigned *found,
++    unsigned *type261, unsigned *partner261, uint64_t *cap261)
++{
++	unsigned i;
++
++	*n = 0;
++	*found = 0;
++	*type261 = 0;
++	*partner261 = 0;
++	*cap261 = 0;
++	if (reply_len < 4) {
++		return;
++	}
++	*n = sy_le32(sy_rm_reply);
++	if (4u + (*n) * 44u > reply_len) {
++		return;
++	}
++	for (i = 0; i < *n; i++) {
++		const uint8_t *e = sy_rm_reply + 4u + i * 44u;
++		if (sy_le32(e + 8) == SY_RM_LABEL_261) {
++			*found = 1;
++			*type261 = e[0];
++			*partner261 = sy_le16(e + 2);
++			*cap261 = sy_le64(e + 12);
++			return;
++		}
++	}
++}
++
++static void
++sy_parse_get_id(unsigned reply_len, uint32_t *n, char *name, unsigned name_max,
++    unsigned *name_len)
++{
++	unsigned i;
++	unsigned off;
++
++	*n = 0;
++	*name_len = 0;
++	if (name_max) {
++		name[0] = '\0';
++	}
++	if (reply_len < 4) {
++		return;
++	}
++	*n = sy_le32(sy_rm_reply);
++	off = 4;
++	for (i = 0; i < *n; i++) {
++		unsigned slen;
++		unsigned rec;
++		unsigned copy;
++		unsigned j;
++		if (off + 4u > reply_len) {
++			return;
++		}
++		slen = sy_le16(sy_rm_reply + off + 2);
++		if (slen == 0) {
++			return;
++		}
++		rec = ((slen - 1u) | 3u) + 5u;
++		if (off + rec > reply_len) {
++			return;
++		}
++		if (sy_rm_reply[off] == 2 && name_max > 1) {
++			copy = slen;
++			if (copy >= name_max) {
++				copy = name_max - 1u;
++			}
++			for (j = 0; j < copy; j++) {
++				char c = (char)sy_rm_reply[off + 4u + j];
++				name[j] = (c >= 32 && c < 127) ? c : '?';
++			}
++			name[copy] = '\0';
++			*name_len = copy;
++		}
++		off += rec;
++	}
++}
++
++static int
++sy_info_find_type3(const volatile uint8_t *base, unsigned map_len, uint8_t *out40,
++    uint32_t *out_size)
++{
++	unsigned cursor;
++	unsigned n;
++	uint32_t count;
++
++	*out_size = 0;
++	if (map_len < 0x1cu) {
++		return -1;
++	}
++	count = sy_le32_vol(base + 8);
++	if (count == 0) {
++		return -2;
++	}
++	cursor = 0xc;
++	for (n = 0; n < 64u; n++) {
++		uint32_t flags;
++		uint16_t type;
++		uint16_t index;
++		uint32_t size;
++		uint32_t off;
++		if (cursor + 0x10u > map_len || cursor < 0xc) {
++			return -3;
++		}
++		flags = sy_le32_vol(base + cursor);
++		if (flags & 0x80000000u) {
++			type = sy_le16_vol(base + cursor - 0xa);
++			index = sy_le16_vol(base + cursor - 0xc);
++			size = sy_le32_vol(base + cursor - 8);
++			off = sy_le32_vol(base + cursor - 4);
++			if (type == 3 && index == 0) {
++				*out_size = size;
++				if (off + 0x28u > map_len) {
++					return -4;
++				}
++				sy_copy_bytes(out40, base + off, 0x28);
++				if (size != 0x28u) {
++					return -6;
++				}
++				return 0;
++			}
++		}
++		cursor += 0x10u;
++	}
++	return -5;
++}
++
++static void
++sy_info_dump_records(const volatile uint8_t *base, unsigned map_len)
++{
++	unsigned cursor;
++	unsigned n;
++	unsigned printed = 0;
++
++	if (map_len < 0x1cu) {
++		printf("PROBE_H: info records skipped\n");
++		return;
++	}
++	cursor = 0xc;
++	for (n = 0; n < 64u && printed < 8u; n++) {
++		uint32_t flags;
++		uint16_t type;
++		uint16_t index;
++		uint32_t size;
++		uint32_t off;
++		if (cursor + 0x10u > map_len || cursor < 0xc) {
++			break;
++		}
++		flags = sy_le32_vol(base + cursor);
++		if (flags & 0x80000000u) {
++			type = sy_le16_vol(base + cursor - 0xa);
++			index = sy_le16_vol(base + cursor - 0xc);
++			size = sy_le32_vol(base + cursor - 8);
++			off = sy_le32_vol(base + cursor - 4);
++			printf("PROBE_H: rec %u type %u index %u size %x off %x\n",
++			    printed, type, index, size, off);
++			if (type == 2 && index == 2 && off + 16u <= map_len) {
++				uint8_t rec16[16];
++				sy_copy_bytes(rec16, base + off, 16);
++				sy_print_bytes("PROBE_K: type2_16", rec16, 16);
++			}
++			printed++;
++		}
++		cursor += 0x10u;
++	}
++	printf("PROBE_H: rec_printed %u\n", printed);
++}
++
++static void
++sy_gicd_print(int after_poll)
++{
++	vm_offset_t va;
++	uint32_t ctlr;
++	uint32_t isen;
++	uint32_t pend;
++
++	va = ml_io_map_unmappable((vm_offset_t)SY_GICD_PA, SY_GICD_SIZE,
++	    VM_WIMG_IO);
++	if (!va) {
++		if (after_poll) {
++			printf("PROBE_J: gicd map failed\n");
++		} else {
++			printf("PROBE_I: gicd map failed\n");
++		}
++		return;
++	}
++	ctlr = sy_ld32((const volatile uint32_t *)(va + 0));
++	isen = sy_ld32((const volatile uint32_t *)(va + SY_GICD_ISENABLER31));
++	pend = sy_ld32((const volatile uint32_t *)(va + SY_GICD_ISPENDR31));
++	if (after_poll) {
++		printf("PROBE_J: gicd ctlr %x isen31 %x pend31 %x spi992 %u spi993 %u\n",
++		    ctlr, isen, pend, isen & 1u, (isen >> 1) & 1u);
++	} else {
++		printf("PROBE_I: gicd ctlr %x isen31 %x pend31 %x spi992 %u spi993 %u\n",
++		    ctlr, isen, pend, isen & 1u, (isen >> 1) & 1u);
++	}
++	ml_io_unmap(va, SY_GICD_SIZE);
++}
++
++static void
++sy_identify_print_after(void)
++{
++	uint64_t a0, a1, a2, a3;
++
++	a0 = 0xc6008000ull;
++	a1 = a2 = a3 = 0;
++	sy_hvc(&a0, &a1, &a2, &a3, 0);
++	printf("PROBE_L: identify %llx %llx %llx %llx\n",
++	    (unsigned long long)a0, (unsigned long long)a1,
++	    (unsigned long long)a2, (unsigned long long)a3);
++}
++
++void
++songyuan_mitee_probe(void)
++{
++	char tx_s[24];
++	char rx_s[24];
++	uint64_t dt_tx = 0;
++	uint64_t dt_rx = 0;
++	uint64_t tx = 0;
++	uint64_t rx = 0;
++	uint64_t a0, a1, a2, a3;
++	uint64_t send_rc = 0;
++	uint64_t recv_rc = 0;
++	uint64_t recv_size = 0;
++	uint64_t recv_ready = 0;
++	uint64_t info_base = 0;
++	uint64_t info_size = 0;
++	uint32_t err = 0;
++	unsigned reply_len = 0;
++	int rc;
++	int info_rc = -9;
++	uint16_t vmid = 0;
++	uint32_t n = 0;
++	unsigned found = 0;
++	uint64_t cap261 = 0;
++	unsigned type261 = 0;
++	unsigned partner261 = 0;
++	unsigned map_len = 0;
++	vm_offset_t info_va = 0;
++	uint8_t rec40[40];
++	uint8_t first_rx[SY_RM_MSG];
++	uint32_t rec_size = 0;
++	const char *src = "dt";
++
++	bzero(tx_s, sizeof(tx_s));
++	bzero(rx_s, sizeof(rx_s));
++	bzero(rec40, sizeof(rec40));
++	bzero(first_rx, sizeof(first_rx));
++	if (!PE_parse_boot_arg_str("sy_rm_tx", tx_s, sizeof(tx_s)) ||
++	    !PE_parse_boot_arg_str("sy_rm_rx", rx_s, sizeof(rx_s)) ||
++	    !sy_parse_hex64(tx_s, &dt_tx) || !sy_parse_hex64(rx_s, &dt_rx)) {
++		printf("PROBE_B: dt caps missing tx='%s' rx='%s'\n", tx_s, rx_s);
++	}
++
++	a0 = 0xc6008000ull;
++	a1 = a2 = a3 = 0;
++	sy_hvc(&a0, &a1, &a2, &a3, 0);
++	printf("PROBE_A: identify %llx %llx %llx %llx\n",
++	    (unsigned long long)a0, (unsigned long long)a1,
++	    (unsigned long long)a2, (unsigned long long)a3);
++
++	a0 = 0xc600806aull;
++	a1 = a2 = a3 = 0;
++	sy_hvc(&a0, &a1, &a2, &a3, 0);
++	info_base = a1;
++	info_size = a2;
++	printf("PROBE_A: info_area rc %llx base %llx size %llx x3 %llx\n",
++	    (unsigned long long)a0, (unsigned long long)a1,
++	    (unsigned long long)a2, (unsigned long long)a3);
++
++	printf("PROBE_B: dt tx %llx rx %llx\n",
++	    (unsigned long long)dt_tx, (unsigned long long)dt_rx);
++	if (a0 == 0 && info_base != 0 && info_size >= 0x28ull) {
++		map_len = (info_size > SY_INFO_MAP_MAX) ?
++		    SY_INFO_MAP_MAX : (unsigned)info_size;
++		info_va = ml_io_map_unmappable((vm_offset_t)info_base, map_len,
++		    VM_WIMG_IO);
++		printf("PROBE_B: info map va %llx len %x\n",
++		    (unsigned long long)info_va, map_len);
++		if (info_va) {
++			sy_print_bytes("PROBE_B: info16",
++			    (const uint8_t *)info_va, 16);
++			info_rc = sy_info_find_type3((const volatile uint8_t *)info_va,
++			    map_len, rec40, &rec_size);
++			printf("PROBE_B: type3 rc %d size %x\n", info_rc, rec_size);
++			if (info_rc == 0 || info_rc == -6) {
++				sy_print_bytes("PROBE_B: type3_vol", rec40, 40);
++			}
++			if (info_rc == 0) {
++				tx = sy_le64(rec40);
++				rx = sy_le64(rec40 + 8);
++				src = "info";
++			}
++			sy_info_dump_records((const volatile uint8_t *)info_va, map_len);
++			ml_io_unmap(info_va, map_len);
++		}
++	} else {
++		printf("PROBE_B: info map skipped\n");
++	}
++	if (tx == 0 || rx == 0) {
++		tx = dt_tx;
++		rx = dt_rx;
++		src = "dt";
++	}
++	printf("PROBE_B: use %s tx %llx rx %llx\n", src,
++	    (unsigned long long)tx, (unsigned long long)rx);
++	sy_gicd_print(0);
++	if (tx == 0 || rx == 0) {
++		printf("PROBE_C: tx_send skipped no cap\n");
++		printf("PROBE_E: get_hyp skipped no cap\n");
++		return;
++	}
++
++	bzero(sy_rm_tx, sizeof(sy_rm_tx));
++	sy_rm_tx[0] = SY_RM_API;
++	sy_rm_tx[1] = 1;
++	sy_put_le16(sy_rm_tx + 2, 1);
++	sy_put_le32(sy_rm_tx + 4, SY_RM_GET_VMID);
++	sy_print_bytes("PROBE_F: tx8", sy_rm_tx, 8);
++	sy_msgq_send_raw(tx, 8, sy_rm_tx, 1, &a0, &a1, &a2, &a3);
++	send_rc = a0;
++	printf("PROBE_C: tx_send rc %llx x1 %llx x2 %llx x3 %llx cap %llx src %s\n",
++	    (unsigned long long)a0, (unsigned long long)a1,
++	    (unsigned long long)a2, (unsigned long long)a3,
++	    (unsigned long long)tx, src);
++
++	sy_msgq_recv_raw(rx, sy_rm_rx, SY_RM_MSG, &a0, &a1, &a2, &a3);
++	recv_rc = a0;
++	recv_size = a1;
++	recv_ready = a2;
++	if (recv_size > SY_RM_MSG) {
++		recv_size = SY_RM_MSG;
++	}
++	if (recv_size != 0) {
++		bcopy(sy_rm_rx, first_rx, (unsigned)recv_size);
++	}
++	printf("PROBE_C: rx_recv rc %llx size %llx ready %llx cap %llx src %s\n",
++	    (unsigned long long)a0, (unsigned long long)recv_size,
++	    (unsigned long long)a2, (unsigned long long)rx, src);
++	if (recv_rc == 0 && recv_size != 0) {
++		sy_print_bytes("PROBE_F: rx16", first_rx,
++		    recv_size < 16u ? (unsigned)recv_size : 16u);
++	}
++
++	bzero(sy_rm_tx, sizeof(sy_rm_tx));
++	sy_msgq_send_raw(0, 8, sy_rm_tx, 1, &a0, &a1, &a2, &a3);
++	printf("PROBE_D: cap0_send rc %llx x1 %llx\n",
++	    (unsigned long long)a0, (unsigned long long)a1);
++	sy_msgq_recv_raw(0, sy_rm_rx, SY_RM_MSG, &a0, &a1, &a2, &a3);
++	printf("PROBE_D: cap0_recv rc %llx size %llx ready %llx\n",
++	    (unsigned long long)a0, (unsigned long long)a1,
++	    (unsigned long long)a2);
++	if (recv_size != 0) {
++		bcopy(first_rx, sy_rm_rx, (unsigned)recv_size);
++	}
++
++	if (send_rc != 0) {
++		printf("PROBE_E: get_hyp skipped send %llx recv %llx\n",
++		    (unsigned long long)send_rc, (unsigned long long)recv_rc);
++		return;
++	}
++
++	rc = sy_rm_recv_reply(rx, 1, SY_RM_GET_VMID, &err, &reply_len, &recv_rc,
++	    1, recv_rc, recv_size, recv_ready);
++	printf("PROBE_E: rx_poll n 5000 rc %d recv %llx len %u\n",
++	    rc, (unsigned long long)recv_rc, reply_len);
++	if (rc == 0 && err == 0 && reply_len >= 2) {
++		vmid = sy_le16(sy_rm_reply);
++	} else {
++		printf("PROBE_E: get_vmid rc %d recv %llx err %x vmid 0 len %u\n",
++		    rc, (unsigned long long)recv_rc, err, reply_len);
++		if (dt_rx != 0 && dt_rx != rx) {
++			sy_msgq_recv_raw(dt_rx, sy_rm_rx, SY_RM_MSG, &a0, &a1, &a2, &a3);
++			printf("PROBE_E: dt_rx_recv rc %llx size %llx ready %llx cap %llx\n",
++			    (unsigned long long)a0, (unsigned long long)a1,
++			    (unsigned long long)a2, (unsigned long long)dt_rx);
++			if (a0 == 0 && a1 >= 8) {
++				sy_print_bytes("PROBE_E: dt_rx16", sy_rm_rx,
++				    a1 < 16u ? (unsigned)a1 : 16u);
++			}
++		}
++		sy_gicd_print(1);
++		sy_identify_print_after();
++		printf("PROBE_E: get_hyp skipped\n");
++		return;
++	}
++	{
++		uint8_t req[4];
++		sy_put_le16(req, vmid);
++		req[2] = 0;
++		req[3] = 0;
++		rc = sy_rm_call(tx, rx, 2, SY_RM_GET_HYP, req, 4, &err, &reply_len,
++		    &send_rc, &recv_rc);
++	}
++	if (rc == 0 && err == 0) {
++		sy_scan_hyp(reply_len, &n, &found, &type261, &partner261, &cap261);
++	}
++	printf("PROBE_E: get_hyp rc %d send %llx recv %llx err %x n %u len %u label261 %u vmid %u\n",
++	    rc, (unsigned long long)send_rc, (unsigned long long)recv_rc,
++	    err, n, reply_len, found, vmid);
++	printf("PROBE_E: label261 type %u partner %u cap %llx\n",
++	    type261, partner261, (unsigned long long)cap261);
++	if (reply_len) {
++		sy_print_bytes("PROBE_E: hyp16", sy_rm_reply,
++		    reply_len < 16u ? reply_len : 16u);
++	}
++	{
++		uint8_t req[12];
++		uint16_t oem_vmid = 0;
++		uint32_t nlook = 0;
++
++		bzero(req, sizeof(req));
++		sy_put_le16(req, 5);
++		req[4] = 'o';
++		req[5] = 'e';
++		req[6] = 'm';
++		req[7] = 'v';
++		req[8] = 'm';
++		sy_print_bytes("PROBE_N: tx12", req, 12);
++		rc = sy_rm_call(tx, rx, 3, SY_RM_LOOKUP_NAME, req, 12, &err, &reply_len,
++		    &send_rc, &recv_rc);
++		if (rc == 0 && err == 0 && reply_len >= 4) {
++			nlook = sy_le32(sy_rm_reply);
++			if (nlook == 1 && reply_len >= 6) {
++				oem_vmid = sy_le16(sy_rm_reply + 4);
++			}
++		}
++		printf("PROBE_N: lookup oemvm rc %d send %llx recv %llx err %x n %u vmid %u len %u\n",
++		    rc, (unsigned long long)send_rc, (unsigned long long)recv_rc,
++		    err, nlook, oem_vmid, reply_len);
++		if (reply_len) {
++			sy_print_bytes("PROBE_N: look16", sy_rm_reply,
++			    reply_len < 16u ? reply_len : 16u);
++		}
++		if (oem_vmid != 0) {
++			uint8_t hreq[4];
++			n = 0;
++			found = 0;
++			type261 = 0;
++			partner261 = 0;
++			cap261 = 0;
++			sy_put_le16(hreq, oem_vmid);
++			hreq[2] = 0;
++			hreq[3] = 0;
++			rc = sy_rm_call(tx, rx, 4, SY_RM_GET_HYP, hreq, 4, &err,
++			    &reply_len, &send_rc, &recv_rc);
++			if (rc == 0 && err == 0) {
++				sy_scan_hyp(reply_len, &n, &found, &type261,
++				    &partner261, &cap261);
++			}
++			printf("PROBE_O: get_hyp oem rc %d send %llx recv %llx err %x n %u len %u label261 %u vmid %u\n",
++			    rc, (unsigned long long)send_rc,
++			    (unsigned long long)recv_rc, err, n, reply_len, found,
++			    oem_vmid);
++			printf("PROBE_O: label261 type %u partner %u cap %llx\n",
++			    type261, partner261, (unsigned long long)cap261);
++			if (reply_len) {
++				sy_print_bytes("PROBE_O: hyp16", sy_rm_reply,
++				    reply_len < 16u ? reply_len : 16u);
++			}
++		} else {
++			printf("PROBE_O: get_hyp oem skipped\n");
++		}
++	}
++	{
++		uint8_t hreq[4];
++		n = 0;
++		found = 0;
++		type261 = 0;
++		partner261 = 0;
++		cap261 = 0;
++		hreq[0] = 0;
++		hreq[1] = 0;
++		hreq[2] = 0;
++		hreq[3] = 0;
++		rc = sy_rm_call(tx, rx, 5, SY_RM_GET_HYP, hreq, 4, &err, &reply_len,
++		    &send_rc, &recv_rc);
++		if (rc == 0 && err == 0) {
++			sy_scan_hyp(reply_len, &n, &found, &type261, &partner261,
++			    &cap261);
++		}
++		printf("PROBE_P: get_hyp0 rc %d send %llx recv %llx err %x n %u len %u label261 %u vmid 0\n",
++		    rc, (unsigned long long)send_rc, (unsigned long long)recv_rc,
++		    err, n, reply_len, found);
++		printf("PROBE_P: label261 type %u partner %u cap %llx\n",
++		    type261, partner261, (unsigned long long)cap261);
++		if (reply_len) {
++			sy_print_bytes("PROBE_P: hyp16", sy_rm_reply,
++			    reply_len < 16u ? reply_len : 16u);
++		}
++	}
++	{
++		uint8_t req[16];
++		uint16_t look_vmid = 0;
++		uint16_t q_vmid = 0;
++		uint16_t r_vmid = 0;
++		uint16_t s_vmid = 0;
++		uint32_t nlook = 0;
++
++		bzero(req, sizeof(req));
++		sy_put_le16(req, 10);
++		req[4] = 'q';
++		req[5] = 'c';
++		req[6] = 'o';
++		req[7] = 'm';
++		req[8] = ',';
++		req[9] = 'o';
++		req[10] = 'e';
++		req[11] = 'm';
++		req[12] = 'v';
++		req[13] = 'm';
++		sy_print_bytes("PROBE_Q: tx16", req, 16);
++		rc = sy_rm_call(tx, rx, 6, SY_RM_LOOKUP_NAME, req, 16, &err, &reply_len,
++		    &send_rc, &recv_rc);
++		nlook = 0;
++		q_vmid = 0;
++		if (rc == 0 && err == 0 && reply_len >= 4) {
++			nlook = sy_le32(sy_rm_reply);
++			if (nlook == 1 && reply_len >= 6) {
++				q_vmid = sy_le16(sy_rm_reply + 4);
++			}
++		}
++		printf("PROBE_Q: lookup qcom,oemvm rc %d send %llx recv %llx err %x n %u vmid %u len %u\n",
++		    rc, (unsigned long long)send_rc, (unsigned long long)recv_rc,
++		    err, nlook, q_vmid, reply_len);
++		if (reply_len) {
++			sy_print_bytes("PROBE_Q: look16", sy_rm_reply,
++			    reply_len < 16u ? reply_len : 16u);
++		}
++
++		bzero(req, sizeof(req));
++		sy_put_le16(req, 11);
++		req[4] = 'v';
++		req[5] = 'm';
++		req[6] = 'u';
++		req[7] = 'i';
++		req[8] = 'd';
++		req[9] = '/';
++		req[10] = 'o';
++		req[11] = 'e';
++		req[12] = 'm';
++		req[13] = 'v';
++		req[14] = 'm';
++		sy_print_bytes("PROBE_R: tx16", req, 16);
++		rc = sy_rm_call(tx, rx, 7, SY_RM_LOOKUP_URI, req, 16, &err, &reply_len,
++		    &send_rc, &recv_rc);
++		nlook = 0;
++		r_vmid = 0;
++		if (rc == 0 && err == 0 && reply_len >= 4) {
++			nlook = sy_le32(sy_rm_reply);
++			if (nlook == 1 && reply_len >= 6) {
++				r_vmid = sy_le16(sy_rm_reply + 4);
++			}
++		}
++		printf("PROBE_R: lookup uri rc %d send %llx recv %llx err %x n %u vmid %u len %u\n",
++		    rc, (unsigned long long)send_rc, (unsigned long long)recv_rc,
++		    err, nlook, r_vmid, reply_len);
++		if (reply_len) {
++			sy_print_bytes("PROBE_R: look16", sy_rm_reply,
++			    reply_len < 16u ? reply_len : 16u);
++		}
++
++		bzero(req, sizeof(req));
++		req[0] = 0x84;
++		req[1] = 0x7b;
++		req[2] = 0xfe;
++		req[3] = 0x26;
++		req[4] = 0x0b;
++		req[5] = 0x12;
++		req[6] = 0x57;
++		req[7] = 0x28;
++		req[8] = 0x81;
++		req[9] = 0x2a;
++		req[10] = 0x06;
++		req[11] = 0x10;
++		req[12] = 0x3f;
++		req[13] = 0x6b;
++		req[14] = 0xde;
++		req[15] = 0xc0;
++		sy_print_bytes("PROBE_S: tx16", req, 16);
++		rc = sy_rm_call(tx, rx, 8, SY_RM_LOOKUP_GUID, req, 16, &err, &reply_len,
++		    &send_rc, &recv_rc);
++		nlook = 0;
++		s_vmid = 0;
++		if (rc == 0 && err == 0 && reply_len >= 4) {
++			nlook = sy_le32(sy_rm_reply);
++			if (nlook == 1 && reply_len >= 6) {
++				s_vmid = sy_le16(sy_rm_reply + 4);
++			}
++		}
++		printf("PROBE_S: lookup guid rc %d send %llx recv %llx err %x n %u vmid %u len %u\n",
++		    rc, (unsigned long long)send_rc, (unsigned long long)recv_rc,
++		    err, nlook, s_vmid, reply_len);
++		if (reply_len) {
++			sy_print_bytes("PROBE_S: look16", sy_rm_reply,
++			    reply_len < 16u ? reply_len : 16u);
++		}
++
++		{
++			uint8_t hreq[4];
++			n = 0;
++			found = 0;
++			type261 = 0;
++			partner261 = 0;
++			cap261 = 0;
++			sy_put_le16(hreq, 49);
++			hreq[2] = 0;
++			hreq[3] = 0;
++			rc = sy_rm_call(tx, rx, 9, SY_RM_GET_HYP, hreq, 4, &err,
++			    &reply_len, &send_rc, &recv_rc);
++			if (rc == 0 && err == 0) {
++				sy_scan_hyp(reply_len, &n, &found, &type261,
++				    &partner261, &cap261);
++			}
++			printf("PROBE_T: get_hyp49 rc %d send %llx recv %llx err %x n %u len %u label261 %u vmid 49\n",
++			    rc, (unsigned long long)send_rc,
++			    (unsigned long long)recv_rc, err, n, reply_len, found);
++			printf("PROBE_T: label261 type %u partner %u cap %llx\n",
++			    type261, partner261, (unsigned long long)cap261);
++			if (reply_len) {
++				sy_print_bytes("PROBE_T: hyp16", sy_rm_reply,
++				    reply_len < 16u ? reply_len : 16u);
++			}
++		}
++
++		if (q_vmid != 0) {
++			look_vmid = q_vmid;
++		} else if (r_vmid != 0) {
++			look_vmid = r_vmid;
++		} else if (s_vmid != 0) {
++			look_vmid = s_vmid;
++		}
++		if (look_vmid != 0) {
++			uint8_t hreq[4];
++			n = 0;
++			found = 0;
++			type261 = 0;
++			partner261 = 0;
++			cap261 = 0;
++			sy_put_le16(hreq, look_vmid);
++			hreq[2] = 0;
++			hreq[3] = 0;
++			rc = sy_rm_call(tx, rx, 10, SY_RM_GET_HYP, hreq, 4, &err,
++			    &reply_len, &send_rc, &recv_rc);
++			if (rc == 0 && err == 0) {
++				sy_scan_hyp(reply_len, &n, &found, &type261,
++				    &partner261, &cap261);
++			}
++			printf("PROBE_U: get_hyp look rc %d send %llx recv %llx err %x n %u len %u label261 %u vmid %u\n",
++			    rc, (unsigned long long)send_rc,
++			    (unsigned long long)recv_rc, err, n, reply_len, found,
++			    look_vmid);
++			printf("PROBE_U: label261 type %u partner %u cap %llx\n",
++			    type261, partner261, (unsigned long long)cap261);
++			if (reply_len) {
++				sy_print_bytes("PROBE_U: hyp16", sy_rm_reply,
++				    reply_len < 16u ? reply_len : 16u);
++			}
++		} else {
++			printf("PROBE_U: get_hyp look skipped\n");
++		}
++
++		{
++			uint8_t greq[4];
++			uint32_t nid = 0;
++			char idname[24];
++			unsigned idname_len = 0;
++			sy_put_le16(greq, 49);
++			greq[2] = 0;
++			greq[3] = 0;
++			rc = sy_rm_call(tx, rx, 11, SY_RM_GET_ID, greq, 4, &err,
++			    &reply_len, &send_rc, &recv_rc);
++			if (rc == 0 && err == 0) {
++				sy_parse_get_id(reply_len, &nid, idname, sizeof(idname),
++				    &idname_len);
++			}
++			printf("PROBE_V: get_id49 rc %d send %llx recv %llx err %x n %u len %u vmid 49 name %s\n",
++			    rc, (unsigned long long)send_rc,
++			    (unsigned long long)recv_rc, err, nid, reply_len,
++			    idname_len ? idname : "-");
++			if (reply_len) {
++				sy_print_bytes("PROBE_V: id16", sy_rm_reply,
++				    reply_len < 16u ? reply_len : 16u);
++			}
++		}
++
++		if (look_vmid != 0 && look_vmid != 49) {
++			uint8_t greq[4];
++			uint32_t nid = 0;
++			char idname[24];
++			unsigned idname_len = 0;
++			sy_put_le16(greq, look_vmid);
++			greq[2] = 0;
++			greq[3] = 0;
++			rc = sy_rm_call(tx, rx, 12, SY_RM_GET_ID, greq, 4, &err,
++			    &reply_len, &send_rc, &recv_rc);
++			if (rc == 0 && err == 0) {
++				sy_parse_get_id(reply_len, &nid, idname, sizeof(idname),
++				    &idname_len);
++			}
++			printf("PROBE_W: get_id look rc %d send %llx recv %llx err %x n %u len %u vmid %u name %s\n",
++			    rc, (unsigned long long)send_rc,
++			    (unsigned long long)recv_rc, err, nid, reply_len,
++			    look_vmid, idname_len ? idname : "-");
++			if (reply_len) {
++				sy_print_bytes("PROBE_W: id16", sy_rm_reply,
++				    reply_len < 16u ? reply_len : 16u);
++			}
++		} else {
++			printf("PROBE_W: get_id look skipped vmid %u\n", look_vmid);
++		}
++	}
++}
++
++static void su_usblog_start(void);
++
 +int
 +songyuan_usb_bringup(void)
 +{
 +	uint32_t pipe, gdscr, reg54;
 +	unsigned i;
-+	printf("SONGYUAN USB: stage 1 irq intid 165 (dwc3 interrupts 0 133 4, measured on a928b15f)\n");
++	songyuan_mitee_probe();
++	printf("SONGYUAN USB: stage 1 irq intid 165 (dwc3 interrupts 0 133 4, measured on the test board)\n");
 +	su_gcc = ml_io_map_unmappable(SU_GCC_PA, SU_GCC_SIZE, VM_WIMG_IO);
 +	su_dwc = ml_io_map_unmappable(SU_DWC3_PA, SU_DWC3_SIZE, VM_WIMG_IO);
 +	su_hs = ml_io_map_unmappable(SU_HS_PA, SU_HS_SIZE, VM_WIMG_IO);
@@ -7897,6 +9003,7 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +		return su_fail(11, "gsnpsid");
 +	}
 +	printf("SONGYUAN USB: hw ready stage 11; device class is not published\n");
++	su_usblog_start();
 +	return 0;
 +}
 +
@@ -7935,17 +9042,19 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +	} else if (((after >> 12) & 15u) != 0) {
 +		ret = -4;
 +	}
-+	printf("SONGYUAN DWC3: CMD ep=%u cmd=%u ret=%d before=%08x wrote=%08x "
-+	    "polls=%u after=%08x status=%x par2=%08x par1=%08x par0=%08x\n",
-+	    ep, cmd & 15u, ret, before, wrote,
-+	    n == 10000u ? n : n + 1u, after, (after >> 12) & 15u, p2, p1, p0);
++	if (ret || (ep != 8u && ep != 11u) || (cmd & 15u) != 6u || su_trace_packet(&su_trace_count[0])) {
++		printf("SONGYUAN DWC3: CMD ep=%u cmd=%u ret=%d before=%08x wrote=%08x "
++		    "polls=%u after=%08x status=%x par2=%08x par1=%08x par0=%08x\n",
++		    ep, cmd & 15u, ret, before, wrote,
++		    n == 10000u ? n : n + 1u, after, (after >> 12) & 15u, p2, p1, p0);
++	}
 +	return ret;
 +}
 +
 +static int
 +su_ep0_config(unsigned ep)
 +{
-+	uint32_t p0 = 64u << 3;
++	uint32_t p0 = su_ep0_mps << 3;
 +	uint32_t p1 = (1u << 8) | (1u << 10) | (ep << 25);
 +
 +	if (ep & 1u) {
@@ -8049,7 +9158,7 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +static int
 +su_ep0_modify(unsigned ep)
 +{
-+	uint32_t p0 = (64u << 3) | (2u << 30);
++	uint32_t p0 = (su_ep0_mps << 3) | (2u << 30);
 +	uint32_t p1 = (1u << 8) | (1u << 10) | (ep << 25);
 +
 +	if (ep & 1u) {
@@ -8101,10 +9210,16 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +static int
 +songyuan_ep0_send_device_descriptor(void)
 +{
-+	static const uint8_t desc[18] = {
++	uint8_t desc[18] = {
 +		18, 1, 0x00, 0x02, 0, 0, 0, 64,
 +		0xac, 0x05, 0xa8, 0x12, 0x03, 0x10, 1, 2, 3, 4
 +	};
++
++	if (su_ss) {
++		desc[2] = 0x00;
++		desc[3] = 0x03;
++		desc[7] = 9;
++	}
 +	volatile uint8_t *dst = (volatile uint8_t *)su_trb + 192u;
 +	volatile uint32_t *t = (volatile uint32_t *)(su_trb + 128u);
 +	uint64_t data = su_trb_pa + 192u;
@@ -8198,6 +9313,14 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +	7, 5, 0x81, 0x02, 0x00, 0x02, 0,
 +	7, 5, 0x83, 0x03, 0x40, 0x00, 0x0a
 +};
++static const uint8_t su_cfg_ptp_ss[] = {
++	0x09, 0x02, 0x39, 0x00, 0x01, 0x01, 0x04, 0xc0, 0xfa, 0x09, 0x04, 0x00,
++	0x00, 0x03, 0x06, 0x01, 0x01, 0x00, 0x07, 0x05, 0x02, 0x02, 0x00, 0x04,
++	0x00, 0x06, 0x30, 0x00, 0x00, 0x00, 0x00, 0x07, 0x05, 0x81, 0x02, 0x00,
++	0x04, 0x00, 0x06, 0x30, 0x00, 0x00, 0x00, 0x00, 0x07, 0x05, 0x83, 0x03,
++	0x40, 0x00, 0x0a, 0x06, 0x30, 0x00, 0x00, 0x00, 0x00
++};
++
 +static const uint8_t su_cfg_audio[] = {
 +	9, 2, 0x93, 0, 3, 2, 5, 0xc0, 0xfa,
 +	9, 4, 0, 0, 0, 0x01, 0x01, 0x00, 0,
@@ -8217,6 +9340,23 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +	9, 0x21, 0x11, 0x01, 0x00, 0x01, 0x22, 0xd0, 0x00,
 +	7, 5, 0x83, 0x03, 0x40, 0x00, 1
 +};
++static const uint8_t su_cfg_audio_ss[] = {
++	0x09, 0x02, 0x9f, 0x00, 0x03, 0x02, 0x05, 0xc0, 0xfa, 0x09, 0x04, 0x00,
++	0x00, 0x00, 0x01, 0x01, 0x00, 0x00, 0x09, 0x24, 0x01, 0x00, 0x01, 0x1e,
++	0x00, 0x01, 0x01, 0x0c, 0x24, 0x02, 0x01, 0x01, 0x02, 0x02, 0x02, 0x03,
++	0x00, 0x00, 0x00, 0x09, 0x24, 0x03, 0x02, 0x01, 0x01, 0x01, 0x01, 0x00,
++	0x09, 0x04, 0x01, 0x00, 0x00, 0x01, 0x02, 0x00, 0x00, 0x09, 0x04, 0x01,
++	0x01, 0x01, 0x01, 0x02, 0x00, 0x00, 0x07, 0x24, 0x01, 0x02, 0x01, 0x01,
++	0x00, 0x23, 0x24, 0x02, 0x01, 0x02, 0x02, 0x10, 0x09, 0x40, 0x1f, 0x00,
++	0x11, 0x2b, 0x00, 0xe0, 0x2e, 0x00, 0x80, 0x3e, 0x00, 0x22, 0x56, 0x00,
++	0xc0, 0x5d, 0x00, 0x00, 0x7d, 0x00, 0x44, 0xac, 0x00, 0x80, 0xbb, 0x00,
++	0x07, 0x05, 0x81, 0x05, 0xc0, 0x00, 0x04, 0x06, 0x30, 0x00, 0x00, 0x00,
++	0x00, 0x07, 0x25, 0x01, 0x01, 0x00, 0x00, 0x00, 0x09, 0x04, 0x02, 0x00,
++	0x01, 0x03, 0x00, 0x00, 0x00, 0x09, 0x21, 0x11, 0x01, 0x00, 0x01, 0x22,
++	0xd0, 0x00, 0x07, 0x05, 0x83, 0x03, 0x40, 0x00, 0x01, 0x06, 0x30, 0x00,
++	0x00, 0x00, 0x00
++};
++
 +static const uint8_t su_cfg_ptp_mux[] = {
 +	9, 2, 0x3e, 0, 2, 3, 6, 0xc0, 0xfa,
 +	9, 4, 0, 0, 3, 0x06, 0x01, 0x01, 0,
@@ -8227,6 +9367,17 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +	7, 5, 0x04, 0x02, 0x00, 0x02, 0,
 +	7, 5, 0x85, 0x02, 0x00, 0x02, 0
 +};
++static const uint8_t su_cfg_ptp_mux_ss[] = {
++	0x09, 0x02, 0x5c, 0x00, 0x02, 0x03, 0x06, 0xc0, 0xfa, 0x09, 0x04, 0x00,
++	0x00, 0x03, 0x06, 0x01, 0x01, 0x00, 0x07, 0x05, 0x02, 0x02, 0x00, 0x04,
++	0x00, 0x06, 0x30, 0x00, 0x00, 0x00, 0x00, 0x07, 0x05, 0x81, 0x02, 0x00,
++	0x04, 0x00, 0x06, 0x30, 0x00, 0x00, 0x00, 0x00, 0x07, 0x05, 0x83, 0x03,
++	0x40, 0x00, 0x0a, 0x06, 0x30, 0x00, 0x00, 0x00, 0x00, 0x09, 0x04, 0x01,
++	0x00, 0x02, 0xff, 0xfe, 0x02, 0x00, 0x07, 0x05, 0x04, 0x02, 0x00, 0x04,
++	0x00, 0x06, 0x30, 0x00, 0x00, 0x00, 0x00, 0x07, 0x05, 0x85, 0x02, 0x00,
++	0x04, 0x00, 0x06, 0x30, 0x00, 0x00, 0x00, 0x00
++};
++
 +static const uint8_t su_cfg_ptp_mux_4[] = {
 +	9, 2, 0x3e, 0, 2, 4, 7, 0xc0, 0xfa,
 +	9, 4, 0, 0, 3, 0x06, 0x01, 0x01, 0,
@@ -8237,6 +9388,17 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +	7, 5, 0x04, 0x02, 0x00, 0x02, 0,
 +	7, 5, 0x85, 0x02, 0x00, 0x02, 0
 +};
++static const uint8_t su_cfg_ptp_mux_4_ss[] = {
++	0x09, 0x02, 0x5c, 0x00, 0x02, 0x04, 0x07, 0xc0, 0xfa, 0x09, 0x04, 0x00,
++	0x00, 0x03, 0x06, 0x01, 0x01, 0x00, 0x07, 0x05, 0x02, 0x02, 0x00, 0x04,
++	0x00, 0x06, 0x30, 0x00, 0x00, 0x00, 0x00, 0x07, 0x05, 0x81, 0x02, 0x00,
++	0x04, 0x00, 0x06, 0x30, 0x00, 0x00, 0x00, 0x00, 0x07, 0x05, 0x83, 0x03,
++	0x40, 0x00, 0x0a, 0x06, 0x30, 0x00, 0x00, 0x00, 0x00, 0x09, 0x04, 0x01,
++	0x00, 0x02, 0xff, 0xfe, 0x02, 0x00, 0x07, 0x05, 0x04, 0x02, 0x00, 0x04,
++	0x00, 0x06, 0x30, 0x00, 0x00, 0x00, 0x00, 0x07, 0x05, 0x85, 0x02, 0x00,
++	0x04, 0x00, 0x06, 0x30, 0x00, 0x00, 0x00, 0x00
++};
++
 +static const uint8_t su_hid_report[] = {
 +	0x06, 0x00, 0xff, 0x09, 0x01, 0xa1, 0x01, 0x75, 0x08, 0x26, 0x80, 0x00,
 +	0x15, 0x00, 0x09, 0x01, 0x85, 0x01, 0x95, 0x05, 0x82, 0x02, 0x01, 0x09,
@@ -8270,7 +9432,7 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +	unsigned i, n = su_in_len;
 +	int ret;
 +
-+	if (desc == NULL || n == 0u || n > total || total > 224u) {
++	if (desc == NULL || n == 0u || n > total || total > 1024u) {
 +		return -1;
 +	}
 +	if ((data >> 32) == 0 || data + n > su_trb_pa + 0x1000ull ||
@@ -8477,14 +9639,15 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +	uint32_t trb;
 +	uint32_t data;
 +	unsigned armed;
++	unsigned submitted;
 +};
 +
 +static struct su_pipe su_pipes[5] = {
-+	{ 0x02u, 512u, 0x300u, 0x320u, 0u },
-+	{ 0x81u, 512u, 0x520u, 0x540u, 0u },
-+	{ 0x83u, 64u, 0x740u, 0x760u, 0u },
-+	{ 0x04u, 512u, 0x7c0u, 0x7e0u, 0u },
-+	{ 0x85u, 512u, 0x9e0u, 0xa00u, 0u }
++	{ 0x02u, 512u, 0x300u, 0x320u, 0u, 0u },
++	{ 0x81u, 512u, 0x520u, 0x540u, 0u, 0u },
++	{ 0x83u, 64u, 0x740u, 0x760u, 0u, 0u },
++	{ 0x04u, 512u, 0x7c0u, 0x7e0u, 0u, 0u },
++	{ 0x85u, 512u, 0x9e0u, 0xa00u, 0u, 0u }
 +};
 +
 +static struct su_pipe *
@@ -8513,11 +9676,31 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +	return NULL;
 +}
 +
++
++static uint64_t
++su_pipe_data_pa(struct su_pipe *p)
++{
++	if (su_ss && p->mps > 512u) {
++		return su_ssbuf_pa + (uint64_t)(p->addr & 0x0fu) * 0x400ull;
++	}
++	return su_trb_pa + p->data;
++}
++
++static volatile uint8_t *
++su_pipe_data_va(struct su_pipe *p, int uc)
++{
++	if (su_ss && p->mps > 512u) {
++		vm_offset_t base = uc ? su_ssbuf_uc : su_ssbuf;
++		return (volatile uint8_t *)(base + (p->addr & 0x0fu) * 0x400u);
++	}
++	return (volatile uint8_t *)((uc ? su_trb_uc : su_trb) + p->data);
++}
++
 +static int
 +su_pipe_arm(struct su_pipe *p, unsigned len)
 +{
 +	volatile uint32_t *t = (volatile uint32_t *)(su_trb + p->trb);
-+	uint64_t data = su_trb_pa + p->data;
++	uint64_t data = su_pipe_data_pa(p);
 +	uint64_t trb = su_trb_pa + p->trb;
 +	unsigned phys = su_phys_ep(p->addr);
 +	int ret;
@@ -8533,9 +9716,12 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +	flush_dcache64(trb, 64, 1);
 +	flush_dcache64(data, (len + 63u) & ~63u, 1);
 +	ret = su_ep_cmd(phys, 6u, (uint32_t)(trb >> 32), (uint32_t)trb, 0);
++	p->submitted = ret == 0 ? len : 0u;
 +	p->armed = ret == 0;
-+	printf("SONGYUAN DWC3: PIPE_ARM addr=%02x len=%u ret=%d\n",
-+	    p->addr, len, ret);
++	if (ret || (p->addr != 0x04u && p->addr != 0x85u) || su_trace_packet(&su_trace_count[1])) {
++		printf("SONGYUAN DWC3: PIPE_ARM addr=%02x len=%u ret=%d\n",
++		    p->addr, len, ret);
++	}
 +	return ret;
 +}
 +
@@ -8562,14 +9748,14 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +	if (len > p->mps) {
 +		len = p->mps;
 +	}
-+	dst = (volatile uint8_t *)su_trb + p->data;
++	dst = su_pipe_data_va(p, 0);
 +	for (i = 0; i < len; i++) {
 +		dst[i] = src[i];
 +	}
 +	return su_pipe_arm(p, len);
 +}
 +
-+static uint8_t su_rx[512];
++static uint8_t su_rx[1024];
 +static unsigned su_ptp_open;
 +static unsigned su_ptp_follow;
 +static uint8_t su_ptp_follow_buf[32];
@@ -8658,212 +9844,14 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +	su_ptp_tx(3u, code, trans, NULL, 0u);
 +}
 +
-+static uint8_t su_file_data[4096];
-+static unsigned su_file_len;
-+static unsigned su_file_sent;
-+static unsigned su_file_trans;
-+static int su_file_on;
-+static int su_file_ready;
-+static uint8_t su_file_sha[32];
-+
-+static uint32_t
-+su_rotr(uint32_t x, unsigned n)
-+{
-+	return (x >> n) | (x << (32u - n));
-+}
-+
-+static void
-+su_sha_block(uint32_t *h, const uint8_t block[64])
-+{
-+	static const uint32_t k[64] = {
-+		0x428a2f98u, 0x71374491u, 0xb5c0fbcfu, 0xe9b5dba5u,
-+		0x3956c25bu, 0x59f111f1u, 0x923f82a4u, 0xab1c5ed5u,
-+		0xd807aa98u, 0x12835b01u, 0x243185beu, 0x550c7dc3u,
-+		0x72be5d74u, 0x80deb1feu, 0x9bdc06a7u, 0xc19bf174u,
-+		0xe49b69c1u, 0xefbe4786u, 0x0fc19dc6u, 0x240ca1ccu,
-+		0x2de92c6fu, 0x4a7484aau, 0x5cb0a9dcu, 0x76f988dau,
-+		0x983e5152u, 0xa831c66du, 0xb00327c8u, 0xbf597fc7u,
-+		0xc6e00bf3u, 0xd5a79147u, 0x06ca6351u, 0x14292967u,
-+		0x27b70a85u, 0x2e1b2138u, 0x4d2c6dfcu, 0x53380d13u,
-+		0x650a7354u, 0x766a0abbu, 0x81c2c92eu, 0x92722c85u,
-+		0xa2bfe8a1u, 0xa81a664bu, 0xc24b8b70u, 0xc76c51a3u,
-+		0xd192e819u, 0xd6990624u, 0xf40e3585u, 0x106aa070u,
-+		0x19a4c116u, 0x1e376c08u, 0x2748774cu, 0x34b0bcb5u,
-+		0x391c0cb3u, 0x4ed8aa4au, 0x5b9cca4fu, 0x682e6ff3u,
-+		0x748f82eeu, 0x78a5636fu, 0x84c87814u, 0x8cc70208u,
-+		0x90befffau, 0xa4506cebu, 0xbef9a3f7u, 0xc67178f2u
-+	};
-+	uint32_t w[64];
-+	uint32_t a, b, c, d, e, f, g, hh;
-+	unsigned i;
-+
-+	for (i = 0; i < 16u; i++) {
-+		w[i] = ((uint32_t)block[i * 4u] << 24) |
-+		    ((uint32_t)block[i * 4u + 1u] << 16) |
-+		    ((uint32_t)block[i * 4u + 2u] << 8) | block[i * 4u + 3u];
-+	}
-+	for (i = 16; i < 64u; i++) {
-+		uint32_t s0 = su_rotr(w[i - 15u], 7) ^ su_rotr(w[i - 15u], 18) ^
-+		    (w[i - 15u] >> 3);
-+		uint32_t s1 = su_rotr(w[i - 2u], 17) ^ su_rotr(w[i - 2u], 19) ^
-+		    (w[i - 2u] >> 10);
-+		w[i] = w[i - 16u] + s0 + w[i - 7u] + s1;
-+	}
-+	a = h[0]; b = h[1]; c = h[2]; d = h[3];
-+	e = h[4]; f = h[5]; g = h[6]; hh = h[7];
-+	for (i = 0; i < 64u; i++) {
-+		uint32_t S1 = su_rotr(e, 6) ^ su_rotr(e, 11) ^ su_rotr(e, 25);
-+		uint32_t ch = (e & f) ^ ((~e) & g);
-+		uint32_t t1 = hh + S1 + ch + k[i] + w[i];
-+		uint32_t S0 = su_rotr(a, 2) ^ su_rotr(a, 13) ^ su_rotr(a, 22);
-+		uint32_t maj = (a & b) ^ (a & c) ^ (b & c);
-+		uint32_t t2 = S0 + maj;
-+		hh = g; g = f; f = e; e = d + t1; d = c; c = b; b = a; a = t1 + t2;
-+	}
-+	h[0] += a; h[1] += b; h[2] += c; h[3] += d;
-+	h[4] += e; h[5] += f; h[6] += g; h[7] += hh;
-+}
-+
-+static void
-+su_sha256(const uint8_t *msg, unsigned len, uint8_t out[32])
-+{
-+	uint32_t h[8] = {
-+		0x6a09e667u, 0xbb67ae85u, 0x3c6ef372u, 0xa54ff53au,
-+		0x510e527fu, 0x9b05688cu, 0x1f83d9abu, 0x5be0cd19u
-+	};
-+	uint8_t block[64];
-+	unsigned off = 0;
-+	unsigned i;
-+	uint64_t bits = (uint64_t)len * 8u;
-+
-+	while (off + 64u <= len) {
-+		su_sha_block(h, msg + off);
-+		off += 64u;
-+	}
-+	for (i = 0; i < 64u; i++) {
-+		block[i] = 0;
-+	}
-+	for (i = 0; i < len - off; i++) {
-+		block[i] = msg[off + i];
-+	}
-+	block[len - off] = 0x80u;
-+	if (len - off >= 56u) {
-+		su_sha_block(h, block);
-+		for (i = 0; i < 64u; i++) {
-+			block[i] = 0;
-+		}
-+	}
-+	block[56] = (uint8_t)(bits >> 56);
-+	block[57] = (uint8_t)(bits >> 48);
-+	block[58] = (uint8_t)(bits >> 40);
-+	block[59] = (uint8_t)(bits >> 32);
-+	block[60] = (uint8_t)(bits >> 24);
-+	block[61] = (uint8_t)(bits >> 16);
-+	block[62] = (uint8_t)(bits >> 8);
-+	block[63] = (uint8_t)bits;
-+	su_sha_block(h, block);
-+	for (i = 0; i < 8u; i++) {
-+		out[i * 4u] = (uint8_t)(h[i] >> 24);
-+		out[i * 4u + 1u] = (uint8_t)(h[i] >> 16);
-+		out[i * 4u + 2u] = (uint8_t)(h[i] >> 8);
-+		out[i * 4u + 3u] = (uint8_t)h[i];
-+	}
-+}
-+
-+static int
-+su_file_load(void)
-+{
-+	vfs_context_t ctx = vfs_context_kernel();
-+	vnode_t vp = NULLVP;
-+	struct vnode_attr va;
-+	int resid = 0;
-+	int error;
-+	unsigned i;
-+	static const char path[] =
-+	    "/System/Library/CoreServices/SystemVersion.plist";
-+
-+	if (su_file_ready) {
-+		return 0;
-+	}
-+	error = vnode_lookup(path, 0, &vp, ctx);
-+	if (error != 0) {
-+		printf("SONGYUAN DWC3: PTP_FILE lookup %d\n", error);
-+			return error;
-+	}
-+	VATTR_INIT(&va);
-+	VATTR_WANTED(&va, va_data_size);
-+	error = vnode_getattr(vp, &va, ctx);
-+	if (error != 0 || va.va_data_size <= 0) {
-+		vnode_put(vp);
-+		printf("SONGYUAN DWC3: PTP_FILE stat %d\n", error);
-+			return error != 0 ? error : EIO;
-+	}
-+	su_file_len = va.va_data_size > (off_t)sizeof(su_file_data) ?
-+	    (unsigned)sizeof(su_file_data) : (unsigned)va.va_data_size;
-+	error = vn_rdwr(UIO_READ, vp, (caddr_t)su_file_data, (int)su_file_len, 0,
-+	    UIO_SYSSPACE, 0, vfs_context_ucred(ctx), &resid, vfs_context_proc(ctx));
-+	vnode_put(vp);
-+	if (error != 0 || resid != 0) {
-+		printf("SONGYUAN DWC3: PTP_FILE read %d resid=%d\n", error, resid);
-+			return error != 0 ? error : EIO;
-+	}
-+	su_sha256(su_file_data, su_file_len, su_file_sha);
-+	su_file_ready = 1;
-+	printf("SONGYUAN DWC3: PTP_FILE bytes=%u sha256=", su_file_len);
-+	for (i = 0; i < 32u; i++) {
-+		printf("%02x", su_file_sha[i]);
-+	}
-+	printf("\n");
-+	return 0;
-+}
-+
-+static void
-+su_file_push(void)
-+{
-+	static uint8_t pkt[512];
-+	unsigned total = 12u + su_file_len;
-+	unsigned left;
-+	unsigned n;
-+	unsigned i;
-+
-+	if (su_file_sent >= total) {
-+		(void)su_put32(pkt, 0, 12u);
-+		(void)su_put16(pkt, 4, 3u);
-+		(void)su_put16(pkt, 6, 0x2001u);
-+		(void)su_put32(pkt, 8, su_file_trans);
-+		(void)su_pipe_send(0x81u, pkt, 12u);
-+		su_file_on = 0;
-+		return;
-+	}
-+	left = total - su_file_sent;
-+	n = left > 512u ? 512u : left;
-+	if (su_file_sent == 0u) {
-+		(void)su_put32(pkt, 0, total);
-+		(void)su_put16(pkt, 4, 2u);
-+		(void)su_put16(pkt, 6, 0x1009u);
-+		(void)su_put32(pkt, 8, su_file_trans);
-+		for (i = 12u; i < n; i++) {
-+			pkt[i] = su_file_data[i - 12u];
-+		}
-+	} else {
-+		for (i = 0; i < n; i++) {
-+			pkt[i] = su_file_data[su_file_sent - 12u + i];
-+		}
-+	}
-+	su_file_sent += n;
-+	(void)su_pipe_send(0x81u, pkt, n);
-+}
-+
 +static void
 +su_ptp_command(const uint8_t *b, unsigned n)
 +{
 +	unsigned len, type, code, trans;
 +	static uint8_t info[400];
 +	unsigned o;
-+	static const unsigned ops[8] = {
-+		0x1001u, 0x1002u, 0x1003u, 0x1004u,
-+		0x1005u, 0x1007u, 0x1008u, 0x1009u
-+	};
++	static const unsigned ops[] = { 0x1001u, 0x1002u, 0x1003u, 0x1004u };
++	const unsigned count = sizeof(ops) / sizeof(ops[0]);
 +	unsigned i;
 +
 +	if (n < 12u) {
@@ -8875,7 +9863,7 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +	trans = su_get32(b + 8);
 +	printf("SONGYUAN DWC3: PTP len=%u type=%u code=%04x trans=%u\n",
 +	    len, type, code, trans);
-+	if (type != 1u) {
++	if (type != 1u || len != n || n > 32u || (n & 3u)) {
 +		return;
 +	}
 +	if (code == 0x1001u) {
@@ -8885,15 +9873,14 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +		o = su_put16(info, o, 0u);
 +		info[o++] = 0;
 +		o = su_put16(info, o, 0u);
-+		o = su_put32(info, o, 8u);
-+		for (i = 0; i < 8u; i++) {
++		o = su_put32(info, o, count);
++		for (i = 0; i < count; i++) {
 +			o = su_put16(info, o, ops[i]);
 +		}
 +		o = su_put32(info, o, 0u);
 +		o = su_put32(info, o, 0u);
 +		o = su_put32(info, o, 0u);
-+		o = su_put32(info, o, 1u);
-+		o = su_put16(info, o, 0x3000u);
++		o = su_put32(info, o, 0u);
 +		o = su_ptp_str(info, o, "songyuan");
 +		o = su_ptp_str(info, o, "songyuan");
 +		o = su_ptp_str(info, o, "1");
@@ -8922,85 +9909,8 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +		return;
 +	}
 +	if (code == 0x1004u) {
-+		o = su_put32(info, 0, 1u);
-+		o = su_put32(info, o, 0x00010001u);
-+		su_ptp_tx(2u, code, trans, info, o);
-+		su_ptp_follow = 1u;
-+		(void)su_put32(su_ptp_follow_buf, 0, 12u);
-+		(void)su_put16(su_ptp_follow_buf, 4, 3u);
-+		(void)su_put16(su_ptp_follow_buf, 6, 0x2001u);
-+		(void)su_put32(su_ptp_follow_buf, 8, trans);
-+		su_ptp_follow_len = 12u;
-+		return;
-+	}
-+	if (code == 0x1009u) {
-+		if (su_file_load() != 0) {
-+			su_ptp_response(0x2002u, trans);
-+			return;
-+		}
-+		su_file_trans = trans;
-+		su_file_sent = 0;
-+		su_file_on = 1;
-+		su_file_push();
-+		return;
-+	}
-+	if (code == 0x1005u) {
-+		o = su_put16(info, 0, 3u);
-+		o = su_put16(info, o, 2u);
-+		o = su_put16(info, o, 0u);
-+		o = su_put32(info, o, 9u);
-+		o = su_put32(info, o, 0u);
-+		o = su_put32(info, o, 9u);
-+		o = su_put32(info, o, 0u);
-+		o = su_put32(info, o, 1u);
-+		o = su_ptp_str(info, o, "songyuan");
-+		o = su_ptp_str(info, o, "songyuan");
-+		su_ptp_tx(2u, code, trans, info, o);
-+		su_ptp_follow = 1u;
-+		(void)su_put32(su_ptp_follow_buf, 0, 12u);
-+		(void)su_put16(su_ptp_follow_buf, 4, 3u);
-+		(void)su_put16(su_ptp_follow_buf, 6, 0x2001u);
-+		(void)su_put32(su_ptp_follow_buf, 8, trans);
-+		su_ptp_follow_len = 12u;
-+		return;
-+	}
-+	if (code == 0x1007u) {
-+		o = su_put32(info, 0, 1u);
-+		o = su_put32(info, o, 1u);
-+		su_ptp_tx(2u, code, trans, info, o);
-+		su_ptp_follow = 1u;
-+		(void)su_put32(su_ptp_follow_buf, 0, 12u);
-+		(void)su_put16(su_ptp_follow_buf, 4, 3u);
-+		(void)su_put16(su_ptp_follow_buf, 6, 0x2001u);
-+		(void)su_put32(su_ptp_follow_buf, 8, trans);
-+		su_ptp_follow_len = 12u;
-+		return;
-+	}
-+	if (code == 0x1008u) {
-+		unsigned sz = 0;
-+
-+		if (su_file_load() == 0) {
-+			sz = su_file_len;
-+		}
-+		o = su_put32(info, 0, 0x00010001u);
-+		o = su_put16(info, o, 0x3000u);
-+		o = su_put16(info, o, 0u);
-+		o = su_put32(info, o, sz);
-+		o = su_put16(info, o, 0u);
-+		o = su_put32(info, o, 0u);
-+		o = su_put32(info, o, 0u);
-+		o = su_put32(info, o, 0u);
-+		o = su_put32(info, o, 0u);
-+		o = su_put32(info, o, 0u);
-+		o = su_put32(info, o, 0u);
-+		o = su_put32(info, o, 0u);
-+		o = su_put16(info, o, 0u);
-+		o = su_put32(info, o, 0u);
-+		o = su_put32(info, o, 0u);
-+		o = su_ptp_str(info, o, "SystemVersion.plist");
-+		o = su_ptp_str(info, o, "");
-+		o = su_ptp_str(info, o, "");
-+		o = su_ptp_str(info, o, "");
++		/* No authorized media provider attached. Never export kernel files. */
++		o = su_put32(info, 0, 0u);
 +		su_ptp_tx(2u, code, trans, info, o);
 +		su_ptp_follow = 1u;
 +		(void)su_put32(su_ptp_follow_buf, 0, 12u);
@@ -9018,6 +9928,7 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +/* All USB state is owned by the single DWC3 event worker. */
 +#define SU_MUX_SLOTS 8u
 +#define SU_MUX_QUEUE 64u
++#define SU_MUX_DATA (512u - 16u - 20u - 1u)
 +static struct {
 +	unsigned size;
 +	uint8_t bytes[512];
@@ -9040,11 +9951,1001 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +	uint32_t our;
 +	uint32_t their;
 +	unsigned fin_pending;
++	unsigned write_shutdown;
++	uint64_t fin_deadline;
 +	unsigned initial;
 +	unsigned wait_ticks;
++	uint64_t wait_min;
++	unsigned long long to_peer, from_peer;
 +	unsigned room;
++	uint32_t last_ack;
++	uint64_t handoff_generation, connected_generation;
++	uint64_t media_owner, media_control;
 +};
 +static struct su_channel su_channels[SU_MUX_SLOTS];
++
++/*
++ * The native service manager owns the decision to listen. Never parse TLS,
++ * take a port from USB data, or keep a socket reference in the grant table.
++ * The syscall observer publishes value snapshots only. The DWC3 worker
++ * exclusively owns the channel array and claims each grant at most once.
++ */
++struct su_service_offer {
++	unsigned stage, reserved, receiver;
++	uint64_t control;
++	uint64_t generation;
++	uint64_t expires;
++	uint64_t process;
++	pid_t pid;
++	int fd;
++	uint16_t port;
++	uint16_t accepted_peer;
++	uint64_t accepted_generation;
++	int accepted_fd;
++};
++static struct su_service_offer su_offers[SU_MUX_SLOTS];
++static uint64_t su_controls[SU_MUX_SLOTS];
++/* This table is for correlation only. Never use it to admit a service. */
++static uint64_t su_io_tokens[SU_MUX_SLOTS];
++static uint64_t su_control_serial;
++/* Never drop a fileport notification because a service claim is in progress.
++ * Only bounded offer/read tables, timer reads and atomic tokens are accessed
++ * in this section. No socket, proc, fd or MAC locks may be acquired here. */
++static LCK_GRP_DECLARE(su_offer_group, "songyuan_usb_offer");
++static LCK_SPIN_DECLARE(su_offer_lock, &su_offer_group);
++
++static int
++su_retire_offer(int same_control, int has_reservation, int reserved, int same_socket, int same_port)
++{
++	return same_control || (has_reservation && reserved && same_socket && same_port);
++}
++static uint64_t su_active_media[SU_MUX_SLOTS];
++static uint64_t su_media_controls[SU_MUX_SLOTS];
++
++static uint64_t
++su_control_for(uint16_t peer)
++{
++	for (unsigned i = 0; i < SU_MUX_SLOTS; i++) {
++		uint64_t v = __atomic_load_n(&su_controls[i], __ATOMIC_ACQUIRE);
++		if (v && (uint16_t)v == peer) {
++			return v;
++		}
++	}
++	return 0;
++}
++
++int songyuan_media_active(uint64_t);
++int
++songyuan_media_active(uint64_t owner)
++{
++	if (!owner) {
++		return 0;
++	}
++	for (unsigned i = 0; i < SU_MUX_SLOTS; ++i) {
++		uint64_t a = __atomic_load_n(&su_active_media[i], __ATOMIC_ACQUIRE);
++		if (owner != a) {
++			continue;
++		}
++		uint64_t c = __atomic_load_n(&su_media_controls[i], __ATOMIC_ACQUIRE);
++		if (c && su_control_for((uint16_t)c) == c &&
++		    __atomic_load_n(&su_active_media[i], __ATOMIC_ACQUIRE) == owner) {
++			return 1;
++		}
++	}
++	return 0;
++}
++
++static void
++su_publish_media(struct su_channel *ch)
++{
++	if (ch->tcp != 2 || !ch->so || !ch->media_owner || !ch->media_control ||
++	    su_control_for((uint16_t)ch->media_control) != ch->media_control) {
++		return;
++	}
++	unsigned i = (unsigned)(ch - su_channels);
++	__atomic_store_n(&su_media_controls[i], ch->media_control, __ATOMIC_RELEASE);
++	__atomic_store_n(&su_active_media[i], ch->media_owner, __ATOMIC_RELEASE);
++}
++
++/* Set the generation before submitting the first byte. lockdownd
++ * may already be waiting on its second read when we drain its first reply.
++ * Only the bidirectional check below publishes a routable control. */
++static void
++su_prepare_control(struct su_channel *ch)
++{
++	if (ch->dport != 62078 || !ch->so) {
++		return;
++	}
++	unsigned i = (unsigned)(ch - su_channels);
++	if (__atomic_load_n(&su_io_tokens[i], __ATOMIC_RELAXED)) {
++		return;
++	}
++	socket_lock(ch->so, 1);
++	struct inpcb *inp = sotoinpcb(ch->so);
++	uint16_t local = inp ? inp->inp_lport : 0;
++	socket_unlock(ch->so, 1);
++	if (local) {
++		lck_spin_lock(&su_offer_lock);
++		if (!__atomic_load_n(&su_io_tokens[i], __ATOMIC_RELAXED)) {
++			uint64_t token = (++su_control_serial << 16) | local;
++			__atomic_store_n(&su_io_tokens[i], token, __ATOMIC_RELEASE);
++		}
++		lck_spin_unlock(&su_offer_lock);
++	}
++}
++
++static void
++su_publish_control(struct su_channel *ch)
++{
++	if (ch->dport != 62078 || !ch->to_peer || !ch->from_peer || !ch->so) {
++		return;
++	}
++	su_prepare_control(ch);
++	unsigned i = (unsigned)(ch - su_channels);
++	if (__atomic_load_n(&su_controls[i], __ATOMIC_RELAXED)) {
++		return;
++	}
++	lck_spin_lock(&su_offer_lock);
++	uint64_t token = __atomic_load_n(&su_io_tokens[i], __ATOMIC_ACQUIRE);
++	if (token && !__atomic_load_n(&su_controls[i], __ATOMIC_RELAXED)) {
++		__atomic_store_n(&su_controls[i], token, __ATOMIC_RELEASE);
++	}
++	lck_spin_unlock(&su_offer_lock);
++}
++
++/* Called with the socket locked. No lock acquisition or port-only fallback. */
++uint64_t songyuan_ld_generation(unsigned);
++uint64_t
++songyuan_ld_generation(unsigned peer)
++{
++	uint16_t port = htons((uint16_t)peer);
++	uint64_t found = 0;
++	for (unsigned i = 0; i < SU_MUX_SLOTS; i++) {
++		uint64_t token = __atomic_load_n(&su_io_tokens[i], __ATOMIC_ACQUIRE);
++		if (token && (uint16_t)token == port) {
++			if (found) {
++				return 0;
++			}
++			found = token;
++		}
++	}
++	return found;
++}
++
++static int
++su_file_owner(proc_t p, unsigned role)
++{
++	/* LC_UUID in the project's 20F66 image. Reject other builds. */
++	static const uint8_t expected[16] = {
++		0xd1,0x70,0x1f,0x36,0xc3,0xa6,0x3f,0x21,
++		0x97,0x51,0x37,0xf1,0xb5,0xcd,0x6c,0xd5
++	};
++	static const uint8_t receiver[16] = { 0x5e, 0x7d, 0xeb, 0xb2, 0xf0, 0x51, 0x32, 0x0d, 0xa2, 0x39, 0x9a, 0x73, 0x76, 0xfb, 0x1d, 0xed };
++	static const uint8_t documents[16] = { 0x30, 0xb9, 0x14, 0xd3, 0x0c, 0x03, 0x31, 0xd4, 0xbc, 0x28, 0xb2, 0x85, 0xa2, 0x3e, 0x42, 0x62 };
++	/* The system notification proxy relays request_pair. Both variants
++	 * are selected by lockdownd. This role never grants media access. */
++	static const uint8_t notifications[16] = { 0xe3, 0xc0, 0x2a, 0xd3, 0x98, 0x9e, 0x3d, 0xb7, 0x9f, 0x40, 0x18, 0xc2, 0x5e, 0x86, 0xce, 0x4b };
++	const uint8_t *identity;
++	const char *image;
++	switch (role) {
++	case 0:
++		identity = expected;
++		image = "/usr/libexec/lockdownd";
++		break;
++	case 1:
++		identity = receiver;
++		image = "/usr/libexec/afcd";
++		break;
++	case 2:
++		identity = documents;
++		image = "/usr/libexec/mobile_house_arrest";
++		break;
++	case 3:
++		identity = notifications;
++		image = "/usr/libexec/notification_proxy";
++		break;
++	default:
++		return 0;
++	}
++	uint8_t uuid[16] = {0};
++	proc_getexecutableuuid(p, uuid, sizeof(uuid));
++	if (memcmp(uuid, identity, sizeof(uuid)) != 0) {
++		return 0;
++	}
++	vnode_t vn = proc_getexecutablevnode(p);
++	if (!vn) {
++		return 0;
++	}
++	char path[MAXPATHLEN];
++	int n = sizeof(path);
++	int ok = vn_getpath(vn, path, &n) == 0 &&
++	    strcmp(path, image) == 0;
++	vnode_put(vn);
++	return ok;
++}
++
++/* 140 A: print only. Do not change mux roles, packets, PHY, or files. */
++static unsigned su_probe_reject_n;
++static unsigned su_probe_b_n;
++static unsigned su_probe_c_n;
++
++static void
++su_probe_receiver(proc_t p)
++{
++	if (su_probe_reject_n >= 8) {
++		return;
++	}
++	su_probe_reject_n++;
++	uint8_t uuid[16] = {0};
++	char path[MAXPATHLEN];
++	int n = sizeof(path);
++	proc_getexecutableuuid(p, uuid, sizeof(uuid));
++	path[0] = 0;
++	vnode_t vn = proc_getexecutablevnode(p);
++	if (vn) {
++		if (vn_getpath(vn, path, &n) != 0) {
++			path[0] = 0;
++		}
++		vnode_put(vn);
++	}
++	printf("SONGYUAN PROBE_A: n=%u pid=%d path=%s uuid=%02x%02x%02x%02x%02x%02x%02x%02x%02x%02x%02x%02x%02x%02x%02x%02x\n",
++	    su_probe_reject_n, (int)proc_pid(p), path[0] ? path : "-",
++	    uuid[0], uuid[1], uuid[2], uuid[3], uuid[4], uuid[5], uuid[6], uuid[7],
++	    uuid[8], uuid[9], uuid[10], uuid[11], uuid[12], uuid[13], uuid[14], uuid[15]);
++}
++
++static void
++su_probe_one_path(const char *tag, const char *path)
++{
++	vnode_t vp = NULLVP;
++	int err = vnode_lookup(path, 0, &vp, vfs_context_kernel());
++	if (err == 0 && vp) {
++		vnode_put(vp);
++	}
++	if (tag[0] == 'B') {
++		printf("SONGYUAN PROBE_B: path=%s err=%d\n", path, err);
++	} else {
++		printf("SONGYUAN PROBE_C: path=%s err=%d\n", path, err);
++	}
++}
++
++static void
++su_probe_media(const char *tag, const char *when)
++{
++	unsigned *slot = tag[0] == 'B' ? &su_probe_b_n : &su_probe_c_n;
++	if (*slot >= 1) {
++		return;
++	}
++	(*slot)++;
++	if (tag[0] == 'B') {
++		printf("SONGYUAN PROBE_B: when=%s n=%u\n", when, *slot);
++	} else {
++		printf("SONGYUAN PROBE_C: when=%s n=%u\n", when, *slot);
++	}
++	su_probe_one_path(tag, "/private/var/mobile/Media");
++	su_probe_one_path(tag, "/private/var/mobile/Media/Downloads");
++	su_probe_one_path(tag, "/private/var/mobile/Library/Preferences");
++	su_probe_one_path(tag, "/private/var/mobile/Media/Downloads/songyuan-usb-log.txt");
++}
++
++/* 141 B: write the 4 MiB kernel ring to an AFC-readable Downloads file.
++ * Do not change PHY, packets, UCSI, or the mux receiver list. */
++#define SU_USBLOG_DIR	"/private/var/mobile/Media/Downloads"
++#define SU_USBLOG_FILE	"/private/var/mobile/Media/Downloads/songyuan-usb-log.txt"
++#define SU_USBLOG_SIZE	(4u << 20)
++
++static int su_usblog_chan;
++static unsigned su_usblog_started;
++static unsigned su_usblog_ok;
++static unsigned su_usblog_fail;
++
++static void
++su_usblog_sleep(unsigned ms)
++{
++	uint64_t deadline;
++	clock_interval_to_deadline(ms, NSEC_PER_MSEC, &deadline);
++	(void)assert_wait_deadline(&su_usblog_chan, THREAD_UNINT, deadline);
++	thread_block(THREAD_CONTINUE_NULL);
++}
++
++static int
++su_usblog_ensure_dir(void)
++{
++	vnode_t vp = NULLVP;
++	int err = vnode_lookup(SU_USBLOG_DIR, 0, &vp, vfs_context_kernel());
++	if (err == 0 && vp) {
++		vnode_put(vp);
++		return 0;
++	}
++	err = pandora_mkdir(SU_USBLOG_DIR, 0755);
++	if (err == EEXIST) {
++		return 0;
++	}
++	return err;
++}
++
++static int
++su_usblog_write_once(void)
++{
++	vfs_context_t ctx = vfs_context_kernel();
++	int err = su_usblog_ensure_dir();
++	if (err) {
++		return err;
++	}
++	char *buf = kalloc_data(SU_USBLOG_SIZE, Z_WAITOK);
++	if (!buf) {
++		return ENOMEM;
++	}
++	uint64_t pos = 0;
++	uint32_t n = 0;
++	for (;;) {
++		uint32_t room = SU_USBLOG_SIZE - n;
++		uint32_t got;
++		if (room == 0) {
++			break;
++		}
++		got = sweet_log_copy(&pos, buf + n, room);
++		if (got == 0) {
++			break;
++		}
++		n += got;
++	}
++	vnode_t vp = NULLVP;
++	err = vnode_open(SU_USBLOG_FILE, FWRITE | O_CREAT | O_TRUNC, 0644, 0, &vp, ctx);
++	if (!err) {
++		int resid = 0;
++		err = vn_rdwr(UIO_WRITE, vp, (caddr_t)buf, (int)n, 0, UIO_SYSSPACE, IO_SYNC,
++		    vfs_context_ucred(ctx), &resid, vfs_context_proc(ctx));
++		if (!err && resid) {
++			err = EIO;
++		}
++		int cerr = vnode_close(vp, FWRITE, ctx);
++		if (!err) {
++			err = cerr;
++		}
++	}
++	kfree_data(buf, SU_USBLOG_SIZE);
++	if (!err) {
++		su_usblog_ok++;
++		if (su_usblog_ok <= 3u || (su_usblog_ok % 6u) == 0) {
++			printf("SONGYUAN USBLOG: wrote n=%u bytes=%u\n", su_usblog_ok, n);
++		}
++	}
++	return err;
++}
++
++static void
++su_usblog_thread(void *arg, wait_result_t result)
++{
++	(void)arg;
++	(void)result;
++	for (int i = 0; i < 600; i++) {
++		vnode_t vp = NULLVP;
++		int err = vnode_lookup("/private/var", 0, &vp, vfs_context_kernel());
++		if (err == 0 && vp) {
++			vnode_put(vp);
++			break;
++		}
++		su_usblog_sleep(500);
++	}
++	for (;;) {
++		int err = su_usblog_write_once();
++		if (err) {
++			if (su_usblog_fail < 8u) {
++				su_usblog_fail++;
++				printf("SONGYUAN USBLOG: write err=%d n=%u\n", err, su_usblog_fail);
++			}
++			su_usblog_sleep(2000);
++		} else {
++			su_usblog_sleep(10000);
++		}
++	}
++}
++
++static void
++su_usblog_start(void)
++{
++	thread_t th;
++	if (su_usblog_started) {
++		return;
++	}
++	su_usblog_started = 1;
++	if (kernel_thread_start(su_usblog_thread, NULL, &th) == KERN_SUCCESS) {
++		thread_deallocate(th);
++	} else {
++		printf("SONGYUAN USBLOG: thread start failed\n");
++	}
++}
++
++static int
++su_ipv4_tcp(struct socket *so)
++{
++	return so && so->so_type == SOCK_STREAM && so->so_proto &&
++	    so->so_proto->pr_protocol == IPPROTO_TCP &&
++	    so->so_proto->pr_domain &&
++	    so->so_proto->pr_domain->dom_family == AF_INET;
++}
++
++/* Called with socket locked, including during the second check at SYN. */
++static uint16_t
++su_listening_port(struct socket *so)
++{
++	struct inpcb *inp = sotoinpcb(so);
++	if (!inp || !(so->so_options & SO_ACCEPTCONN) ||
++	    (so->so_options & SO_REUSEPORT) || !(inp->inp_flags & INP_ANONPORT) ||
++	    inp->inp_fport || (inp->inp_laddr.s_addr != htonl(INADDR_LOOPBACK) &&
++	    inp->inp_laddr.s_addr != htonl(INADDR_ANY))) {
++		return 0;
++	}
++	uint16_t port = ntohs(inp->inp_lport);
++	return (port >= IPPORT_HIFIRSTAUTO && port != 62078) ? port : 0;
++}
++
++/* A response on a different stream must never authorize an unrelated
++ * port. Correlate metadata only, never the application or TLS bytes.
++ * A fresh unanswered read can disambiguate multiple USB control FDs only
++ * if it belongs to the very thread issuing listen. */
++struct su_pending_read {
++	uint64_t token, thread, process, expires;
++};
++static struct su_pending_read su_reads[SU_MUX_SLOTS];
++/* su_offer_lock also orders control publication, I/O metadata and close. */
++
++static int
++su_pick_control(unsigned total, unsigned pending, int same_thread)
++{
++	if (total == 1) {
++		return 1;
++	}
++	if (total > 1 && pending == 1 && same_thread) {
++		return 2;
++	}
++	return 0;
++}
++
++/* A no-progress retry must neither erase nor extend an existing read.
++ * A zero result for a positive-length request is still EOF. */
++static int
++su_preserve_read(int reading, long long count, int error)
++{
++	return reading && count == 0 && (error == EWOULDBLOCK || error == EINTR);
++}
++
++static void
++su_note_io(unsigned peer, uint64_t token, const char *op, long long count, int error)
++{
++	if (!peer || (strcmp(op, "read") && strcmp(op, "write"))) {
++		return;
++	}
++	if (su_preserve_read(!strcmp(op, "read"), count, error)) {
++		return;
++	}
++	/* A late close/read/write cannot claim a later use of this port. */
++	if (!token || (uint16_t)token != htons((uint16_t)peer)) {
++		return;
++	}
++	struct su_pending_read event = {0};
++	if (!error && count > 0 && !strcmp(op, "read")) {
++		event.token = token;
++		event.thread = thread_tid(current_thread());
++		event.process = proc_uniqueid(current_proc());
++		clock_interval_to_deadline(2, NSEC_PER_SEC, &event.expires);
++	}
++	lck_spin_lock(&su_offer_lock);
++	for (unsigned i = 0; i < SU_MUX_SLOTS; i++) {
++		/* A second read can finish while the first reply still waits in
++		 * the socket. Record it against the generation assigned before
++		 * send. Only su_controls authorizes a bidirectional connection. */
++		if (__atomic_load_n(&su_io_tokens[i], __ATOMIC_ACQUIRE) == token) {
++			su_reads[i] = event;
++			break;
++		}
++	}
++	lck_spin_unlock(&su_offer_lock);
++}
++
++/* The caller has checked that the candidate list contains distinct,
++ * currently live USB control generations. Never guess among two reads. */
++static uint64_t
++su_match_control(const uint64_t *list, unsigned n, const struct su_pending_read *reads,
++    unsigned slots, uint64_t now, uint64_t thread, uint64_t process)
++{
++	if (!n || n > slots) {
++		return 0;
++	}
++	if (n == 1) {
++		return list[0];
++	}
++	unsigned pending = 0;
++	int same_thread = 0;
++	uint64_t token = 0;
++	for (unsigned i = 0; i < slots; ++i) {
++		if (!reads[i].token || reads[i].expires <= now) {
++			continue;
++		}
++		for (unsigned k = 0; k < n; ++k) {
++			if (reads[i].token == list[k]) {
++				pending = pending + 1;
++				token = reads[i].token;
++				same_thread = reads[i].thread == thread && reads[i].process == process;
++				break;
++			}
++		}
++	}
++	return su_pick_control(n, pending, same_thread) == 2 ? token : 0;
++}
++
++static uint64_t
++su_choose_control(const uint64_t *list, unsigned n, proc_t p)
++{
++	if (!n || n > SU_MUX_SLOTS) {
++		return 0;
++	}
++	uint64_t thread = thread_tid(current_thread());
++	uint64_t process = proc_uniqueid(p);
++	uint64_t token = 0;
++	lck_spin_lock(&su_offer_lock);
++	int live = 1;
++	for (unsigned k = 0; k < n; ++k) {
++		if (!list[k] || su_control_for((uint16_t)list[k]) != list[k]) {
++			live = 0;
++			break;
++		}
++	}
++	if (live) {
++		token = su_match_control(list, n, su_reads, SU_MUX_SLOTS,
++		    mach_absolute_time(), thread, process);
++	}
++	if (token) {
++		for (unsigned i = 0; i < SU_MUX_SLOTS; ++i) {
++			if (su_reads[i].token == token) {
++				bzero(&su_reads[i], sizeof(su_reads[i]));
++				break;
++			}
++		}
++	}
++	lck_spin_unlock(&su_offer_lock);
++	return token;
++}
++
++/* Only examine the current service manager's own descriptors. Reject
++ * ambiguous sessions rather than attributing another client's listener. */
++static int
++su_next_socket(proc_t p, int *cursor, int end)
++{
++	/* Walk holes in small batches. Never retain a fileproc after unlocking.
++	 * Caller must independently acquire and verify the returned descriptor.
++	 * A changed upper bound invalidates discovery, not a partial match. */
++	while (*cursor < end) {
++		proc_fdlock(p);
++		if (p->p_fd.fd_afterlast != end || p->p_fd.fd_nfiles < end) {
++			proc_fdunlock(p);
++			return -2;
++		}
++		for (unsigned n = 0; n < 128 && *cursor < end; ++n) {
++			int fd = (*cursor)++;
++			if (p->p_fd.fd_ofileflags[fd] & UF_RESERVED) continue;
++			struct fileproc *fp = p->p_fd.fd_ofiles[fd];
++			if (fp && fp->fp_glob && FILEGLOB_DTYPE(fp->fp_glob) == DTYPE_SOCKET) {
++				proc_fdunlock(p);
++				return fd;
++			}
++		}
++		proc_fdunlock(p);
++	}
++	return -1;
++}
++
++static uint64_t
++su_accepted_control(proc_t p)
++{
++	uint64_t list[SU_MUX_SLOTS];
++	unsigned n = 0;
++	proc_fdlock(p);
++	int end = p->p_fd.fd_afterlast;
++	proc_fdunlock(p);
++	int cursor = 0;
++	for (unsigned probes = 0; ; ++probes) {
++		int fd = su_next_socket(p, &cursor, end);
++		if (fd == -1) break;
++		if (fd < 0 || probes >= 512) return 0;
++		struct socket *so = NULL;
++		if (file_socket(fd, &so)) {
++			continue;
++		}
++		int control = 0;
++		uint64_t token = 0;
++		if (so && so->so_type == SOCK_STREAM && so->so_proto &&
++		    so->so_proto->pr_protocol == IPPROTO_TCP) {
++			socket_lock(so, 1);
++			struct inpcb *inp = sotoinpcb(so);
++			if (inp && inp->inp_lport == htons(62078) && inp->inp_fport &&
++			    (so->so_state & SS_ISCONNECTED)) {
++				control = 1;
++				if (su_ipv4_tcp(so) &&
++				    inp->inp_laddr.s_addr == htonl(INADDR_LOOPBACK) &&
++				    inp->inp_faddr.s_addr == htonl(INADDR_LOOPBACK)) {
++					token = su_control_for(inp->inp_fport);
++				}
++			}
++			socket_unlock(so, 1);
++		}
++		file_drop(fd);
++		if (control) {
++			if (!token || n == SU_MUX_SLOTS) {
++				return 0;
++			}
++			for (unsigned k = 0; k < n; k++) {
++				if (list[k] == token) {
++					return 0;
++				}
++			}
++			list[n++] = token;
++		}
++	}
++	proc_fdlock(p);
++	int stable = p->p_fd.fd_afterlast == end;
++	proc_fdunlock(p);
++	return stable ? su_choose_control(list, n, p) : 0;
++}
++
++void songyuan_service_listen(int fd, struct socket *so);
++void
++songyuan_service_listen(int fd, struct socket *so)
++{
++	if (!su_ipv4_tcp(so) || fd < 0) {
++		return;
++	}
++	struct su_service_offer item = {0};
++	socket_lock(so, 1);
++	item.port = su_listening_port(so);
++	item.generation = so->so_gencnt;
++	socket_unlock(so, 1);
++	proc_t p = current_proc();
++	if (!item.port || !item.generation || !su_file_owner(p, 0)) {
++		return;
++	}
++	item.control = su_accepted_control(p);
++	if (!item.control) {
++		printf("SONGYUAN DWC3: MUX_SERVICE no unique USB control\n");
++		return;
++	}
++	item.pid = proc_pid(p);
++	item.process = proc_uniqueid(p);
++	item.fd = fd;
++	clock_interval_to_deadline(15, NSEC_PER_SEC, &item.expires);
++	lck_spin_lock(&su_offer_lock);
++	uint64_t now = mach_absolute_time();
++	struct su_service_offer *slot = NULL;
++	for (unsigned i = 0; i < SU_MUX_SLOTS; i++) {
++		struct su_service_offer *s = &su_offers[i];
++		if (s->generation == item.generation) {
++			slot = NULL;
++			break;
++		}
++		if (s->port == item.port) {
++			slot = s;
++			break;
++		}
++		if (!slot && (!s->port || now >= s->expires ||
++		    su_control_for((uint16_t)s->control) != s->control)) {
++			slot = s;
++		}
++	}
++	if (slot && now < item.expires && su_control_for((uint16_t)item.control) == item.control) {
++		*slot = item;
++	} else {
++		slot = NULL;
++	}
++	lck_spin_unlock(&su_offer_lock);
++	if (slot) {
++		printf("SONGYUAN DWC3: MUX_SERVICE offer port=%u\n", (unsigned)item.port);
++	}
++}
++
++/*
++ * The offer is created by the native listener, never by fileport import.
++ * Both sender and receiver must expose the same live socket generation.
++ * A queued SYN may wait for this handoff, never for another listener.
++ */
++static int
++su_transfer_step(unsigned stage, int sending, int same_sender, int approved_receiver)
++{
++	if (sending && same_sender && (stage == 0 || stage == 1)) {
++		return 1;
++	}
++	if (!sending && stage == 1 && approved_receiver) {
++		return 2;
++	}
++	return 0;
++}
++
++/* 0 deny, 1 consume a verified receiver, 2 wait for transfer,
++ * 3 connect to the original listener once and retain its transfer identity.
++ * There is no media access in state 3. A later import must still prove
++ * the exact socket, control token, receiving process and executable. */
++static int
++su_offer_action(unsigned stage, int live, int reserved, int resuming, int exact)
++{
++	if (!live || reserved != resuming || (resuming && !exact)) {
++		return 0;
++	}
++	if (stage == 0) {
++		return resuming ? 2 : 3;
++	}
++	return stage == 1 ? 2 : (stage == 2 ? 1 : 0);
++}
++
++void songyuan_usb_fileport(proc_t p, struct fileglob *fg, int fd, int sending);
++void
++songyuan_usb_fileport(proc_t p, struct fileglob *fg, int fd, int sending)
++{
++	if (p != current_proc() || !fg || fd < 0 || FILEGLOB_DTYPE(fg) != DTYPE_SOCKET) {
++		return;
++	}
++	struct socket *so = fg_get_data(fg);
++	if (!su_ipv4_tcp(so)) {
++		return;
++	}
++	socket_lock(so, 1);
++	uint16_t port = su_listening_port(so);
++	uint64_t generation = so->so_gencnt;
++	socket_unlock(so, 1);
++	if (!port || !generation) {
++		return;
++	}
++	unsigned role = sending ? 0 : 1;
++	if (sending) {
++		if (!su_file_owner(p, 0)) {
++			return;
++		}
++	} else {
++		while (role <= 3 && !su_file_owner(p, role)) {
++			++role;
++		}
++		if (role > 3) {
++			su_probe_receiver(p);
++			su_probe_media("C", "reject");
++			return;
++		}
++	}
++	uint64_t process = proc_uniqueid(p);
++	pid_t pid = proc_pid(p);
++	unsigned advanced = 0;
++	lck_spin_lock(&su_offer_lock);
++	for (unsigned i = 0; i < SU_MUX_SLOTS; i++) {
++		struct su_service_offer *offer = &su_offers[i];
++		if (offer->accepted_generation || offer->port != port || offer->generation != generation ||
++		    mach_absolute_time() >= offer->expires ||
++		    !offer->control || su_control_for((uint16_t)offer->control) != offer->control) {
++			continue;
++		}
++		int sender = offer->pid == pid && offer->process == process;
++		advanced = su_transfer_step(offer->stage, sending, sender, !sending && !sender);
++		if (advanced == 2) {
++			offer->receiver = role;
++			offer->process = process;
++			offer->pid = pid;
++			offer->fd = fd;
++		}
++		if (advanced) {
++			offer->stage = advanced;
++		}
++		break;
++	}
++	lck_spin_unlock(&su_offer_lock);
++	if (advanced) {
++		printf("SONGYUAN DWC3: MUX_HANDOFF stage=%u port=%u\n", advanced, (unsigned)port);
++		if (advanced == 2) {
++			su_probe_media("B", "stage2");
++		}
++	}
++}
++
++/* The listener can close immediately after accept. Record only values
++ * while head and child are locked. Publish after successful copyout and
++ * fd release. The worker still has to validate the actual live child. */
++static uint16_t
++su_loopback_peer(struct socket *so, uint16_t local)
++{
++	if (!local || !su_ipv4_tcp(so) || !(so->so_state & SS_ISCONNECTED) ||
++	    (so->so_options & SO_ACCEPTCONN)) {
++		return 0;
++	}
++	struct inpcb *inp = sotoinpcb(so);
++	if (!inp || ntohs(inp->inp_lport) != local ||
++	    inp->inp_laddr.s_addr != htonl(INADDR_LOOPBACK) ||
++	    inp->inp_faddr.s_addr != htonl(INADDR_LOOPBACK)) {
++		return 0;
++	}
++	return ntohs(inp->inp_fport);
++}
++
++uint32_t songyuan_service_tuple(struct socket *, struct socket *);
++uint32_t
++songyuan_service_tuple(struct socket *head, struct socket *child)
++{
++	if (!su_ipv4_tcp(head)) {
++		return 0;
++	}
++	uint16_t port = su_listening_port(head);
++	uint16_t peer = su_loopback_peer(child, port);
++	return peer ? ((uint32_t)port << 16) | peer : 0;
++}
++
++void songyuan_service_accepted(uint32_t, uint64_t, uint64_t, int);
++void
++songyuan_service_accepted(uint32_t pair, uint64_t listener, uint64_t child, int fd)
++{
++	if (!(pair >> 16) || !(uint16_t)pair || !listener || !child || fd < 0) {
++		return;
++	}
++	proc_t p = current_proc();
++	pid_t pid = proc_pid(p);
++	uint64_t process = proc_uniqueid(p);
++	lck_spin_lock(&su_offer_lock);
++	for (unsigned i = 0; i < SU_MUX_SLOTS; i++) {
++		struct su_service_offer *s = &su_offers[i];
++		if (!s->reserved || s->generation != listener || s->port != pair >> 16 ||
++		    s->pid != pid || s->process != process || s->accepted_generation ||
++		    !s->control || su_control_for((uint16_t)s->control) != s->control ||
++		    mach_absolute_time() >= s->expires ||
++		    !((s->stage == 0 && !s->receiver) ||
++		    (s->stage == 2 && s->receiver >= 1 && s->receiver <= 3))) {
++			continue;
++		}
++		s->accepted_peer = (uint16_t)pair;
++		s->accepted_generation = child;
++		s->accepted_fd = fd;
++		break;
++	}
++	lck_spin_unlock(&su_offer_lock);
++}
++
++static uint16_t
++su_local_endpoint(struct su_channel *ch)
++{
++	socket_lock(ch->so, 1);
++	struct inpcb *inp = sotoinpcb(ch->so);
++	uint16_t local = inp ? ntohs(inp->inp_lport) : 0;
++	if (su_loopback_peer(ch->so, local) != ch->dport) {
++		local = 0;
++	}
++	socket_unlock(ch->so, 1);
++	return local;
++}
++
++/* Recheck the exact process, file and socket generation. Keep that file
++ * alive until the single local connection attempt has been submitted. */
++static struct fileglob *
++su_claim_endpoint(uint16_t port, uint16_t local, proc_t *owner, uint64_t *waiting,
++    uint64_t *media_owner, uint64_t *media_control, uint64_t *connected)
++{
++	uint64_t previous = *waiting;
++	*waiting = 0;
++	struct su_service_offer item = {0};
++	if (port < IPPORT_HIFIRSTAUTO) {
++		printf("SONGYUAN DWC3: MUX_REJECT range port=%u\n", (unsigned)port);
++		return NULL;
++	}
++	lck_spin_lock(&su_offer_lock);
++	for (unsigned i = 0; i < SU_MUX_SLOTS; i++) {
++		if (su_offers[i].port == port) {
++			struct su_service_offer *s = &su_offers[i];
++			int live = s->control && mach_absolute_time() < s->expires &&
++			    su_control_for((uint16_t)s->control) == s->control;
++			int action = su_offer_action(s->stage, live, s->reserved != 0,
++			    previous != 0, previous == s->generation);
++			if (local) {
++				/* No second connection. A matching generation alone is not
++				 * sufficient when the initial listener is no longer owned. */
++				if (!previous || !live || !s->reserved || s->generation != previous) {
++					action = 0;
++				} else if (!s->accepted_generation) {
++					action = 2;
++				} else {
++					action = s->accepted_peer == local ? 1 : 0;
++					if (!action) {
++						bzero(s, sizeof(*s));
++					}
++				}
++			}
++			if (action == 2) {
++				s->reserved = 1;
++				*waiting = s->generation;
++			} else if (action == 3 && connected) {
++				item = *s;
++				s->reserved = 1;
++				*connected = item.generation;
++			} else if (action == 1) {
++				item = *s;
++				bzero(s, sizeof(*s));
++			} else if (!live) {
++				s->port = 0;
++			}
++			break;
++		}
++	}
++	lck_spin_unlock(&su_offer_lock);
++	if (*waiting) {
++		return NULL;
++	}
++	if (!item.control) {
++		printf("SONGYUAN DWC3: MUX_REJECT no-offer port=%u\n", (unsigned)port);
++		return NULL;
++	}
++	if (su_control_for((uint16_t)item.control) != item.control) {
++		printf("SONGYUAN DWC3: MUX_REJECT stale-control port=%u\n", (unsigned)port);
++		return NULL;
++	}
++	if (mach_absolute_time() >= item.expires) {
++		printf("SONGYUAN DWC3: MUX_REJECT expired port=%u\n", (unsigned)port);
++		return NULL;
++	}
++	proc_t p = proc_find(item.pid);
++	if (!p) {
++		printf("SONGYUAN DWC3: MUX_REJECT owner-gone port=%u\n", (unsigned)port);
++		return NULL;
++	}
++	if (proc_uniqueid(p) != item.process || !su_file_owner(p, item.receiver)) {
++		proc_rele(p);
++		printf("SONGYUAN DWC3: MUX_REJECT owner-changed port=%u\n", (unsigned)port);
++		return NULL;
++	}
++	proc_fdlock(p);
++	int end = p->p_fd.fd_afterlast;
++	proc_fdunlock(p);
++	int preferred = local ? item.accepted_fd : item.fd;
++	int cursor = 0;
++	for (unsigned probe = 0; probe <= 512; ++probe) {
++		int fd = !probe ? preferred : su_next_socket(p, &cursor, end);
++		if (probe && fd < 0) break;
++		if (fd < 0 || (probe && fd == preferred)) continue;
++		struct fileglob *fg = NULL;
++		proc_fdlock(p);
++		if (fd < p->p_fd.fd_nfiles && !(p->p_fd.fd_ofileflags[fd] & UF_RESERVED)) {
++			struct fileproc *fp = p->p_fd.fd_ofiles[fd];
++			if (fp && fp->fp_glob && FILEGLOB_DTYPE(fp->fp_glob) == DTYPE_SOCKET) {
++				fg = fp->fp_glob;
++				fg_ref(p, fg);
++			}
++		}
++		proc_fdunlock(p);
++		if (!fg) {
++			continue;
++		}
++		struct socket *so = fg_get_data(fg);
++		if (su_ipv4_tcp(so)) {
++			socket_lock(so, 1);
++			int valid = local ?
++			    (so->so_gencnt == item.accepted_generation && su_loopback_peer(so, port) == local) :
++			    (so->so_gencnt == item.generation && su_listening_port(so) == port);
++			socket_unlock(so, 1);
++			if (valid && mach_absolute_time() < item.expires &&
++			    su_control_for((uint16_t)item.control) == item.control &&
++			    su_file_owner(p, item.receiver)) {
++				if (item.stage == 2 && item.receiver == 1) {
++					*media_owner = item.process;
++					*media_control = item.control;
++				}
++				*owner = p;
++				return fg;
++			}
++		}
++		fg_drop(p, fg);
++	}
++	printf("SONGYUAN DWC3: MUX_REJECT listener-unavailable port=%u\n", (unsigned)port);
++	proc_rele(p);
++	return NULL;
++}
++
++
++static struct fileglob *
++su_service_claim(uint16_t port, proc_t *owner, uint64_t *waiting,
++    uint64_t *media_owner, uint64_t *media_control, uint64_t *connected)
++{
++	return su_claim_endpoint(port, 0, owner, waiting, media_owner, media_control, connected);
++}
 +
 +static uint32_t
 +su_be32(const uint8_t *p)
@@ -9078,19 +10979,46 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +static void
 +su_mux_close(struct su_channel *ch)
 +{
++	__atomic_store_n(&su_active_media[ch - su_channels], 0, __ATOMIC_RELEASE);
++	__atomic_store_n(&su_media_controls[ch - su_channels], 0, __ATOMIC_RELEASE);
++	ch->media_owner = ch->media_control = 0;
++	lck_spin_lock(&su_offer_lock);
++	__atomic_store_n(&su_io_tokens[ch - su_channels], 0, __ATOMIC_RELEASE);
++	uint64_t token = __atomic_exchange_n(&su_controls[ch - su_channels], 0, __ATOMIC_ACQ_REL);
++	bzero(&su_reads[ch - su_channels], sizeof(su_reads[0]));
++	uint64_t held = ch->handoff_generation ? ch->handoff_generation : ch->connected_generation;
++	if (token || held) {
++		for (unsigned i = 0; i < SU_MUX_SLOTS; i++) {
++			struct su_service_offer *s = &su_offers[i];
++			if (su_retire_offer(token && s->control == token, held != 0,
++			    s->reserved != 0, s->generation == held,
++			    s->port == ch->dport)) {
++				bzero(s, sizeof(*s));
++			}
++		}
++	}
++	lck_spin_unlock(&su_offer_lock);
++	if (ch->tcp) {
++		printf("SONGYUAN DWC3: MUX_END sport=%u dport=%u written=%llu read=%llu pending=%u\n",
++		    (unsigned)ch->sport, (unsigned)ch->dport, ch->to_peer, ch->from_peer, ch->hold_n);
++	}
++	ch->to_peer = ch->from_peer = 0;
 +	if (ch->so != NULL) {
 +		(void)soclose(ch->so);
 +	}
-+	/* Hold storage isn't readable beyond hold_n. Wipe any unsent data. */
-+	if (ch->hold_n) {
-+		bzero(ch->hold, ch->hold_n);
++	/* A partial send can leave a copy beyond the current hold_n. */
++	if (ch->tcp || ch->hold_n) {
++		bzero(ch->hold, sizeof(ch->hold));
 +	}
 +	ch->so = NULL;
 +	ch->tcp = 0;
++	ch->handoff_generation = ch->connected_generation = 0;
 +	ch->hold_n = ch->retry = ch->wait_n = ch->peer_n = ch->peer_tick = 0;
++	ch->write_shutdown = 0;
++	ch->fin_deadline = ch->wait_min = 0;
 +	ch->fin_pending = ch->initial = ch->wait_ticks = ch->room = 0;
 +	ch->sport = ch->dport = 0;
-+	ch->our = ch->their = 0;
++	ch->our = ch->their = ch->last_ack = 0;
 +}
 +
 +static void
@@ -9099,7 +11027,9 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +	for (unsigned i = 0; i < SU_MUX_SLOTS; i++) {
 +		su_mux_close(&su_channels[i]);
 +	}
++	bzero(su_tx, sizeof(su_tx));
 +	su_tx_head = su_tx_count = su_rr = su_rx_paused = 0;
++	su_bulk_recent = su_out_rejects = 0;
 +	su_mux_ver = 0;
 +	su_mux_tx_seq = su_mux_rx_seq = 0;
 +}
@@ -9186,11 +11116,11 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +static void
 +su_mux_tcp_send(struct su_channel *ch, uint8_t flags, const uint8_t *data, unsigned n)
 +{
-+	uint8_t body[420];
++	uint8_t body[20u + SU_MUX_DATA];
 +	unsigned i;
 +
-+	if (n > 400u) {
-+		n = 400u;
++	if (n > SU_MUX_DATA) {
++		n = SU_MUX_DATA;
 +	}
 +	su_wbe16(body, ch->dport);
 +	su_wbe16(body + 2, ch->sport);
@@ -9301,6 +11231,7 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +		unsigned wrote;
 +
 +		flags = MSG_DONTWAIT;
++		su_prepare_control(ch);
 +		error = sosend(ch->so, NULL, u, NULL, NULL, flags);
 +		left = uio_resid(u);
 +		if (left < 0 || left > (user_ssize_t)ch->hold_n) {
@@ -9311,8 +11242,20 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +				bcopy(ch->hold + wrote, ch->hold, (unsigned)left);
 +			}
 +			ch->hold_n = (unsigned)left;
++			if (wrote && !ch->to_peer && ch->dport == 62078) {
++				socket_lock(ch->so, 1);
++				struct inpcb *inp = sotoinpcb(ch->so);
++				unsigned local = inp ? ntohs(inp->inp_lport) : 0;
++				socket_unlock(ch->so, 1);
++				printf("SONGYUAN DWC3: LD_LINK sport=%u peer=%u\n",
++				    (unsigned)ch->sport, local);
++			}
++			ch->to_peer += wrote;
++			su_publish_control(ch);
 +			if (wrote) {
-+				printf("SONGYUAN DWC3: MUX_TO_LOCK bytes=%u ret=%d\n", wrote, error);
++				if (error || su_trace_packet(&su_trace_count[6])) {
++					printf("SONGYUAN DWC3: MUX_TO_LOCK bytes=%u ret=%d sport=%u dport=%u\n", wrote, error, (unsigned)ch->sport, (unsigned)ch->dport);
++				}
 +			}
 +		}
 +	}
@@ -9354,18 +11297,131 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +	return st != 0 ? st : error;
 +}
 +
++/* A host FIN only closes host -> service. Keep reading the response,
++ * including when the last data segment also carried the FIN. Never
++ * extend this timer for duplicate input or empty ACKs. */
++static int
++su_fin_action(int fin, int pending, int shut, int expired)
++{
++	if (!fin) {
++		return 0;
++	}
++	if (expired) {
++		return 2;
++	}
++	return !pending && !shut;
++}
++
++static void
++su_fin_progress(struct su_channel *ch)
++{
++	if (ch->fin_pending) {
++		clock_interval_to_deadline(30, NSEC_PER_SEC, &ch->fin_deadline);
++	}
++}
++
++/* The USB side may already have queued bytes. Do not deliver them or
++ * read a response before the exact recipient of the early SYN is known.
++ * An expired or invalid reservation tears down only its original stream. */
++static int
++su_finish_connected_handoff(struct su_channel *ch)
++{
++	if (!ch->connected_generation) {
++		return 1;
++	}
++	if (ch->tcp != 2 || !ch->so) {
++		return 0;
++	}
++	proc_t owner = NULL;
++	uint64_t media_owner = 0, control = 0;
++	uint16_t local = su_local_endpoint(ch);
++	struct fileglob *fg = local ? su_claim_endpoint(ch->dport, local, &owner,
++	    &ch->connected_generation, &media_owner, &control, NULL) : NULL;
++	if (!fg) {
++		if (!local || !ch->connected_generation) {
++			su_mux_tcp_send(ch, TH_RST | TH_ACK, NULL, 0);
++			su_mux_close(ch);
++		}
++		return 0;
++	}
++	if (media_owner && control) {
++		ch->media_owner = media_owner;
++		ch->media_control = control;
++		su_publish_media(ch);
++	}
++	fg_drop(owner, fg);
++	proc_rele(owner);
++	return 1;
++}
++
++static int
++su_close_stale_media(struct su_channel *ch)
++{
++	uint64_t c = ch->media_control;
++	if (!c || su_control_for((uint16_t)c) == c) {
++		return 0;
++	}
++	su_mux_tcp_send(ch, TH_RST | TH_ACK, NULL, 0);
++	su_mux_close(ch);
++	return 1;
++}
++
 +static void
 +su_mux_poll_one(struct su_channel *ch)
 +{
 +	struct su_pipe *in;
-+	uint8_t buf[400];
++	uint8_t buf[SU_MUX_DATA];
 +	uio_t u;
 +	int flags;
 +	int error;
 +	user_ssize_t got;
 +	int st;
 +
-+	if (ch->tcp == 1 && ++ch->wait_ticks > 6000u) {
++	if (su_close_stale_media(ch)) {
++		return;
++	}
++	if (ch->tcp == 1 && ch->dport != 62078u) {
++		if (ch->handoff_generation) {
++			proc_t owner = NULL;
++			struct fileglob *fg = su_service_claim(ch->dport, &owner,
++			    &ch->handoff_generation, &ch->media_owner, &ch->media_control, NULL);
++			if (ch->handoff_generation) {
++				return;
++			}
++			if (!fg) {
++				su_mux_tcp_send(ch, TH_RST | TH_ACK, NULL, 0);
++				su_mux_close(ch);
++				return;
++			}
++			st = su_mux_arm_local(ch, 1);
++			fg_drop(owner, fg);
++			proc_rele(owner);
++			if (!st) {
++				su_publish_media(ch);
++				su_mux_tcp_send(ch, TH_SYN | TH_ACK, NULL, 0);
++			} else if (st != EINPROGRESS) {
++				su_mux_tcp_send(ch, TH_RST | TH_ACK, NULL, 0);
++				su_mux_close(ch);
++			}
++			return;
++		}
++		/* A grant permits a single connect, never a retry to a reused port. */
++		st = su_mux_so_status(ch);
++		if (st == EINPROGRESS && (++ch->wait_ticks <= 6000u || mach_absolute_time() < ch->wait_min)) {
++			return;
++		}
++		if (st != 0) {
++			su_mux_tcp_send(ch, TH_RST | TH_ACK, NULL, 0);
++			su_mux_close(ch);
++			return;
++		}
++		ch->tcp = 2;
++		su_publish_media(ch);
++		printf("SONGYUAN DWC3: MUX_SERVICE up port=%u\n", (unsigned)ch->dport);
++		su_mux_tcp_send(ch, TH_SYN | TH_ACK, NULL, 0);
++		return;
++	}
++	if (ch->tcp == 1 && ++ch->wait_ticks > 6000u && mach_absolute_time() >= ch->wait_min) {
 +		su_mux_tcp_send(ch, TH_RST, NULL, 0);
 +		su_mux_close(ch);
 +		return;
@@ -9401,6 +11457,9 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +	if (ch->tcp != 2 || ch->so == NULL) {
 +		return;
 +	}
++	if (!su_finish_connected_handoff(ch)) {
++		return;
++	}
 +	ch->peer_tick++;
 +	if (ch->peer_tick == 20u || ch->peer_tick == 200u) {
 +		su_mux_peer(ch, "later");
@@ -9408,22 +11467,41 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +	if (ch->hold_n != 0u) {
 +		unsigned before_flush = ch->hold_n;
 +		error = su_mux_flush(ch);
-+		if (before_flush >= 16384u && ch->hold_n < 16384u) {
++		if (ch->hold_n < before_flush) {
++			su_fin_progress(ch);
++		}
++		if ((before_flush > sizeof(ch->hold) - 256u &&
++		    ch->hold_n <= sizeof(ch->hold) - 256u) ||
++		    (before_flush >= 16384u && ch->hold_n < 16384u)) {
 +			su_mux_tcp_send(ch, TH_ACK, NULL, 0);
 +		}
-+		if (error == EAGAIN || error == EWOULDBLOCK) {
-+			return;
-+		}
-+		if (error != 0) {
++		/* Full duplex: a blocked send must not starve receive. */
++		/* su_mux_flush has already consumed the sent prefix. Leave
++		 * the remainder for the next poll, even on partial EINTR. */
++		if (error != 0 && error != EAGAIN && error != EWOULDBLOCK && error != EINTR) {
 +			su_mux_tcp_send(ch, TH_RST, NULL, 0);
 +			su_mux_close(ch);
 +			return;
 +		}
 +	}
-+	if (ch->fin_pending && !ch->hold_n) {
-+		su_mux_tcp_send(ch, TH_FIN | TH_ACK, NULL, 0);
-+		su_mux_close(ch);
-+		return;
++	if (ch->fin_pending) {
++		int action = su_fin_action(1, ch->hold_n != 0, ch->write_shutdown,
++		    mach_absolute_time() >= ch->fin_deadline);
++		if (action == 2) {
++			su_mux_tcp_send(ch, TH_RST | TH_ACK, NULL, 0);
++			su_mux_close(ch);
++			return;
++		}
++		if (action == 1) {
++			error = soshutdown(ch->so, SHUT_WR);
++			/* A peer that already closed can still have queued data. */
++			if (error && error != ENOTCONN) {
++				su_mux_tcp_send(ch, TH_RST | TH_ACK, NULL, 0);
++				su_mux_close(ch);
++				return;
++			}
++			ch->write_shutdown = 1;
++		}
 +	}
 +	in = su_pipe_find(0x85u);
 +	if (in == NULL || in->armed || su_tx_count || !ch->room) {
@@ -9447,7 +11525,8 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +		got = 0;
 +	}
 +	if (got <= 0 && error != 0) {
-+		if (error != 0 && error != EAGAIN && error != EWOULDBLOCK) {
++		/* No bytes received. Retry on the next poll, without spinning. */
++		if (error != EAGAIN && error != EWOULDBLOCK && error != EINTR) {
 +			printf("SONGYUAN DWC3: MUX_RECV %d\n", error);
 +					su_mux_tcp_send(ch, TH_RST, NULL, 0);
 +			su_mux_close(ch);
@@ -9460,9 +11539,14 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +		su_mux_close(ch);
 +		return;
 +	}
++	ch->from_peer += (unsigned)got;
++	su_fin_progress(ch);
++	su_publish_control(ch);
 +	ch->room -= (unsigned)got;
 +	su_mux_tcp_send(ch, TH_ACK, buf, (unsigned)got);
-+	printf("SONGYUAN DWC3: MUX_TO_HOST bytes=%u\n", (unsigned)got);
++	if (su_trace_packet(&su_trace_count[5])) {
++		printf("SONGYUAN DWC3: MUX_TO_HOST bytes=%u sport=%u dport=%u\n", (unsigned)got, (unsigned)ch->sport, (unsigned)ch->dport);
++	}
 +}
 +
 +static void
@@ -9485,12 +11569,14 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +	dport = su_be16(tcp + 2);
 +	seq = su_be32(tcp + 4);
 +	flags = tcp[13];
-+	/* Only bridge the local lockdown listener in this device profile. */
-+	if (dport != 62078u) {
++	if (dport != 62078u && (dport < IPPORT_HIFIRSTAUTO ||
++	    ((flags & TH_SYN) && flags != TH_SYN))) {
 +		return;
 +	}
-+	printf("SONGYUAN DWC3: MUX_TCP sport=%u dport=%u flags=%02x len=%u\n",
-+	    sport, dport, flags, n);
++	if ((flags & (TH_SYN | TH_RST | TH_FIN)) || su_trace_packet(&su_trace_count[4])) {
++		printf("SONGYUAN DWC3: MUX_TCP sport=%u dport=%u flags=%02x len=%u\n",
++		    sport, dport, flags, n);
++	}
 +	if (!sport || ((flags & TH_SYN) && ((flags & (TH_RST | TH_FIN)) || n != doff))) {
 +		return;
 +	}
@@ -9511,6 +11597,9 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +		su_mux_close(ch);
 +		return;
 +	}
++	if (su_close_stale_media(ch)) {
++		return;
++	}
 +	if ((flags & TH_SYN) != 0u) {
 +		if (ch->tcp && ch->initial == seq) {
 +			if (ch->our == 1u && ch->their == seq + 1u) {
@@ -9519,14 +11608,62 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +			}
 +			return;
 +		}
++		struct fileglob *listener = NULL;
++		proc_t owner = NULL;
++		uint64_t waiting = 0, connected = 0, media_owner = 0, media_control = 0;
++		if (dport != 62078u) {
++			if (ch->tcp) {
++				return;
++			}
++			listener = su_service_claim(dport, &owner, &waiting, &media_owner, &media_control, &connected);
++			/* The sender can close its fd between lookup and validation.
++			 * In that case wait for the same generation, never connect by port. */
++			if (!listener && connected) {
++				waiting = connected;
++				connected = 0;
++			}
++			if (!listener && !waiting) {
++				printf("SONGYUAN DWC3: MUX_NO_ROUTE dport=%u\n", (unsigned)dport);
++				uint8_t rst[20] = {0};
++				su_wbe16(rst, dport);
++				su_wbe16(rst + 2, sport);
++				su_wbe32(rst + 8, seq + 1u);
++				rst[12] = 0x50;
++				rst[13] = TH_RST | TH_ACK;
++				su_mux_emit(6u, rst, sizeof(rst));
++				return;
++			}
++		}
 +		su_mux_close(ch);
++		ch->connected_generation = connected;
++		ch->media_owner = media_owner;
++		ch->media_control = media_control;
 +		ch->initial = seq;
++		clock_interval_to_deadline(12, NSEC_PER_SEC, &ch->wait_min);
 +		ch->room = (unsigned)su_be16(tcp + 14) << 8;
 +		ch->sport = sport;
 +		ch->dport = dport;
 +		ch->their = seq + 1u;
 +		ch->our = 0;
 +		ch->tcp = 1;
++		if (waiting) {
++			ch->handoff_generation = waiting;
++			return;
++		}
++		if (listener) {
++			error = su_mux_arm_local(ch, 1);
++			fg_drop(owner, listener);
++			proc_rele(owner);
++			if (!error) {
++				su_publish_media(ch);
++				printf("SONGYUAN DWC3: MUX_SERVICE up port=%u\n", (unsigned)dport);
++				su_mux_tcp_send(ch, TH_SYN | TH_ACK, NULL, 0);
++			} else if (error != EINPROGRESS) {
++				su_mux_tcp_send(ch, TH_RST | TH_ACK, NULL, 0);
++				su_mux_close(ch);
++			}
++			return;
++		}
 +		su_mux_tcp_send(ch, (uint8_t)(TH_SYN | TH_ACK), NULL, 0);
 +		error = su_mux_arm_local(ch, 1);
 +		if (error == 0) {
@@ -9536,27 +11673,34 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +		}
 +		return;
 +	}
-+	if (ch->tcp == 0 || sport != ch->sport || dport != ch->dport) {
++	if ((dport != 62078u && ch->tcp != 2) || ch->tcp == 0 || sport != ch->sport || dport != ch->dport) {
 +		return;
 +	}
-+	if (flags & TH_ACK) {
-+		uint32_t in_flight = ch->our - su_be32(tcp + 8);
++	if ((flags & TH_ACK) && seq == ch->their) {
++		uint32_t ack = su_be32(tcp + 8);
++		uint32_t in_flight = ch->our - ack;
 +		unsigned win = (unsigned)su_be16(tcp + 14) << 8;
-+		if (in_flight < 0x80000000u) {
++		if (in_flight < 0x80000000u && ack - ch->last_ack < 0x80000000u) {
++			ch->last_ack = ack;
 +			ch->room = win > in_flight ? win - in_flight : 0;
 +		}
 +	}
 +	if (ch->fin_pending) {
++		if (n != doff || (flags & TH_FIN)) {
++			su_mux_tcp_send(ch, TH_ACK, NULL, 0);
++		}
 +		return;
 +	}
 +	/* Do not turn an ACK-only packet into another ACK. */
 +	if (n == doff && !(flags & TH_FIN)) {
 +		return;
 +	}
-+	if (seq != ch->their) {
++	unsigned skip = ch->their - seq;
++	if (skip > n - doff || (skip == n - doff && !(flags & TH_FIN))) {
 +		su_mux_tcp_send(ch, TH_ACK, NULL, 0);
 +		return;
 +	}
++	doff += skip;
 +	if (n > doff) {
 +		unsigned pay = n - doff;
 +		if (pay > sizeof(ch->hold) - ch->hold_n) {
@@ -9570,13 +11714,24 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +	if ((flags & TH_FIN) != 0u) {
 +		ch->their++;
 +		ch->fin_pending = 1;
-+		if (!ch->hold_n) {
-+			su_mux_tcp_send(ch, TH_FIN | TH_ACK, NULL, 0);
-+			su_mux_close(ch);
-+			return;
-+		}
++		su_fin_progress(ch);
 +	}
 +	su_mux_tcp_send(ch, TH_ACK, NULL, 0);
++}
++
++static void
++su_rearm_out(struct su_pipe *p)
++{
++	if (p->armed) {
++		return;
++	}
++	int rc = su_pipe_arm(p, p->mps);
++	if (p->addr == 0x04u) {
++		su_rx_paused = su_out_retry(rc, &su_out_rejects);
++		if (rc && !su_rx_paused) {
++			printf("SONGYUAN DWC3: MUX_OUT_STOP rc=%d retries=%u\n", rc, su_out_rejects);
++		}
++	}
 +}
 +
 +static void
@@ -9593,8 +11748,8 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +	}
 +	if (su_rx_paused && su_tx_count < 16u) {
 +		struct su_pipe *out = su_pipe_find(0x04u);
-+		if (out && !out->armed && su_pipe_arm(out, out->mps) == 0) {
-+			su_rx_paused = 0;
++		if (out) {
++			su_rearm_out(out);
 +		}
 +	}
 +	if (su_tx_count) {
@@ -9627,7 +11782,9 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +	if (su_mux_ver >= 2 && n >= 16u) {
 +		su_mux_rx_seq = (uint16_t)(su_be16(b + 12) + 1u);
 +	}
-+	printf("SONGYUAN DWC3: MUX_PKT proto=%u len=%u ver=%d\n", proto, n, su_mux_ver);
++	if (proto != 6u || su_trace_packet(&su_trace_count[3])) {
++		printf("SONGYUAN DWC3: MUX_PKT proto=%u len=%u ver=%d\n", proto, n, su_mux_ver);
++	}
 +	if (proto == 0u && n >= hdr + 12u) {
 +		printf("SONGYUAN DWC3: MUX_VERSION major=%u minor=%u\n",
 +		    su_be32(b + hdr), su_be32(b + hdr + 4));
@@ -9646,6 +11803,17 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +	}
 +}
 +
++/* CPU-owned copies only. Never clear a submitted endpoint buffer.
++ * A version frame may have another frame after it, so do not discard
++ * the receive accumulator in su_mux_reset() itself. */
++static void
++su_discard_input(void)
++{
++	bzero(su_mux_acc, sizeof(su_mux_acc));
++	su_mux_acc_n = 0;
++	bzero(su_rx, sizeof(su_rx));
++}
++
 +static void
 +su_mux_command(const uint8_t *b, unsigned n)
 +{
@@ -9653,7 +11821,7 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +
 +	if (su_mux_acc_n > sizeof(su_mux_acc) || n > sizeof(su_mux_acc) - su_mux_acc_n) {
 +		printf("SONGYUAN DWC3: MUX_DROP acc=%u add=%u\n", su_mux_acc_n, n);
-+			su_mux_acc_n = 0;
++		su_discard_input();
 +		return;
 +	}
 +	for (i = 0; i < n; i++) {
@@ -9666,7 +11834,7 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +
 +		if (len < 8u || len > 65536u) {
 +			printf("SONGYUAN DWC3: MUX_BAD_LEN %u\n", len);
-+					su_mux_acc_n = 0;
++			su_discard_input();
 +			return;
 +		}
 +		if (su_mux_acc_n < len) {
@@ -9684,6 +11852,23 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +}
 +
 +static void
++su_mux_fault(void)
++{
++	/* Discard partial frames and queued packets before notifying the host.
++	 * Retain version framing. The opposite IN TRB, if active, owns its DMA. */
++	su_discard_input();
++	bzero(su_tx, sizeof(su_tx));
++	su_tx_count = su_tx_head = 0;
++	for (unsigned i = 0; i < SU_MUX_SLOTS; ++i) {
++		struct su_channel *ch = &su_channels[i];
++		if (ch->tcp) {
++			su_mux_tcp_send(ch, TH_RST | TH_ACK, NULL, 0);
++			su_mux_close(ch);
++		}
++	}
++}
++
++static void
 +su_on_pipe(unsigned phys, unsigned status, uint32_t event)
 +{
 +	struct su_pipe *p = su_pipe_phys(phys);
@@ -9694,27 +11879,46 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +	if (p == NULL || !p->armed) {
 +		return;
 +	}
-+	p->armed = 0;
 +	if (!su_trb_uc) {
 +		return;
 +	}
 +	t = (volatile uint32_t *)(su_trb_uc + p->trb);
++	if (t[3] & 1u) {
++		/* A late completion cannot retire a newly submitted TRB. */
++		return;
++	}
++	p->armed = 0;
 +	remain = t[2] & 0x00ffffffu;
-+	actual = remain <= p->mps ? p->mps - remain : 0u;
-+	printf("SONGYUAN DWC3: PIPE_DONE addr=%02x event=%08x status=%u "
-+	    "actual=%u\n",
-+	    p->addr, event, status, actual);
-+	if ((p->addr & 0x80u) != 0u) {
-+		if (p->addr == 0x81u && su_file_on) {
-+			su_file_push();
-+			return;
++	if ((status & 1u) || remain > p->submitted ||
++	    ((p->addr & 0x80u) && remain)) {
++		printf("SONGYUAN DWC3: PIPE_ERROR addr=%02x status=%u remain=%u submitted=%u\n",
++		    p->addr, status, remain, p->submitted);
++		if (p->addr == 0x04u || p->addr == 0x85u) {
++			su_mux_fault();
++		} else if (p->addr == 0x02u || p->addr == 0x81u) {
++			su_ptp_open = su_ptp_follow = 0;
 +		}
++		if (!(p->addr & 0x80u) || p->addr == 0x83u) {
++			su_rearm_out(p);
++		}
++		return;
++	}
++	actual = p->submitted - remain;
++	if ((p->addr == 0x04u || p->addr == 0x85u) && actual >= 256u) {
++		su_bulk_recent = 4u;
++	}
++	if ((p->addr != 0x04u && p->addr != 0x85u) || su_trace_packet(&su_trace_count[2])) {
++		printf("SONGYUAN DWC3: PIPE_DONE addr=%02x event=%08x status=%u "
++		    "actual=%u\n",
++		    p->addr, event, status, actual);
++	}
++	if ((p->addr & 0x80u) != 0u) {
 +		if (p->addr == 0x81u && su_ptp_follow) {
 +			su_ptp_follow = 0u;
 +			(void)su_pipe_send(0x81u, su_ptp_follow_buf, su_ptp_follow_len);
 +		}
 +		if (p->addr == 0x83u) {
-+			(void)su_pipe_arm(p, p->mps);
++			su_rearm_out(p);
 +			return;
 +		}
 +		if (p->addr == 0x85u) {
@@ -9723,10 +11927,10 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +		return;
 +	}
 +	if (!su_trb_uc || actual > sizeof(su_rx)) {
-+		(void)su_pipe_arm(p, p->mps);
++		su_rearm_out(p);
 +		return;
 +	}
-+	src = (volatile uint8_t *)su_trb_uc + p->data;
++	src = su_pipe_data_va(p, 1);
 +	for (i = 0; i < actual; i++) {
 +		su_rx[i] = src[i];
 +	}
@@ -9740,15 +11944,15 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +			return;
 +		}
 +	}
-+	(void)su_pipe_arm(p, p->mps);
++	su_rearm_out(p);
 +}
 +
 +static int
 +su_pipes_for_config(unsigned value)
 +{
 +	su_mux_reset();
-+	su_mux_acc_n = 0;
-+	su_ptp_open = su_ptp_follow = su_file_on = 0;
++	su_discard_input();
++	su_ptp_open = su_ptp_follow = 0;
 +	unsigned i;
 +	int rc = 0;
 +
@@ -9805,15 +12009,21 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +		mask |= 1u << 7;
 +	}
 +	if (value == 1u || value == 3u || value == 4u) {
-+		rc |= su_ep_enable(0x02u, 2u, 0x200u, 0u);
-+		rc |= su_ep_enable(0x81u, 2u, 0x200u, 0u);
++		unsigned bulk = su_ss ? 0x400u : 0x200u;
++
++		rc |= su_ep_enable(0x02u, 2u, bulk, 0u);
++		rc |= su_ep_enable(0x81u, 2u, bulk, 0u);
 +		rc |= su_ep_enable(0x83u, 3u, 0x40u, 0x0au);
 +		mask |= (1u << 4) | (1u << 3) | (1u << 7);
++		su_pipes[0].mps = su_pipes[1].mps = bulk;
 +	}
 +	if (value == 3u || value == 4u) {
-+		rc |= su_ep_enable(0x04u, 2u, 0x200u, 0u);
-+		rc |= su_ep_enable(0x85u, 2u, 0x200u, 0u);
++		unsigned bulk = su_ss ? 0x400u : 0x200u;
++
++		rc |= su_ep_enable(0x04u, 2u, bulk, 0u);
++		rc |= su_ep_enable(0x85u, 2u, bulk, 0u);
 +		mask |= (1u << 8) | (1u << 11);
++		su_pipes[3].mps = su_pipes[4].mps = bulk;
 +	}
 +	if (rc != 0) {
 +		su_wr(su_dwc, 0xc720, 3u);
@@ -9852,7 +12062,7 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +	su_cfg_pending = 0;
 +	su_feature_pending = 0;
 +	su_in_src = NULL;
-+	su_in_len = 0;
++	su_in_len = su_in_total = su_host_len = su_zlp = 0;
 +	su_ctrl = 0;
 +	ret = su_ep0_arm_setup();
 +	if (ret == 0) {
@@ -9895,9 +12105,9 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +	su_remote_wakeup = 0;
 +	su_halt_mask = 0;
 +	su_eps_live = 0;
-+	su_file_on = 0;
 +	su_mux_reset();
-+	su_mux_acc_n = 0;
++	songyuan_usb_hostio_set_active(0);
++	su_discard_input();
 +	su_mux_ver = 0;
 +	su_mux_tx_seq = su_mux_rx_seq = 0;
 +	su_in_src = NULL;
@@ -9914,7 +12124,8 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +	su_wr(su_dwc, 0xc720, 3u);
 +	pena = su_rd(su_dwc, 0xc720);
 +	dcfg = su_rd(su_dwc, SU_DCFG);
-+	su_wr(su_dwc, SU_DCFG, dcfg & ~SU_DCFG_DEVADDR_MASK);
++	/* Reset returns the controller to the SuperSpeed capability used at init. */
++	su_wr(su_dwc, SU_DCFG, (dcfg & ~(7u | SU_DCFG_DEVADDR_MASK)) | 4u);
 +	dcfg = su_rd(su_dwc, SU_DCFG);
 +	printf("SONGYUAN DWC3: USBRST dalepena=%08x dcfg=%08x\n", pena, dcfg);
 +}
@@ -9926,10 +12137,34 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +	unsigned spd = dsts & 7u;
 +
 +	printf("SONGYUAN DWC3: CONNECTDONE dsts=%08x spd=%u\n", dsts, spd);
-+	if (spd != 0u && spd != 1u && spd != 3u) {
++	if (spd != 0u && spd != 1u && spd != 3u && spd != 4u && spd != 5u) {
 +		return;
 +	}
-+	if (su_ep0_modify(0) || su_ep0_modify(1)) {
++	su_ss = (spd == 4u || spd == 5u);
++	su_ep0_mps = su_ss ? 512u : 64u;
++	{
++		uint32_t dcfg = su_rd(su_dwc, SU_DCFG);
++
++		su_wr(su_dwc, SU_DCFG, (dcfg & ~7u) | spd);
++		dcfg = su_rd(su_dwc, SU_DCFG);
++		printf("SONGYUAN DWC3: DCFG speed=%u dcfg=%08x\n", dcfg & 7u, dcfg);
++		if ((dcfg & 7u) != spd) {
++			return;
++		}
++	}
++	if (su_ss) {
++		printf("SONGYUAN DWC3: SUPER_SPEED spd=%u ep0=%u\n", spd, su_ep0_mps);
++		if (su_dma_page(&su_ssbuf, &su_ssbuf_pa, "SSBUF")) {
++			return;
++		}
++		if (!su_ssbuf_uc) {
++			su_ssbuf_uc = ml_io_map_unmappable((vm_offset_t)su_ssbuf_pa, 0x1000,
++			    VM_WIMG_WCOMB);
++		}
++	} else if (spd == 0u) {
++		printf("SONGYUAN DWC3: HIGH_SPEED fallback spd=0\n");
++	}
++	if (su_ep0_config(0) || su_ep0_config(1) || su_ep0_modify(0) || su_ep0_modify(1)) {
 +		return;
 +	}
 +	if (su_ep0_active) {
@@ -10017,6 +12252,26 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +		    value, dcfg, (dcfg & SU_DCFG_DEVADDR_MASK) >> 3);
 +			return;
 +	}
++	if (!match && bm == 0x80u && req == 0x06u && value == 0x0f00u &&
++	    index == 0u && length != 0u) {
++		static const uint8_t bos[] = {
++			5, 0x0f, 22, 0, 2,
++			7, 0x10, 2, 0x02, 0, 0, 0,
++			10, 0x10, 3, 0, 0x0e, 0, 1, 0, 0, 0
++		};
++		if (!su_ss) {
++			printf("SONGYUAN DWC3: BOS stall hs\n");
++			su_ep0_stall("bos");
++			return;
++		}
++		su_in_src = bos;
++		su_in_total = sizeof(bos);
++		su_in_len = length < sizeof(bos) ? length : sizeof(bos);
++		su_cfg = 1;
++		su_ctrl = 1;
++		printf("SONGYUAN DWC3: BOS send=%u ss=%u\n", su_in_len, su_ss);
++		return;
++	}
 +	if (!match && bm == 0x80u && req == 0x06u && (value >> 8) == 2u &&
 +	    index == 0u && length != 0u) {
 +		unsigned cfg = value & 0xffu;
@@ -10024,17 +12279,17 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +		unsigned total = 0;
 +
 +		if (cfg == 0u) {
-+			body = su_cfg_ptp;
-+			total = sizeof(su_cfg_ptp);
++			body = su_ss ? su_cfg_ptp_ss : su_cfg_ptp;
++			total = su_ss ? sizeof(su_cfg_ptp_ss) : sizeof(su_cfg_ptp);
 +		} else if (cfg == 1u) {
-+			body = su_cfg_audio;
-+			total = sizeof(su_cfg_audio);
++			body = su_ss ? su_cfg_audio_ss : su_cfg_audio;
++			total = su_ss ? sizeof(su_cfg_audio_ss) : sizeof(su_cfg_audio);
 +		} else if (cfg == 2u) {
-+			body = su_cfg_ptp_mux;
-+			total = sizeof(su_cfg_ptp_mux);
++			body = su_ss ? su_cfg_ptp_mux_ss : su_cfg_ptp_mux;
++			total = su_ss ? sizeof(su_cfg_ptp_mux_ss) : sizeof(su_cfg_ptp_mux);
 +		} else if (cfg == 3u) {
-+			body = su_cfg_ptp_mux_4;
-+			total = sizeof(su_cfg_ptp_mux_4);
++			body = su_ss ? su_cfg_ptp_mux_4_ss : su_cfg_ptp_mux_4;
++			total = su_ss ? sizeof(su_cfg_ptp_mux_4_ss) : sizeof(su_cfg_ptp_mux_4);
 +		}
 +		printf("SONGYUAN DWC3: GET_CONFIG_SETUP bm=%02x req=%02x "
 +		    "wValue=%04x wIndex=%04x wLength=%04x\n",
@@ -10152,14 +12407,37 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +		printf("SONGYUAN DWC3: APPLE_MODE byte=04\n");
 +			return;
 +	}
-+	if (!match && bm == 0x81u && req == 0x06u && value == 0x2200u && index == 2u && su_active_config == 2u &&
-+	    length != 0u) {
-+		su_in_src = su_hid_report;
-+		su_in_total = sizeof(su_hid_report);
++	if (!match && bm == 0x81u && req == 0x06u && index == 2u &&
++	    su_active_config == 2u && (value == 0x2100u || value == 0x2200u) && length) {
++		/* Share the HID descriptor with the configuration response so the
++		 * interface, report type and advertised size cannot drift apart. */
++		if (value == 0x2100u) {
++			unsigned pos = 0, selected = 0;
++			while (pos + 2u <= sizeof(su_cfg_audio)) {
++				const uint8_t *p = su_cfg_audio + pos;
++				unsigned n = p[0];
++				if (n < 2u || n > sizeof(su_cfg_audio) - pos) break;
++				if (p[1] == 4u) {
++					selected = n >= 9u && p[2] == index && p[3] == 0u && p[5] == 3u;
++				} else if (selected && p[1] == 0x21u && n >= 9u) {
++					su_in_src = p;
++					su_in_total = n;
++					break;
++				}
++				pos += n;
++			}
++			if (!su_in_src) {
++				su_ep0_stall("hid_descriptor");
++				return;
++			}
++		} else {
++			su_in_src = su_hid_report;
++			su_in_total = sizeof(su_hid_report);
++		}
 +		su_in_len = length < su_in_total ? length : su_in_total;
 +		su_cfg = 1;
 +		su_ctrl = 1;
-+		printf("SONGYUAN DWC3: HID_REPORT index=%u send=%u\n", index, su_in_len);
++		printf("SONGYUAN DWC3: HID_DESCRIPTOR value=%04x index=%u send=%u\n", value, index, su_in_len);
 +			return;
 +	}
 +	if (!match && bm == 0x80u && req == 0x06u && (value >> 8) == 3u &&
@@ -10181,7 +12459,7 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +			} else if (idx == 2u) {
 +				text = "iPhone";
 +			} else if (idx == 3u) {
-+				text = su_usb_id[0] ? su_usb_id : "a928b15f";
++				text = su_usb_id[0] ? su_usb_id : NULL;
 +			} else if (idx == 4u) {
 +				text = "PTP";
 +			} else if (idx == 5u) {
@@ -10225,6 +12503,19 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +static void
 +su_on_complete(unsigned ep, unsigned status, uint32_t event)
 +{
++	/* The opposite endpoint can still report a late completion. Never
++	 * touch another phase's TRB or consume a DMA-owned entry. */
++	unsigned expected;
++	if (ep == 1u && su_ctrl == 2u && su_in_active) {
++		expected = 5u;
++	} else if (ep == 1u && su_ctrl == SU_CTRL_STATUS_IN && su_status_in_active &&
++	    (su_addr_pending || su_cfg_pending || su_feature_pending)) {
++		expected = 3u;
++	} else if (ep == 0u && su_ctrl == 4u && su_status_active) {
++		expected = 4u;
++	} else {
++		return;
++	}
 +	uint32_t off = ep == 1u ? (su_ctrl == SU_CTRL_STATUS_IN ? 384u :
 +	    (su_ctrl == 2u && su_cfg ? 512u : 128u)) :
 +	    (su_ctrl == 4u ? 256u : 0u);
@@ -10239,9 +12530,16 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +	ctrl = t[3];
 +	trbsts = (size >> 28) & 15u;
 +	remain = size & 0x00ffffffu;
++	if (ctrl & 1u) return;
 +	if (trbsts == 2u) {
 +		printf("SONGYUAN DWC3: EP0_SETUP_PENDING ep=%u event=%08x\n", ep, event);
-+			su_ep0_rearm("pending");
++		su_ep0_rearm("pending");
++		return;
++	}
++	/* A failed transfer cannot advance to a successful status stage.
++	 * Clear the pending action and accept a fresh request. */
++	if (((ctrl >> 4) & 0x3fu) != expected || trbsts || remain || (status & 1u)) {
++		su_ep0_stall("control_completion");
 +		return;
 +	}
 +	if (ep == 1u && su_ctrl == 2u && su_in_active) {
@@ -10258,7 +12556,7 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +		}
 +			if ((ctrl & 1u) == 0 && trbsts == 0u && remain == 0u &&
 +		    (status & 1u) == 0) {
-+			if (!su_zlp && su_in_len != 0u && (su_in_len % 64u) == 0u &&
++			if (!su_zlp && su_in_len != 0u && (su_in_len % su_ep0_mps) == 0u &&
 +			    su_in_len < su_host_len) {
 +				volatile uint32_t *z = (volatile uint32_t *)(su_trb +
 +				    (su_cfg ? 512u : 128u));
@@ -10365,26 +12663,6 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +		}
 +		return;
 +	}
-+	if (ep == 0u && su_ctrl == 0u) {
-+		volatile uint8_t *b = (volatile uint8_t *)su_trb + 64u;
-+		unsigned i;
-+
-+		flush_dcache64(su_trb_pa + 64u, 64, 1);
-+		__asm__ volatile("dsb sy" ::: "memory");
-+		printf("SONGYUAN DWC3: SETUP hwo=%u trbsts=%u size=%08x ctrl=%08x status=%u bytes",
-+		    ctrl & 1u, trbsts, size, ctrl, status);
-+		for (i = 0; i < 8u; i++) {
-+			printf(" %02x", (unsigned)b[i]);
-+		}
-+		printf("\n");
-+			su_ep0_active = 0;
-+		if ((ctrl & 1u) == 0) {
-+			su_decode_setup(b);
-+		}
-+		return;
-+	}
-+	printf("SONGYUAN DWC3: XFER ep=%u event=%08x status=%u ctrl_state=%u\n",
-+	    ep, event, status, su_ctrl);
 +}
 +
 +static void
@@ -10422,6 +12700,7 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +				}
 +				su_audio_alt = su_halt_mask = su_remote_wakeup = 0;
 +				su_active_config = v;
++				songyuan_usb_hostio_set_active(v != 0u);
 +				(void)su_ep0_arm_status_in_only("SET_CONFIGURATION");
 +			} else {
 +				(void)su_ep0_arm_status_in_only("FEATURE");
@@ -10478,10 +12757,9 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +	 * Control-Setup is TRBCTL 2. TRBSTS 0 is a completed transfer.
 +	 * Endpoint 0 and su_ctrl 0 are not enough.
 +	 */
-+	if (trbctl != 2u || trbsts != 0u) {
-+		printf("SONGYUAN DWC3: EP0_OUT_SETUP hold trbctl=%u trbsts=%u\n",
-+		    trbctl, trbsts);
-+			return;
++	if (trbctl != 2u || trbsts != 0u || (status & 1u) || (size & 0x00ffffffu)) {
++		su_ep0_rearm("invalid_setup");
++		return;
 +	}
 +	su_decode_setup(b);
 +}
@@ -10585,6 +12863,564 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +	}
 +}
 +
++int songyuan_dwc3_device_init(void);
++
++/*
++ * Role switch and a polled xHCI host. PHY tables stay untouched.
++ * usb-host=<sec> leaves device mode after that many seconds from listen.
++ * usb-back=<sec> returns to device after that many seconds from listen.
++ */
++static unsigned su_role_host;
++static unsigned su_host_done;
++static unsigned su_host_sec;
++static unsigned su_back_sec;
++static uint64_t su_role_t0;
++static vm_offset_t su_xhci_mem;
++static uint64_t su_xhci_pa;
++static vm_offset_t su_xhci_uc;
++static unsigned su_xhci_slot;
++static unsigned su_xhci_port;
++static unsigned su_xhci_cycle = 1;
++static unsigned su_xhci_enq;
++static unsigned su_xhci_evt;
++static unsigned su_xhci_evt_cycle = 1;
++static unsigned su_host_disk;
++
++static uint32_t
++su_cap_read(uint32_t off)
++{
++	return su_rd(su_dwc, off);
++}
++
++static uint32_t
++su_op_read(uint32_t cap, uint32_t off)
++{
++	return su_rd(su_dwc, cap + off);
++}
++
++static void
++su_op_write(uint32_t cap, uint32_t off, uint32_t v)
++{
++	su_wr(su_dwc, cap + off, v);
++}
++
++static int
++su_xhci_wait(uint32_t cap, uint32_t off, uint32_t mask, uint32_t want, unsigned ms)
++{
++	unsigned n;
++
++	for (n = 0; n < ms; n++) {
++		if ((su_op_read(cap, off) & mask) == want) {
++			return 0;
++		}
++		delay(1000);
++	}
++	return -1;
++}
++
++static void
++su_xhci_trb(volatile uint32_t *t, uint32_t lo, uint32_t hi, uint32_t sts, uint32_t ctl)
++{
++	t[0] = lo;
++	t[1] = hi;
++	t[2] = sts;
++	t[3] = ctl;
++}
++
++static int
++su_xhci_cmd(uint32_t cap, uint32_t dboff, uint32_t rtsoff, uint32_t type,
++    uint32_t p0, uint32_t p1, uint32_t sts, uint32_t extra)
++{
++	volatile uint32_t *ring = (volatile uint32_t *)(su_xhci_mem + 0x100);
++	volatile uint32_t *evt = (volatile uint32_t *)(su_xhci_mem + 0x300);
++	uint64_t cmd_pa = su_xhci_pa + 0x100;
++	unsigned slot = su_xhci_enq;
++	unsigned n;
++	uint32_t ctl = (type << 10) | su_xhci_cycle | extra;
++
++	if (slot >= 15u) {
++		su_xhci_trb(ring + slot * 4u, (uint32_t)cmd_pa, (uint32_t)(cmd_pa >> 32),
++		    0, (6u << 10) | (1u << 1) | su_xhci_cycle);
++		su_xhci_cycle ^= 1u;
++		su_xhci_enq = 0;
++		slot = 0;
++		ctl = (type << 10) | su_xhci_cycle | extra;
++	}
++	su_xhci_trb(ring + slot * 4u, p0, p1, sts, ctl);
++	flush_dcache64(cmd_pa, 0x100, 1);
++	__asm__ volatile("dsb sy" ::: "memory");
++	su_xhci_enq = slot + 1u;
++	su_wr(su_dwc, dboff, 0);
++	for (n = 0; n < 2000u; n++) {
++		uint32_t ectl;
++		uint32_t sts_now;
++
++		flush_dcache64(su_xhci_pa + 0x300, 0x100, 1);
++		ectl = evt[su_xhci_evt * 4u + 3u];
++		if ((ectl & 1u) == su_xhci_evt_cycle) {
++			sts_now = evt[su_xhci_evt * 4u + 2u];
++			su_xhci_evt++;
++			if (su_xhci_evt >= 16u) {
++				su_xhci_evt = 0;
++				su_xhci_evt_cycle ^= 1u;
++			}
++			su_op_write(cap, rtsoff + 0x38,
++			    (uint32_t)(su_xhci_pa + 0x300 + su_xhci_evt * 16u) | (1u << 3));
++			if (((ectl >> 10) & 0x3fu) == 33u) {
++				if (((sts_now >> 24) & 0xffu) != 1u) {
++					printf("SONGYUAN USB HOST: CMD type=%u cc=%u\n",
++					    type, (sts_now >> 24) & 0xffu);
++					return -1;
++				}
++				if (type == 9u) {
++					su_xhci_slot = (ectl >> 24) & 0xffu;
++				}
++				return 0;
++			}
++		}
++		delay(1000);
++	}
++	printf("SONGYUAN USB HOST: CMD timeout type=%u\n", type);
++	return -1;
++}
++
++static int
++su_xhci_ctrl(uint32_t cap, uint32_t dboff, uint32_t rtsoff, unsigned slot,
++    uint8_t bm, uint8_t req, uint16_t value, uint16_t index, uint16_t len,
++    uint8_t *data)
++{
++	volatile uint32_t *ring = (volatile uint32_t *)(su_xhci_mem + 0x500);
++	volatile uint32_t *evt = (volatile uint32_t *)(su_xhci_mem + 0x300);
++	uint64_t ring_pa = su_xhci_pa + 0x500;
++	uint64_t buf_pa = su_xhci_pa + 0x700;
++	unsigned n;
++	uint32_t setup_lo = (uint32_t)bm | ((uint32_t)req << 8) | ((uint32_t)value << 16);
++	uint32_t setup_hi = (uint32_t)index | ((uint32_t)len << 16);
++	uint32_t trt = len ? ((bm & 0x80u) ? 3u : 2u) : 0u;
++
++	bzero((void *)ring, 0x100);
++	su_xhci_trb(ring, setup_lo, setup_hi, 8u, (2u << 10) | (1u << 6) | (trt << 16) | 1u);
++	if (len) {
++		su_xhci_trb(ring + 4u, (uint32_t)buf_pa, (uint32_t)(buf_pa >> 32), len,
++		    (3u << 10) | ((bm & 0x80u) ? (1u << 16) : 0) | 1u);
++		su_xhci_trb(ring + 8u, 0, 0, 0,
++		    (4u << 10) | ((bm & 0x80u) ? 0 : (1u << 16)) | (1u << 5) | 1u);
++	} else {
++		su_xhci_trb(ring + 4u, 0, 0, 0, (4u << 10) | (1u << 16) | (1u << 5) | 1u);
++	}
++	flush_dcache64(ring_pa, 0x100, 1);
++	flush_dcache64(buf_pa, 0x100, 1);
++	__asm__ volatile("dsb sy" ::: "memory");
++	su_wr(su_dwc, dboff + slot * 4u, 1u);
++	for (n = 0; n < 2000u; n++) {
++		uint32_t ectl = evt[su_xhci_evt * 4u + 3u];
++
++		flush_dcache64(su_xhci_pa + 0x300, 0x100, 1);
++		if ((ectl & 1u) == su_xhci_evt_cycle) {
++			uint32_t sts_now = evt[su_xhci_evt * 4u + 2u];
++			unsigned type = (ectl >> 10) & 0x3fu;
++
++			su_xhci_evt++;
++			if (su_xhci_evt >= 16u) {
++				su_xhci_evt = 0;
++				su_xhci_evt_cycle ^= 1u;
++			}
++			su_op_write(cap, rtsoff + 0x38,
++			    (uint32_t)(su_xhci_pa + 0x300 + su_xhci_evt * 16u) | (1u << 3));
++			if (type == 32u) {
++				unsigned cc = (sts_now >> 24) & 0xffu;
++
++				if (cc != 1u && cc != 13u) {
++					printf("SONGYUAN USB HOST: CTRL cc=%u\n", cc);
++					return -1;
++				}
++				if (len && data && (bm & 0x80u)) {
++					volatile uint8_t *src = (volatile uint8_t *)(su_xhci_uc + 0x700);
++					unsigned i;
++
++					for (i = 0; i < len; i++) {
++						data[i] = src[i];
++					}
++				}
++				return 0;
++			}
++		}
++		delay(1000);
++	}
++	printf("SONGYUAN USB HOST: CTRL timeout req=%u\n", req);
++	return -1;
++}
++
++static int
++su_xhci_bulk(uint32_t cap, uint32_t dboff, uint32_t rtsoff, unsigned slot,
++    unsigned ep, unsigned in, unsigned len, uint8_t *data)
++{
++	volatile uint32_t *ring = (volatile uint32_t *)(su_xhci_mem + 0x800 + (in ? 0x100 : 0));
++	volatile uint32_t *evt = (volatile uint32_t *)(su_xhci_mem + 0x300);
++	uint64_t buf_pa = su_xhci_pa + 0xa00;
++	unsigned n;
++	unsigned db = ep;
++
++	if (!in && data) {
++		volatile uint8_t *dst = (volatile uint8_t *)(su_xhci_mem + 0xa00);
++		unsigned i;
++
++		for (i = 0; i < len; i++) {
++			dst[i] = data[i];
++		}
++	}
++	bzero((void *)ring, 0x100);
++	su_xhci_trb(ring, (uint32_t)buf_pa, (uint32_t)(buf_pa >> 32), len,
++	    (1u << 10) | (1u << 5) | 1u);
++	flush_dcache64(su_xhci_pa + 0x800, 0x200, 1);
++	flush_dcache64(buf_pa, 0x200, 1);
++	__asm__ volatile("dsb sy" ::: "memory");
++	su_wr(su_dwc, dboff + slot * 4u, db);
++	for (n = 0; n < 3000u; n++) {
++		uint32_t ectl;
++
++		flush_dcache64(su_xhci_pa + 0x300, 0x100, 1);
++		ectl = evt[su_xhci_evt * 4u + 3u];
++		if ((ectl & 1u) == su_xhci_evt_cycle) {
++			uint32_t sts_now = evt[su_xhci_evt * 4u + 2u];
++			unsigned type = (ectl >> 10) & 0x3fu;
++
++			su_xhci_evt++;
++			if (su_xhci_evt >= 16u) {
++				su_xhci_evt = 0;
++				su_xhci_evt_cycle ^= 1u;
++			}
++			su_op_write(cap, rtsoff + 0x38,
++			    (uint32_t)(su_xhci_pa + 0x300 + su_xhci_evt * 16u) | (1u << 3));
++			if (type == 32u) {
++				unsigned cc = (sts_now >> 24) & 0xffu;
++
++				if (cc != 1u && cc != 13u) {
++					printf("SONGYUAN USB HOST: BULK cc=%u ep=%u\n", cc, ep);
++					return -1;
++				}
++				if (in && data) {
++					volatile uint8_t *src = (volatile uint8_t *)(su_xhci_uc + 0xa00);
++					unsigned i;
++
++					for (i = 0; i < len; i++) {
++						data[i] = src[i];
++					}
++				}
++				return 0;
++			}
++		}
++		delay(1000);
++	}
++	printf("SONGYUAN USB HOST: BULK timeout ep=%u\n", ep);
++	(void)cap;
++	(void)rtsoff;
++	return -1;
++}
++
++static int
++su_host_msc(uint32_t cap, uint32_t dboff, uint32_t rtsoff, unsigned slot,
++    unsigned ep_out, unsigned ep_in)
++{
++	uint8_t cbw[31];
++	uint8_t csw[13];
++	uint8_t inq[36];
++	uint8_t cap10[8];
++	unsigned i;
++	uint32_t blocks, blen;
++
++	bzero(cbw, sizeof(cbw));
++	cbw[0] = 0x55;
++	cbw[1] = 0x53;
++	cbw[2] = 0x42;
++	cbw[3] = 0x43;
++	cbw[8] = 36;
++	cbw[12] = 0x80;
++	cbw[14] = 6;
++	cbw[15] = 0x12;
++	cbw[19] = 36;
++	if (su_xhci_bulk(cap, dboff, rtsoff, slot, ep_out, 0, 31, cbw) ||
++	    su_xhci_bulk(cap, dboff, rtsoff, slot, ep_in, 1, 36, inq) ||
++	    su_xhci_bulk(cap, dboff, rtsoff, slot, ep_in, 1, 13, csw)) {
++		return -1;
++	}
++	printf("SONGYUAN USB HOST: INQUIRY");
++	for (i = 8; i < 36; i++) {
++		printf("%c", (inq[i] >= 32 && inq[i] < 127) ? inq[i] : '.');
++	}
++	printf("\n");
++	bzero(cbw, sizeof(cbw));
++	cbw[0] = 0x55;
++	cbw[1] = 0x53;
++	cbw[2] = 0x42;
++	cbw[3] = 0x43;
++	cbw[4] = 1;
++	cbw[8] = 8;
++	cbw[12] = 0x80;
++	cbw[14] = 10;
++	cbw[15] = 0x25;
++	if (su_xhci_bulk(cap, dboff, rtsoff, slot, ep_out, 0, 31, cbw) ||
++	    su_xhci_bulk(cap, dboff, rtsoff, slot, ep_in, 1, 8, cap10) ||
++	    su_xhci_bulk(cap, dboff, rtsoff, slot, ep_in, 1, 13, csw)) {
++		return -1;
++	}
++	blocks = ((uint32_t)cap10[0] << 24) | ((uint32_t)cap10[1] << 16) |
++	    ((uint32_t)cap10[2] << 8) | cap10[3];
++	blen = ((uint32_t)cap10[4] << 24) | ((uint32_t)cap10[5] << 16) |
++	    ((uint32_t)cap10[6] << 8) | cap10[7];
++	printf("SONGYUAN USB HOST: disk blocks=%u blen=%u\n", blocks + 1u, blen);
++	su_host_disk = 1;
++	return 0;
++}
++
++static int
++su_host_enum(uint32_t cap, uint32_t dboff, uint32_t rtsoff, unsigned port, unsigned speed)
++{
++	uint8_t desc[18];
++	uint8_t cfg[256];
++	volatile uint8_t *ictx = (volatile uint8_t *)(su_xhci_mem + 0xb00);
++	volatile uint64_t *dcbaa;
++	unsigned mps = (speed >= 4u) ? 512u : 64u;
++	unsigned i, n, ep_out = 2, ep_in = 3, found_msc = 0;
++	unsigned cfg_len;
++
++	if (su_xhci_cmd(cap, dboff, rtsoff, 9u, 0, 0, 0, 0)) {
++		return -1;
++	}
++	printf("SONGYUAN USB HOST: slot=%u port=%u speed=%u\n", su_xhci_slot, port, speed);
++	dcbaa = (volatile uint64_t *)su_xhci_mem;
++	bzero((void *)ictx, 0x100);
++	ictx[0x01] = 0; /* drop none; add flags live in input control at +0 */
++	((volatile uint32_t *)ictx)[1] = 3u; /* A0 | A1 */
++	((volatile uint32_t *)(ictx + 0x20))[0] = (1u << 27) | (speed << 20);
++	((volatile uint32_t *)(ictx + 0x20))[1] = port << 16;
++	((volatile uint32_t *)(ictx + 0x40))[1] = (4u << 3) | (mps << 16);
++	((volatile uint32_t *)(ictx + 0x40))[2] = (uint32_t)(su_xhci_pa + 0x500) | 1u;
++	((volatile uint32_t *)(ictx + 0x40))[3] = (uint32_t)((su_xhci_pa + 0x500) >> 32);
++	dcbaa[su_xhci_slot] = su_xhci_pa + 0xc00;
++	bzero((void *)(su_xhci_mem + 0xc00), 0x400);
++	flush_dcache64(su_xhci_pa, 0x1000, 1);
++	if (su_xhci_cmd(cap, dboff, rtsoff, 11u, (uint32_t)(su_xhci_pa + 0xb00),
++	    (uint32_t)((su_xhci_pa + 0xb00) >> 32), 0, su_xhci_slot << 24)) {
++		return -1;
++	}
++	if (su_xhci_ctrl(cap, dboff, rtsoff, su_xhci_slot, 0x80, 6, 0x0100, 0, 18, desc)) {
++		return -1;
++	}
++	printf("SONGYUAN USB HOST: DEV %02x%02x:%02x%02x class=%u mps0=%u\n",
++	    desc[9], desc[8], desc[11], desc[10], desc[4], desc[7]);
++	if (su_xhci_ctrl(cap, dboff, rtsoff, su_xhci_slot, 0x80, 6, 0x0200, 0, 9, cfg)) {
++		return -1;
++	}
++	cfg_len = cfg[2] | ((unsigned)cfg[3] << 8);
++	if (cfg_len > sizeof(cfg)) {
++		cfg_len = sizeof(cfg);
++	}
++	if (su_xhci_ctrl(cap, dboff, rtsoff, su_xhci_slot, 0x80, 6, 0x0200, 0,
++	    (uint16_t)cfg_len, cfg)) {
++		return -1;
++	}
++	n = 0;
++	while (n + 2u <= cfg_len) {
++		unsigned ln = cfg[n];
++
++		if (ln < 2u || n + ln > cfg_len) {
++			break;
++		}
++		if (cfg[n + 1] == 4u && ln >= 9u && cfg[n + 5] == 8u) {
++			found_msc = 1;
++		}
++		if (cfg[n + 1] == 5u && ln >= 7u && (cfg[n + 3] & 3u) == 2u) {
++			if (cfg[n + 2] & 0x80u) {
++				ep_in = cfg[n + 2] & 0x0fu;
++				ep_in = ep_in * 2u + 1u;
++			} else {
++				ep_out = (cfg[n + 2] & 0x0fu) * 2u;
++			}
++		}
++		n += ln;
++	}
++	if (su_xhci_ctrl(cap, dboff, rtsoff, su_xhci_slot, 0x00, 9, cfg[5], 0, 0, NULL)) {
++		return -1;
++	}
++	((volatile uint32_t *)ictx)[1] = 0u;
++	for (i = 2; i <= ep_in && i < 8u; i++) {
++		((volatile uint32_t *)ictx)[1] |= 1u << i;
++	}
++	((volatile uint32_t *)(ictx + 0x20))[0] = ((ep_in) << 27) | (speed << 20);
++	if (ep_out < 8u) {
++		((volatile uint32_t *)(ictx + 0x20 + ep_out * 0x20))[1] =
++		    (3u << 1) | (2u << 3) | ((speed >= 4u ? 1024u : 512u) << 16);
++		((volatile uint32_t *)(ictx + 0x20 + ep_out * 0x20))[2] =
++		    (uint32_t)(su_xhci_pa + 0x800) | 1u;
++		((volatile uint32_t *)(ictx + 0x20 + ep_out * 0x20))[3] =
++		    (uint32_t)((su_xhci_pa + 0x800) >> 32);
++	}
++	if (ep_in < 8u) {
++		((volatile uint32_t *)(ictx + 0x20 + ep_in * 0x20))[1] =
++		    (3u << 1) | (6u << 3) | ((speed >= 4u ? 1024u : 512u) << 16);
++		((volatile uint32_t *)(ictx + 0x20 + ep_in * 0x20))[2] =
++		    (uint32_t)(su_xhci_pa + 0x900) | 1u;
++		((volatile uint32_t *)(ictx + 0x20 + ep_in * 0x20))[3] =
++		    (uint32_t)((su_xhci_pa + 0x900) >> 32);
++	}
++	flush_dcache64(su_xhci_pa + 0xb00, 0x200, 1);
++	if (su_xhci_cmd(cap, dboff, rtsoff, 12u, (uint32_t)(su_xhci_pa + 0xb00),
++	    (uint32_t)((su_xhci_pa + 0xb00) >> 32), 0, su_xhci_slot << 24)) {
++		return -1;
++	}
++	printf("SONGYUAN USB HOST: configured msc=%u out=%u in=%u\n", found_msc, ep_out, ep_in);
++	if (found_msc) {
++		return su_host_msc(cap, dboff, rtsoff, su_xhci_slot, ep_out, ep_in);
++	}
++	return 0;
++}
++
++static int
++su_host_start(void)
++{
++	uint32_t cap, dboff, rtsoff, hcs1, hcc1, usbcmd, portsc;
++	unsigned nports, i, waited;
++	uint64_t dcbaa_pa, cmd_pa, erst_pa, evt_pa;
++
++	su_role_host = 1;
++	su_host_disk = 0;
++	printf("SONGYUAN USB HOST: enter usb-host\n");
++	if (su_rd(su_dwc, 0xc704) & (1u << 31)) {
++		su_wr(su_dwc, 0xc704, su_rd(su_dwc, 0xc704) & ~(1u << 31));
++	}
++	delay(20000);
++	su_wr(su_dwc, 0xc704, su_rd(su_dwc, 0xc704) | (1u << 30));
++	for (i = 0; i < 50u; i++) {
++		delay(20000);
++		if ((su_rd(su_dwc, 0xc704) & (1u << 30)) == 0) {
++			break;
++		}
++	}
++	{
++		uint32_t gctl = su_rd(su_dwc, 0xc110);
++
++		gctl = (gctl & ~((3u << 12) | (1u << 1))) | (1u << 12);
++		su_wr(su_dwc, 0xc110, gctl);
++		printf("SONGYUAN USB HOST: gctl=%08x\n", su_rd(su_dwc, 0xc110));
++	}
++	if (su_dma_page(&su_xhci_mem, &su_xhci_pa, "XHCI")) {
++		return -1;
++	}
++	bzero((void *)su_xhci_mem, 0x1000);
++	if (!su_xhci_uc) {
++		su_xhci_uc = ml_io_map_unmappable((vm_offset_t)su_xhci_pa, 0x1000, VM_WIMG_WCOMB);
++	}
++	cap = su_cap_read(0) & 0xffu;
++	hcs1 = su_cap_read(4);
++	hcc1 = su_cap_read(0x10);
++	dboff = su_cap_read(0x14) & ~3u;
++	rtsoff = su_cap_read(0x18) & ~0x1fu;
++	nports = (hcs1 >> 24) & 0xffu;
++	printf("SONGYUAN USB HOST: cap=%u ports=%u dboff=%x rtsoff=%x hcc=%x\n",
++	    cap, nports, dboff, rtsoff, hcc1);
++	su_op_write(cap, 0, su_op_read(cap, 0) & ~1u);
++	if (su_xhci_wait(cap, 4, 1u, 1u, 200)) {
++		printf("SONGYUAN USB HOST: halt fail sts=%x\n", su_op_read(cap, 4));
++		return -1;
++	}
++	su_op_write(cap, 0, 2u);
++	if (su_xhci_wait(cap, 0, 2u, 0, 200) || su_xhci_wait(cap, 4, (1u << 11), 0, 200)) {
++		printf("SONGYUAN USB HOST: reset fail\n");
++		return -1;
++	}
++	dcbaa_pa = su_xhci_pa;
++	cmd_pa = su_xhci_pa + 0x100;
++	evt_pa = su_xhci_pa + 0x300;
++	erst_pa = su_xhci_pa + 0x200;
++	((volatile uint32_t *)(su_xhci_mem + 0x200))[0] = (uint32_t)evt_pa;
++	((volatile uint32_t *)(su_xhci_mem + 0x200))[1] = (uint32_t)(evt_pa >> 32);
++	((volatile uint32_t *)(su_xhci_mem + 0x200))[2] = 16;
++	((volatile uint32_t *)(su_xhci_mem + 0x100 + 15u * 16u))[0] = (uint32_t)cmd_pa;
++	((volatile uint32_t *)(su_xhci_mem + 0x100 + 15u * 16u))[1] = (uint32_t)(cmd_pa >> 32);
++	((volatile uint32_t *)(su_xhci_mem + 0x100 + 15u * 16u))[3] = (6u << 10) | (1u << 1) | 1u;
++	flush_dcache64(su_xhci_pa, 0x400, 1);
++	su_op_write(cap, 0x38, 8u);
++	su_op_write(cap, 0x30, (uint32_t)dcbaa_pa);
++	su_op_write(cap, 0x34, (uint32_t)(dcbaa_pa >> 32));
++	su_op_write(cap, 0x18, (uint32_t)cmd_pa | 1u);
++	su_op_write(cap, 0x1c, (uint32_t)(cmd_pa >> 32));
++	su_op_write(cap, rtsoff + 0x28, 1u);
++	su_op_write(cap, rtsoff + 0x30, (uint32_t)erst_pa);
++	su_op_write(cap, rtsoff + 0x34, (uint32_t)(erst_pa >> 32));
++	su_op_write(cap, rtsoff + 0x38, (uint32_t)evt_pa | (1u << 3));
++	su_op_write(cap, rtsoff + 0x3c, (uint32_t)(evt_pa >> 32));
++	usbcmd = su_op_read(cap, 0) | 1u;
++	su_op_write(cap, 0, usbcmd);
++	if (su_xhci_wait(cap, 4, 1u, 0, 200)) {
++		printf("SONGYUAN USB HOST: run fail\n");
++		return -1;
++	}
++	su_xhci_cycle = 1;
++	su_xhci_enq = 0;
++	su_xhci_evt = 0;
++	su_xhci_evt_cycle = 1;
++	for (waited = 0; waited < 80u; waited++) {
++		for (i = 1; i <= nports; i++) {
++			portsc = su_op_read(cap, 0x400 + (i - 1u) * 0x10u);
++			if (portsc & 1u) {
++				unsigned speed = (portsc >> 10) & 0xfu;
++
++				printf("SONGYUAN USB HOST: port %u portsc=%08x speed=%u\n",
++				    i, portsc, speed);
++				su_op_write(cap, 0x400 + (i - 1u) * 0x10u, portsc | (1u << 4));
++				delay(50000);
++				portsc = su_op_read(cap, 0x400 + (i - 1u) * 0x10u);
++				printf("SONGYUAN USB HOST: port %u after reset %08x\n", i, portsc);
++				su_xhci_port = i;
++				return su_host_enum(cap, dboff, rtsoff, i, speed);
++			}
++		}
++		delay(100000);
++	}
++	printf("SONGYUAN USB HOST: no device on %u ports\n", nports);
++	return -1;
++}
++
++static void
++su_host_stop(void)
++{
++	uint32_t cap = su_cap_read(0) & 0xffu;
++
++	if (su_role_host) {
++		su_op_write(cap, 0, su_op_read(cap, 0) & ~1u);
++		delay(20000);
++	}
++	su_role_host = 0;
++	printf("SONGYUAN USB HOST: leave\n");
++}
++
++static unsigned
++su_role_due(void)
++{
++	uint64_t now = mach_absolute_time();
++	uint64_t elapsed_ns = 0;
++
++	if (!su_role_t0) {
++		su_role_t0 = now;
++		(void)PE_parse_boot_argn("usb-host", &su_host_sec, sizeof(su_host_sec));
++		(void)PE_parse_boot_argn("usb-back", &su_back_sec, sizeof(su_back_sec));
++		if (su_host_sec || su_back_sec) {
++			printf("SONGYUAN USB: usb-host=%u usb-back=%u\n", su_host_sec, su_back_sec);
++		}
++	}
++	absolutetime_to_nanoseconds(now - su_role_t0, &elapsed_ns);
++	if (!su_role_host && !su_host_done && su_host_sec &&
++	    elapsed_ns >= (uint64_t)su_host_sec * 1000000000ull) {
++		su_host_done = 1;
++		return 1;
++	}
++	if (su_role_host && su_back_sec && elapsed_ns >= (uint64_t)su_back_sec * 1000000000ull) {
++		return 2;
++	}
++	return 0;
++}
++
 +static int
 +su_ep0_listen(void)
 +{
@@ -10653,17 +13489,31 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +	 * this worker, sleeping between polls instead of spinning on a CPU. */
 +	for (;;) {
 +		uint64_t deadline;
++		unsigned due = su_role_due();
 +
-+		songyuan_lockdown_kick();
++		if (due == 1u) {
++			(void)su_host_start();
++		} else if (due == 2u) {
++			su_host_stop();
++			if (songyuan_dwc3_device_init() != 0) {
++				return -1;
++			}
++			return 0;
++		}
++		if (su_role_host) {
++			delay(100000);
++			continue;
++		}
 +		if (su_drain_events()) {
 +			printf("SONGYUAN DWC3: POLL error events=%u last=%08x\n",
 +			    su_evt_n, su_ev_last);
 +			su_mux_reset();
++			su_discard_input();
 +			return -1;
 +		}
 +		su_mux_pump();
-+		clock_interval_to_deadline(su_drain_took ? 2u : 10u,
-+		    NSEC_PER_MSEC, &deadline);
++		clock_interval_to_deadline(su_bulk_interval_us(&su_bulk_recent, su_drain_took),
++		    NSEC_PER_USEC, &deadline);
 +		(void)assert_wait_deadline(&poll_wait, THREAD_UNINT, deadline);
 +		thread_block(THREAD_CONTINUE_NULL);
 +	}
@@ -10680,7 +13530,7 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +			return -1;
 +	}
 +	su_usb_read_id();
-+	printf("SONGYUAN DWC3: DEVICE_INIT_BEGIN mux-stream-109\n");
++	printf("SONGYUAN DWC3: DEVICE_INIT_BEGIN mux-stream-113\n");
 +	id = su_rd(su_dwc, 0xc120);
 +	printf("SONGYUAN DWC3: GSNPSID=%08x\n", id);
 +	if (id != 0x33313130u) {
@@ -10727,12 +13577,12 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +	gctl = (gctl & ~((3u << 12) | (1u << 1))) | (2u << 12);
 +	su_wr(su_dwc, 0xc110, gctl);
 +	dcfg = su_rd(su_dwc, 0xc700);
-+	dcfg &= ~(7u | (0x7fu << 3) | (1u << 22));
++	dcfg = (dcfg & ~(7u | (0x7fu << 3) | (1u << 22))) | 4u;
 +	su_wr(su_dwc, 0xc700, dcfg);
 +	gctl = su_rd(su_dwc, 0xc110);
 +	dcfg = su_rd(su_dwc, 0xc700);
 +	if (((gctl >> 12) & 3u) != 2u || (gctl & (1u << 1)) != 0 ||
-+	    (dcfg & 7u) != 0 || (dcfg & (0x7fu << 3)) != 0 ||
++	    (dcfg & 7u) != 4u || (dcfg & (0x7fu << 3)) != 0 ||
 +	    (dcfg & (1u << 22)) != 0) {
 +		printf("SONGYUAN DWC3: DEVICE_MODE_FAIL gctl=%08x dcfg=%08x\n",
 +		    gctl, dcfg);
@@ -10760,6 +13610,7 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +		return -1;
 +	}
 +	printf("SONGYUAN DWC3: DEVICE_INIT_OK\n");
++	(void)songyuan_usb_hostio_publish();
 +	return su_ep0_listen();
 +}
 +
@@ -10776,322 +13627,69 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +	    su_rd(su_dwc, 0xc81c), su_rd(su_dwc, 0xc704));
 +}
 +
-+
-+static int sy_ld_pid;
-+static uint64_t sy_ld_seen;
-+static thread_t sy_ld_main;
-+static int sy_ld_budget;
-+
++/* PANDORA, development only. Snapshot scalar metadata under the existing
++ * socket lock. No file descriptor scans, extra locks or payload access.
++ * peer=0 is the local IPv4 listener. Only log accepted loopback streams. */
++int songyuan_ld_listener(struct socket *so);
 +int
-+songyuan_lockdown_checkin_fail(void)
++songyuan_ld_listener(struct socket *so)
 +{
-+	if (sy_ld_budget <= 0 || current_thread() != sy_ld_main) {
++	if (!su_ipv4_tcp(so) || !(so->so_options & SO_ACCEPTCONN)) {
 +		return 0;
 +	}
-+	sy_ld_budget--;
-+	printf("SONGYUAN DWC3: LOCKDOWN_FD checkin fail %d\n", 3 - sy_ld_budget);
-+	return 1;
++	struct inpcb *inp = sotoinpcb(so);
++	return inp && inp->inp_lport == htons(62078) && !inp->inp_fport &&
++	    (inp->inp_laddr.s_addr == htonl(INADDR_ANY) ||
++	    inp->inp_laddr.s_addr == htonl(INADDR_LOOPBACK));
 +}
 +
-+static void
-+songyuan_lockdown_kick(void)
++unsigned songyuan_ld_peer(struct socket *so);
++void songyuan_ld_event(unsigned peer, const char *op, long long count, int error);
++
++unsigned
++songyuan_ld_peer(struct socket *so)
 +{
-+	proc_t p;
-+	struct uthread *uth;
-+	thread_t th;
-+	int state;
-+	uint64_t wait;
-+	int i;
-+
-+	if (sy_ld_main != THREAD_NULL) {
-+		return;
++	if (!su_ipv4_tcp(so)) {
++		return 0;
 +	}
-+	if (sy_ld_pid == 0) {
-+		for (i = 1; i < 1024; i++) {
-+			char name[32];
-+
-+			p = proc_find(i);
-+			if (p == NULL) {
-+				continue;
-+			}
-+			proc_name(i, name, sizeof(name));
-+			proc_rele(p);
-+			if (strcmp(name, "lockdownd") == 0) {
-+				sy_ld_pid = i;
-+				sy_ld_seen = mach_absolute_time();
-+				printf("SONGYUAN DWC3: LOCKDOWN_FD arm pid=%d\n", i);
-+				return;
-+			}
-+		}
-+		return;
++	struct inpcb *inp = sotoinpcb(so);
++	if (!inp || inp->inp_lport != htons(62078) ||
++	    inp->inp_faddr.s_addr != htonl(INADDR_LOOPBACK) ||
++	    inp->inp_laddr.s_addr != htonl(INADDR_LOOPBACK)) {
++		return 0;
 +	}
-+	nanoseconds_to_absolutetime(1500ULL * NSEC_PER_MSEC, &wait);
-+	if (mach_absolute_time() - sy_ld_seen < wait) {
-+		return;
-+	}
-+	p = proc_find(sy_ld_pid);
-+	if (p == NULL) {
-+		return;
-+	}
-+	proc_lock(p);
-+	uth = TAILQ_FIRST(&p->p_uthlist);
-+	th = uth != NULL ? get_machthread(uth) : THREAD_NULL;
-+	state = songyuan_lockdown_receive_state(th);
-+	proc_unlock(p);
-+	proc_rele(p);
-+	if (th == THREAD_NULL ||
-+	    (state != (int)MACH_RCV_IN_PROGRESS &&
-+	    state != (int)MACH_RCV_IN_PROGRESS_TIMED)) {
-+		return;
-+	}
-+	sy_ld_main = th;
-+	sy_ld_budget = 3;
-+	(void)thread_abort(th);
-+	printf("SONGYUAN DWC3: LOCKDOWN_FD checkin abort state=%x\n", state);
++	return ntohs(inp->inp_fport);
 +}
 +
-+/*
-+ * lockdownd's check-in did not receive launchd's MyIPv4Socket. Its fallback
-+ * bind of 62078 hits EADDRINUSE and returns before dispatch_resume. Share
-+ * the existing listening fileglob onto that fd so listen/accept run on the
-+ * socket that already holds the queued QueryType. No second listener.
-+ */
-+int
-+songyuan_lockdown_take_fd(struct sockaddr *sa, int fd, struct socket *mine)
++void songyuan_ld_io(unsigned, uint64_t, const char *, long long, int);
++void
++songyuan_ld_io(unsigned peer, uint64_t generation, const char *op, long long count, int error)
 +{
-+	struct sockaddr_in *sin;
-+	proc_t launchd;
-+	proc_t self;
-+	struct fileglob *src = NULL;
-+	struct fileglob *old;
-+	struct fileproc *mfp;
-+	char name[32];
-+	int i;
-+	int holder;
-+	int found = 0;
-+	int socks = 0;
-+	int qlen = -1;
-+
-+	if (sa == NULL || mine == NULL || fd < 0) {
-+		return EADDRINUSE;
-+	}
-+	proc_name(proc_pid(current_proc()), name, sizeof(name));
-+	if (strcmp(name, "lockdownd") != 0) {
-+		return EADDRINUSE;
-+	}
-+	if (sa->sa_family != AF_INET && sa->sa_family != AF_INET6) {
-+		printf("SONGYUAN DWC3: LOCKDOWN_FD skip fam=%u\n", sa->sa_family);
-+			return EADDRINUSE;
-+	}
-+	sin = (struct sockaddr_in *)sa;
-+	if (sin->sin_port != htons(62078)) {
-+		return EADDRINUSE;
-+	}
-+	printf("SONGYUAN DWC3: LOCKDOWN_FD try fam=%u\n", sa->sa_family);
-+
-+	for (holder = 1; holder < 1024 && src == NULL; holder++) {
-+		launchd = proc_find(holder);
-+		if (launchd == NULL) {
-+			continue;
-+		}
-+		proc_fdlock(launchd);
-+		for (i = 0; i < launchd->p_fd.fd_nfiles; i++) {
-+			struct fileproc *fp = launchd->p_fd.fd_ofiles[i];
-+			struct socket *lso;
-+			struct inpcb *inp;
-+			int family;
-+
-+			if (fp == NULL || fp->fp_glob == NULL) {
-+				continue;
-+			}
-+			if ((launchd->p_fd.fd_ofileflags[i] & UF_RESERVED) != 0) {
-+				continue;
-+			}
-+			if (FILEGLOB_DTYPE(fp->fp_glob) != DTYPE_SOCKET) {
-+				continue;
-+			}
-+			socks++;
-+			lso = fp_get_data(fp);
-+			if (lso == NULL || lso == mine || lso->so_proto == NULL ||
-+			    lso->so_proto->pr_domain == NULL) {
-+				continue;
-+			}
-+			family = lso->so_proto->pr_domain->dom_family;
-+			if (family != AF_INET && family != AF_INET6) {
-+				continue;
-+			}
-+			inp = sotoinpcb(lso);
-+			if (inp == NULL || inp->inp_lport != htons(62078) ||
-+			    inp->inp_fport != 0) {
-+				continue;
-+			}
-+			src = fp->fp_glob;
-+			fg_ref(launchd, src);
-+			qlen = lso->so_qlen;
-+			found = holder;
-+			break;
-+		}
-+		proc_fdunlock(launchd);
-+		proc_rele(launchd);
-+	}
-+	if (src == NULL) {
-+		printf("SONGYUAN DWC3: LOCKDOWN_FD miss socks=%d\n", socks);
-+			return EADDRINUSE;
-+	}
-+
-+	self = current_proc();
-+	proc_fdlock(self);
-+	if (fd >= self->p_fd.fd_nfiles ||
-+	    (mfp = self->p_fd.fd_ofiles[fd]) == NULL || mfp->fp_glob == NULL) {
-+		proc_fdunlock(self);
-+		fg_drop(self, src);
-+		return EADDRINUSE;
-+	}
-+	old = mfp->fp_glob;
-+	if (old != src) {
-+		mfp->fp_glob = src;
-+	}
-+	proc_fdunlock(self);
-+	if (old != src) {
-+		fg_drop(self, old);
-+	} else {
-+		fg_drop(self, src);
-+	}
-+	printf("SONGYUAN DWC3: LOCKDOWN_FD port=62078 q=%d pid=%d\n", qlen, found);
-+	return 0;
++	su_note_io(peer, generation, op, count, error);
++	songyuan_ld_event(peer, op, count, error);
 +}
 +
-+/*
-+ * ipWorker calls setsockopt(SO_OPPORTUNISTIC) on the fd check-in returned,
-+ * and aborts before dispatch_resume if that fd is not a socket. bind() is
-+ * not reached, so take_fd never runs. Put launchd's 62078 listener on this
-+ * fd before setsockopt looks it up. An unbound socket is the fallback's
-+ * new socket; leave it for bind().
-+ */
-+int
-+songyuan_lockdown_adopt(int fd)
++void
++songyuan_ld_event(unsigned peer, const char *op, long long count, int error)
 +{
-+	proc_t launchd;
-+	proc_t self;
-+	struct fileglob *src = NULL;
-+	struct fileglob *old;
-+	struct fileproc *mfp;
-+	char name[32];
-+	int i;
-+	int holder;
-+	int found = 0;
-+	int socks = 0;
-+	int qlen = -1;
-+
-+	if (fd < 0) {
-+		return 0;
++	static unsigned logged;
++	if (__atomic_load_n(&logged, __ATOMIC_RELAXED) >= 256) {
++		return;
 +	}
-+	proc_name(proc_pid(current_proc()), name, sizeof(name));
-+	if (strcmp(name, "lockdownd") != 0) {
-+		return 0;
++	unsigned seq = __atomic_fetch_add(&logged, 1, __ATOMIC_RELAXED);
++	if (seq < 255) {
++		printf("SONGYUAN DWC3: LD_IO seq=%u peer=%u pid=%d op=%s bytes=%lld err=%d\n",
++		    seq, peer, (int)proc_selfpid(), op, count, error);
++	} else if (seq == 255) {
++		printf("SONGYUAN DWC3: LD_IO truncated\n");
 +	}
-+	self = current_proc();
-+	proc_fdlock(self);
-+	if (fd < self->p_fd.fd_nfiles &&
-+	    (mfp = self->p_fd.fd_ofiles[fd]) != NULL &&
-+	    mfp->fp_glob != NULL &&
-+	    FILEGLOB_DTYPE(mfp->fp_glob) == DTYPE_SOCKET) {
-+		struct socket *so = fp_get_data(mfp);
-+		struct inpcb *inp;
-+		int family;
-+
-+		if (so != NULL && so->so_proto != NULL &&
-+		    so->so_proto->pr_domain != NULL) {
-+			family = so->so_proto->pr_domain->dom_family;
-+			if ((family == AF_INET || family == AF_INET6) &&
-+			    (inp = sotoinpcb(so)) != NULL && inp->inp_fport == 0) {
-+				if (inp->inp_lport == 0 ||
-+				    inp->inp_lport == htons(62078)) {
-+					proc_fdunlock(self);
-+					return 0;
-+				}
-+			}
-+		}
-+	}
-+	proc_fdunlock(self);
-+
-+	for (holder = 1; holder < 1024 && src == NULL; holder++) {
-+		launchd = proc_find(holder);
-+		if (launchd == NULL) {
-+			continue;
-+		}
-+		proc_fdlock(launchd);
-+		for (i = 0; i < launchd->p_fd.fd_nfiles; i++) {
-+			struct fileproc *fp = launchd->p_fd.fd_ofiles[i];
-+			struct socket *lso;
-+			struct inpcb *inp;
-+			int family;
-+
-+			if (fp == NULL || fp->fp_glob == NULL) {
-+				continue;
-+			}
-+			if ((launchd->p_fd.fd_ofileflags[i] & UF_RESERVED) != 0) {
-+				continue;
-+			}
-+			if (FILEGLOB_DTYPE(fp->fp_glob) != DTYPE_SOCKET) {
-+				continue;
-+			}
-+			socks++;
-+			lso = fp_get_data(fp);
-+			if (lso == NULL || lso->so_proto == NULL ||
-+			    lso->so_proto->pr_domain == NULL) {
-+				continue;
-+			}
-+			family = lso->so_proto->pr_domain->dom_family;
-+			if (family != AF_INET && family != AF_INET6) {
-+				continue;
-+			}
-+			inp = sotoinpcb(lso);
-+			if (inp == NULL || inp->inp_lport != htons(62078) ||
-+			    inp->inp_fport != 0) {
-+				continue;
-+			}
-+			src = fp->fp_glob;
-+			fg_ref(launchd, src);
-+			qlen = lso->so_qlen;
-+			found = holder;
-+			break;
-+		}
-+		proc_fdunlock(launchd);
-+		proc_rele(launchd);
-+	}
-+	if (src == NULL) {
-+		printf("SONGYUAN DWC3: LOCKDOWN_FD adopt miss socks=%d\n", socks);
-+			return 0;
-+	}
-+	self = current_proc();
-+	proc_fdlock(self);
-+	if (fd >= self->p_fd.fd_nfiles ||
-+	    (mfp = self->p_fd.fd_ofiles[fd]) == NULL || mfp->fp_glob == NULL) {
-+		proc_fdunlock(self);
-+		fg_drop(self, src);
-+		return 0;
-+	}
-+	old = mfp->fp_glob;
-+	if (old != src) {
-+		mfp->fp_glob = src;
-+	}
-+	proc_fdunlock(self);
-+	if (old != src) {
-+		fg_drop(self, old);
-+	} else {
-+		fg_drop(self, src);
-+	}
-+	printf("SONGYUAN DWC3: LOCKDOWN_FD adopt q=%d pid=%d\n", qlen, found);
-+	return 0;
 +}
 +#endif /* PANDORA */
 diff --git a/iokit/Kernel/arm/SongyuanUsbNub.cpp b/iokit/Kernel/arm/SongyuanUsbNub.cpp
 new file mode 100644
-index 0000000000000000000000000000000000000000..0000000000000000000000000000000000000000
 --- /dev/null
 +++ b/iokit/Kernel/arm/SongyuanUsbNub.cpp
-@@ -0,0 +1,980 @@
+@@ -0,0 +1,1080 @@
 +/*
 + * Publish Apple's AppleNubSynopsysOTGDevice (20H392) on this phone's DWC3.
 + *
@@ -11106,7 +13704,7 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 + * the same type the device tree publishes.
 + *
 + * The register window is this phone's controller, 0x0a600000 for 0x100000.
-+ * The interrupt is the dwc3 child's line measured on a928b15f: INTID 165,
++ * The interrupt is the dwc3 child's line measured on the test board: INTID 165,
 + * level, the two cells SweetGIC expects (INTID, Linux trigger 4).
 + *
 + * start() then asks AppleEmbeddedUSB for a PHY client. That kext's constructors
@@ -11139,6 +13737,7 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +#include <libkern/c++/OSDictionary.h>
 +#include <libkern/c++/OSMetaClass.h>
 +#include <libkern/c++/OSNumber.h>
++#include <libkern/c++/OSBoolean.h>
 +#include <libkern/c++/OSSymbol.h>
 +#include <pexpert/pexpert.h>
 +
@@ -11161,6 +13760,8 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +extern "C" bool sweet_gic_ready(void);
 +extern "C" bool pandora_log_sync(void);
 +extern "C" int songyuan_usb_publish(void);
++extern "C" int songyuan_usb_hostio_publish(void);
++extern "C" void songyuan_usb_hostio_set_active(int active);
 +extern "C" void songyuan_usb_event_probe(const char *);
 +extern "C" int songyuan_usb_unmask_gevnt(void);
 +extern "C" void songyuan_usb_dma_probe(const char *, uint64_t, uint64_t, uint32_t);
@@ -12065,17 +14666,148 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +	printf("SONGYUAN USB: AppleNubSynopsysOTGDevice started\n");
 +	return 0;
 +}
++
++/*
++ * lockdownd matches IOUSBDeviceInterface and AppleUSBDeviceMux, then sets the
++ * USB host connected flag from USBDeviceFunction AppleUSBMux or PTP with
++ * IsActive true, or from messages 0xe3ff8110 / 0xe3ff8201. The 16.7.16 USB
++ * kexts stay unloaded. These two services are the native DWC3 stand-in for
++ * that contract.
++ */
++class IOUSBDeviceInterface : public IOService {
++	OSDeclareDefaultStructors(IOUSBDeviceInterface)
++};
++OSDefineMetaClassAndStructors(IOUSBDeviceInterface, IOService)
++
++class AppleUSBDeviceMux : public IOService {
++	OSDeclareDefaultStructors(AppleUSBDeviceMux)
++};
++OSDefineMetaClassAndStructors(AppleUSBDeviceMux, IOService)
++
++static IOService *su_hostio_iface;
++static IOService *su_hostio_mux;
++static int su_hostio_active;
++
++static IOService *
++su_hostio_make(IOService *svc, const char *name)
++{
++	IOService *parent = IOService::getResourceService();
++
++	if (!svc || !parent) {
++		return NULL;
++	}
++	if (!svc->init() || !svc->attach(parent) || !svc->inPlane(gIOServicePlane)) {
++		svc->detach(parent);
++		return NULL;
++	}
++	svc->setName(name);
++	return svc;
++}
++
++extern "C" int
++songyuan_usb_hostio_publish(void)
++{
++	IOUSBDeviceInterface *iface;
++	AppleUSBDeviceMux *mux;
++
++	if (su_hostio_iface && su_hostio_mux) {
++		return 0;
++	}
++	iface = new IOUSBDeviceInterface;
++	mux = new AppleUSBDeviceMux;
++	su_hostio_iface = su_hostio_make(iface, "IOUSBDeviceInterface");
++	su_hostio_mux = su_hostio_make(mux, "AppleUSBDeviceMux");
++	if (!su_hostio_iface || !su_hostio_mux) {
++		printf("SONGYUAN USB HOSTIO: publish failed\n");
++		return -1;
++	}
++	su_hostio_iface->setProperty("USBDeviceFunction", "AppleUSBMux");
++	su_hostio_iface->setProperty("IsActive", false);
++	su_hostio_iface->registerService(kIOServiceSynchronous);
++	su_hostio_mux->registerService(kIOServiceSynchronous);
++	printf("SONGYUAN USB HOSTIO: published IOUSBDeviceInterface AppleUSBDeviceMux\n");
++	return 0;
++}
++
++extern "C" void
++songyuan_usb_hostio_set_active(int active)
++{
++	int on = active ? 1 : 0;
++
++	if (songyuan_usb_hostio_publish() != 0) {
++		return;
++	}
++	if (su_hostio_active == on) {
++		return;
++	}
++	su_hostio_active = on;
++	su_hostio_iface->setProperty("IsActive", on != 0);
++	if (on) {
++		su_hostio_iface->messageClients(0xe3ff8110u, (void *)(uintptr_t)1);
++		su_hostio_mux->messageClients(0xe3ff8201u, (void *)(uintptr_t)1);
++	} else {
++		su_hostio_iface->messageClients(0xe3ff8111u, (void *)(uintptr_t)0);
++		su_hostio_mux->messageClients(0xe3ff8201u, (void *)(uintptr_t)0);
++	}
++	printf("SONGYUAN USB HOSTIO: active=%d\n", on);
++}
 +#else
 +extern "C" int
 +songyuan_usb_publish(void)
 +{
 +	return -1;
 +}
++
++extern "C" int
++songyuan_usb_hostio_publish(void)
++{
++	return -1;
++}
++
++extern "C" void
++songyuan_usb_hostio_set_active(int active)
++{
++	(void)active;
++}
 +#endif /* PANDORA */
 diff --git a/bsd/dev/pandora_cachevol.c b/bsd/dev/pandora_cachevol.c
 --- a/bsd/dev/pandora_cachevol.c
 +++ b/bsd/dev/pandora_cachevol.c
-@@ -559,6 +559,7 @@
+@@ -364,19 +364,23 @@
+  * 0352: Setup Assistant itself rewrites com.apple.purplebuddy.plist with only
+  * {lastPrepareLaunchSentinel, UserChoseLanguage} when it runs (seen on the phone: 115 bytes,
+  * no SetupDone), so after the first run it runs again on every boot. These are the firmware
+- * pack's own seed bytes (SetupDone true, SetupFinishedAllSteps true, SetupVersion 11): write
++ * seed bytes (SetupDone true, SetupFinishedAllSteps true, SetupVersion 11, SetupState SetupUsingAssistant, ForceNoBuddy true): write
+  * them after the pack install and again just before SpringBoard starts.
+  */
+ static const uint8_t cv_seed_purplebuddy[] = {
+-	0x62, 0x70, 0x6c, 0x69, 0x73, 0x74, 0x30, 0x30, 0xd4, 0x01, 0x02, 0x03, 0x04, 0x05, 0x05,
+-	0x06, 0x07, 0x59, 0x53, 0x65, 0x74, 0x75, 0x70, 0x44, 0x6f, 0x6e, 0x65, 0x5f, 0x10, 0x15,
+-	0x53, 0x65, 0x74, 0x75, 0x70, 0x46, 0x69, 0x6e, 0x69, 0x73, 0x68, 0x65, 0x64, 0x41, 0x6c,
+-	0x6c, 0x53, 0x74, 0x65, 0x70, 0x73, 0x5c, 0x53, 0x65, 0x74, 0x75, 0x70, 0x56, 0x65, 0x72,
+-	0x73, 0x69, 0x6f, 0x6e, 0x5f, 0x10, 0x13, 0x64, 0x61, 0x65, 0x6d, 0x6f, 0x6e, 0x69, 0x7a,
+-	0x65, 0x4e, 0x65, 0x65, 0x64, 0x73, 0x54, 0x6f, 0x52, 0x75, 0x6e, 0x09, 0x10, 0x0b, 0x08,
+-	0x08, 0x11, 0x1b, 0x33, 0x40, 0x56, 0x57, 0x59, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01,
+-	0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+-	0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x5a,
++	0x62, 0x70, 0x6c, 0x69, 0x73, 0x74, 0x30, 0x30, 0xd6, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06,
++	0x07, 0x07, 0x07, 0x08, 0x09, 0x0a, 0x5c, 0x46, 0x6f, 0x72, 0x63, 0x65, 0x4e, 0x6f, 0x42,
++	0x75, 0x64, 0x64, 0x79, 0x59, 0x53, 0x65, 0x74, 0x75, 0x70, 0x44, 0x6f, 0x6e, 0x65, 0x5f,
++	0x10, 0x15, 0x53, 0x65, 0x74, 0x75, 0x70, 0x46, 0x69, 0x6e, 0x69, 0x73, 0x68, 0x65, 0x64,
++	0x41, 0x6c, 0x6c, 0x53, 0x74, 0x65, 0x70, 0x73, 0x5a, 0x53, 0x65, 0x74, 0x75, 0x70, 0x53,
++	0x74, 0x61, 0x74, 0x65, 0x5c, 0x53, 0x65, 0x74, 0x75, 0x70, 0x56, 0x65, 0x72, 0x73, 0x69,
++	0x6f, 0x6e, 0x5f, 0x10, 0x13, 0x64, 0x61, 0x65, 0x6d, 0x6f, 0x6e, 0x69, 0x7a, 0x65, 0x4e,
++	0x65, 0x65, 0x64, 0x73, 0x54, 0x6f, 0x52, 0x75, 0x6e, 0x09, 0x5f, 0x10, 0x13, 0x53, 0x65,
++	0x74, 0x75, 0x70, 0x55, 0x73, 0x69, 0x6e, 0x67, 0x41, 0x73, 0x73, 0x69, 0x73, 0x74, 0x61,
++	0x6e, 0x74, 0x10, 0x0b, 0x08, 0x08, 0x15, 0x22, 0x2c, 0x44, 0x4f, 0x5c, 0x72, 0x73, 0x89,
++	0x8b, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
++	0x00, 0x0b, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
++	0x00, 0x00, 0x8c
+ };
+ static const uint8_t cv_seed_notbackedup[] = {
+ 	0x62, 0x70, 0x6c, 0x69, 0x73, 0x74, 0x30, 0x30, 0xd7, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06,
+@@ -926,6 +930,7 @@
  extern kern_return_t thread_terminate(thread_t);
  extern kern_return_t kernel_thread_start_priority(thread_continue_t, void *, integer_t, thread_t *);
  void pandora_wlan_init(void);
@@ -12083,7 +14815,7 @@ diff --git a/bsd/dev/pandora_cachevol.c b/bsd/dev/pandora_cachevol.c
  
  /* ---- windows (live DT /soc/pcie@1c00000 reg, reg-names) ---- */
  #define SY_PARF_PA	0x01c00000UL	/* "parf", 0x3000 */
-@@ -4651,6 +4652,7 @@
+@@ -44794,6 +44799,7 @@
  {
  	thread_t thread;
  	pandora_wlan_init();	/* M1: PCIe RC0 bring-up, boot-arg songyuan_wlan */
@@ -12094,7 +14826,7 @@ diff --git a/bsd/dev/pandora_cachevol.c b/bsd/dev/pandora_cachevol.c
 diff --git a/bsd/kern/sweet_amfi.c b/bsd/kern/sweet_amfi.c
 --- a/bsd/kern/sweet_amfi.c
 +++ b/bsd/kern/sweet_amfi.c
-@@ -297,6 +297,197 @@
+@@ -297,6 +297,306 @@
   * data (container paths, extension tokens) fail with ENOENT. The first
   * use of each operation number is logged.
   */
@@ -12229,6 +14961,115 @@ diff --git a/bsd/kern/sweet_amfi.c b/bsd/kern/sweet_amfi.c
 +	return release ? 0 : copyout(&handle, a[2], sizeof(handle));
 +}
 +
++
++/* afcd exits if sandbox_extension_issue_file returns NULL. The photo
++ * bridge answers only the TCC Photos class, so com.apple.afc.root got
++ * ENOENT and AFC never checked in. Issue and consume one Media ticket
++ * for /usr/libexec/afcd only. Token shape matches the photo tickets
++ * this userland already accepted. */
++static LCK_GRP_DECLARE(sy_afc_group, "sy_afc");
++static LCK_MTX_DECLARE(sy_afc_lock, &sy_afc_group);
++static struct sy_photo_ticket sy_afc_slots[8];
++static unsigned sy_afc_next;
++static unsigned sy_afc_events;
++
++static int
++sy_afc_media_path(user_addr_t path)
++{
++	char buf[MAXPATHLEN];
++	vm_size_t copied = 0;
++	if (!path || copyinstr(path, buf, sizeof(buf), &copied) || copied < 2) {
++		return 0;
++	}
++	if (strcmp(buf, "/private/var/mobile/Media") == 0 ||
++	    strcmp(buf, "/private/var/mobile/Media/") == 0 ||
++	    strcmp(buf, "/var/mobile/Media") == 0 ||
++	    strcmp(buf, "/var/mobile/Media/") == 0) {
++		return 1;
++	}
++	if (strncmp(buf, "/private/var/mobile/Media/", 26) == 0 ||
++	    strncmp(buf, "/var/mobile/Media/", 18) == 0) {
++		return 1;
++	}
++	return 0;
++}
++
++static int
++sy_afc_issue(proc_t p, user_addr_t arg)
++{
++	uint64_t a[7];
++	char cls[80];
++	vm_size_t copied = 0;
++	if (copyin(arg, a, sizeof(a)) ||
++	    copyinstr(a[0], cls, sizeof(cls), &copied) ||
++	    copied != sizeof("com.apple.afc.root") ||
++	    strcmp(cls, "com.apple.afc.root") != 0) {
++		return ENOENT;
++	}
++	if (a[1] != 0 || !sy_afc_media_path(a[2])) {
++		return ENOENT;
++	}
++	if (!sy_photo_binary(p, "com.apple.afcd", "/usr/libexec/afcd")) {
++		printf("SONGYUAN AFC: issuer identity rejected\n");
++		return EPERM;
++	}
++	struct sy_photo_ticket t = {0};
++	uint32_t r[4];
++	read_random(r, sizeof(r));
++	snprintf(t.value, sizeof(t.value), "af:%08x%08x%08x%08x", r[0], r[1], r[2], r[3]);
++	read_random(&t.handle, sizeof(t.handle));
++	t.handle = (t.handle & 0x0000ffffffffffffULL) | 0x4146000000000000ULL;
++	int err = copyout(t.value, a[4], sizeof(t.value));
++	if (err != 0) {
++		return err;
++	}
++	lck_mtx_lock(&sy_afc_lock);
++	sy_afc_slots[sy_afc_next++ % 8] = t;
++	if (sy_afc_next <= 3) {
++		printf("SONGYUAN AFC: sandbox ticket issued\n");
++	}
++	lck_mtx_unlock(&sy_afc_lock);
++	return 0;
++}
++
++static int
++sy_afc_use(proc_t p, user_addr_t arg)
++{
++	uint64_t a[3] = {0};
++	char token[36] = {0};
++	if (copyin(arg, a, sizeof(a))) {
++		return EFAULT;
++	}
++	if (a[1] != sizeof(token) || copyin(a[0], token, sizeof(token)) ||
++	    memcmp(token, "af:", 3) != 0 || token[35] != 0) {
++		return ENOENT;
++	}
++	if (!sy_photo_binary(p, "com.apple.afcd", "/usr/libexec/afcd")) {
++		return EPERM;
++	}
++	uint64_t owner = proc_uniqueid(p);
++	uint64_t handle = 0;
++	lck_mtx_lock(&sy_afc_lock);
++	for (unsigned i = 0; i < 8; i++) {
++		struct sy_photo_ticket *t = &sy_afc_slots[i];
++		if (t->handle && !t->owner &&
++		    memcmp(token, t->value, sizeof(token)) == 0) {
++			if (sy_afc_events++ < 3) {
++				printf("SONGYUAN AFC: sandbox ticket consumed\n");
++			}
++			t->owner = owner;
++			bzero(t->value, sizeof(t->value));
++			handle = t->handle;
++			break;
++		}
++	}
++	lck_mtx_unlock(&sy_afc_lock);
++	if (!handle) {
++		return ENOENT;
++	}
++	return copyout(&handle, a[2], sizeof(handle));
++}
++
 +/* PluginKit asks only for its own MCM directory. Match the process
 + * identity against the per-volume map assembled from MCM metadata.
 + * Reject cross-process lookups and never manufacture a new directory. */
@@ -12292,18 +15133,23 @@ diff --git a/bsd/kern/sweet_amfi.c b/bsd/kern/sweet_amfi.c
  static uint64_t sweet_sandbox_seen;
  
  static int
-@@ -309,9 +500,13 @@
+@@ -309,9 +609,18 @@
  		printf("SWEET Sandbox: %s op %d\n", name, call);
  	}
  	switch (call) {
 -	case 4:         /* container path (audit token / pid) */
 -	case 5:         /* extension issue */
 -	case 6:         /* extension consume */
-+	case 5:
-+		return sy_photo_issue(p, arg);
-+	case 6:
++	case 5: {
++		int err = sy_photo_issue(p, arg);
++		return err == ENOENT ? sy_afc_issue(p, arg) : err;
++	}
++	case 6: {
++		int err = sy_photo_use(p, arg, 0);
++		return err == ENOENT ? sy_afc_use(p, arg) : err;
++	}
 +	case 7:
-+		return sy_photo_use(p, arg, call == 7);
++		return sy_photo_use(p, arg, 1);
 +	case 4:
 +		return sy_plugin_path(p, arg);
  	case 0x43:      /* container expected */
@@ -12313,11 +15159,13 @@ diff --git a/bsd/kern/sy_aks_lab.h b/bsd/kern/sy_aks_lab.h
 new file mode 100644
 --- /dev/null
 +++ b/bsd/kern/sy_aks_lab.h
-@@ -0,0 +1,96 @@
+@@ -0,0 +1,113 @@
 +/* Disposable development volume only. No persistent keybag and no host secrets.
 + * Do not enable this profile on an existing /private/var. */
 +#include <libkern/crypto/aes.h>
++#include <libkern/crypto/sha2.h>
 +#include <pexpert/pexpert.h>
++#include <sys/systm.h>
 +
 +static void
 +sy_erase(void *p, unsigned n)
@@ -12388,9 +15236,7 @@ new file mode 100644
 +int
 +sy_aks_lab_service(int wrap, uint64_t cls, const void *input, void *output)
 +{
-+	int lab = 0;
-+	if (!PE_parse_boot_argn("sy_aks_lab", &lab, sizeof(lab)) || lab != 1 ||
-+	    cls < 6 || cls > 11) {
++	if (cls < 6 || cls > 11) {
 +		return -1;
 +	}
 +	proc_t caller = proc_self();
@@ -12404,8 +15250,25 @@ new file mode 100644
 +	}
 +	lck_mtx_lock(&sy_aks_lock);
 +	if (!sy_aks_ready) {
-+		read_random(sy_aks_keys, sizeof(sy_aks_keys));
++		unsigned i, z = 0;
++		for (i = 0; i < 8u; i++) {
++			z |= gPlatformECID[i];
++		}
++		if (!z) {
++			lck_mtx_unlock(&sy_aks_lock);
++			return -1;
++		}
++		for (i = 0; i < 6u; i++) {
++			SHA256_CTX ctx;
++			uint8_t cls_byte = (uint8_t)(i + 6u);
++			SHA256_Init(&ctx);
++			SHA256_Update(&ctx, "songyuan-aks-wrap", 17);
++			SHA256_Update(&ctx, gPlatformECID, 8);
++			SHA256_Update(&ctx, &cls_byte, 1);
++			SHA256_Final(sy_aks_keys[i], &ctx);
++		}
 +		sy_aks_ready = 1;
++		printf("SONGYUAN AKS: wrap keys from unique-chip-id\n");
 +	}
 +	lck_mtx_unlock(&sy_aks_lock);
 +	return sy_kw(wrap, sy_aks_keys[cls - 6], input, output);
@@ -12413,10 +15276,21 @@ new file mode 100644
 diff --git a/iokit/Kernel/arm/SweetKeyStore.cpp b/iokit/Kernel/arm/SweetKeyStore.cpp
 --- a/iokit/Kernel/arm/SweetKeyStore.cpp
 +++ b/iokit/Kernel/arm/SweetKeyStore.cpp
-@@ -170,6 +170,39 @@
+@@ -150,7 +150,7 @@
+ 		const char *key;
+ 		uint8_t value;
+ 	} fields[] = {
+-		{ "ss", SWEET_AKS_LOCK_STATE }, { "sls", 0 }, { "sb", 0 }, { "sfa", 0 },
++		{ "ss", SWEET_AKS_LOCK_STATE }, { "sls", 3 }, { "sb", 0 }, { "sfa", 0 },
+ 		{ "sgs", 0 }, { "sas", 0 }, { "sgpe", 0 }, { "srcd", 0 },
+ 	};
+ 	uint8_t buf[128];
+@@ -168,6 +168,39 @@
+ {
+ 	return args->structureOutputDescriptor != NULL ?
  	       (uint32_t)args->structureOutputDescriptor->getLength() : args->structureOutputSize;
- }
- 
++}
++
 +extern "C" int sy_aks_lab_service(int, uint64_t, const void *, void *);
 +
 +static IOReturn
@@ -12448,11 +15322,9 @@ diff --git a/iokit/Kernel/arm/SweetKeyStore.cpp b/iokit/Kernel/arm/SweetKeyStore
 +	}
 +	a->structureOutputSize = wrap ? 40 : 32;
 +	return kIOReturnSuccess;
-+}
-+
+ }
+ 
  IOReturn
- AppleKeyStoreUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments *args,
-     __unused IOExternalMethodDispatch *dispatch, __unused OSObject *target,
 @@ -184,6 +217,10 @@
  	uint64_t arg0 = in_scalars > 0 ? args->scalarInput[0] : 0;
  
@@ -12464,3 +15336,495 @@ diff --git a/iokit/Kernel/arm/SweetKeyStore.cpp b/iokit/Kernel/arm/SweetKeyStore
  	case kAKSOpen:
  	case kAKSUnloadBag:
  	case kAKSSetSystem:
+diff --git a/bsd/kern/uipc_socket.c b/bsd/kern/uipc_socket.c
+--- a/bsd/kern/uipc_socket.c
++++ b/bsd/kern/uipc_socket.c
+@@ -1085,7 +1085,19 @@
+ 
+ 	so->so_qlimit = (short)backlog;
+ out:
++#if defined(PANDORA)
++	{
++		extern int songyuan_ld_listener(struct socket *);
++		extern void songyuan_ld_event(unsigned, const char *, long long, int);
++		int sy_listener = 1 && songyuan_ld_listener(so);
++#endif
+ 	socket_unlock(so, 1);
++#if defined(PANDORA)
++		if (sy_listener) {
++			songyuan_ld_event(0, "listen", 0, error);
++		}
++	}
++#endif
+ 	return error;
+ }
+ 
+@@ -2201,6 +2213,14 @@
+ 	    so->so_snd.sb_cc, so->so_snd.sb_lowat, so->so_snd.sb_hiwat);
+ 
+ 	socket_lock(so, 1);
++#if defined(PANDORA)
++	extern unsigned songyuan_ld_peer(struct socket *);
++	extern uint64_t songyuan_ld_generation(unsigned);
++	extern void songyuan_ld_io(unsigned, uint64_t, const char *, long long, int);
++	unsigned sy_peer = so->so_type == SOCK_STREAM && uio != NULL ? songyuan_ld_peer(so) : 0;
++	const uint64_t sy_generation = sy_peer ? songyuan_ld_generation(sy_peer) : 0;
++	const user_ssize_t sy_before = orig_resid;
++#endif
+ 
+ 	if (NEED_DGRAM_FLOW_TRACKING(so)) {
+ 		dgram_flow_entry = soflow_get_flow(so, NULL, addr, control, resid, true, 0);
+@@ -2642,6 +2662,11 @@
+ 	KERNEL_DEBUG(DBG_FNC_SOSEND | DBG_FUNC_END, so, resid,
+ 	    so->so_snd.sb_cc, space, error);
+ 
++#if defined(PANDORA)
++	if (sy_peer) {
++		songyuan_ld_io(sy_peer, sy_generation, "write", sy_before - uio_resid(uio), error);
++	}
++#endif
+ 	return error;
+ }
+ 
+@@ -3412,6 +3437,15 @@
+ 	    so->so_rcv.sb_hiwat);
+ 
+ 	socket_lock(so, 1);
++#if defined(PANDORA)
++	extern unsigned songyuan_ld_peer(struct socket *);
++	extern uint64_t songyuan_ld_generation(unsigned);
++	extern void songyuan_ld_io(unsigned, uint64_t, const char *, long long, int);
++	unsigned sy_peer = orig_resid > 0 && so->so_type == SOCK_STREAM &&
++	    mp0 == NULL && (!flagsp || !(*flagsp & MSG_PEEK)) ? songyuan_ld_peer(so) : 0;
++	const uint64_t sy_generation = sy_peer ? songyuan_ld_generation(sy_peer) : 0;
++	const user_ssize_t sy_before = orig_resid;
++#endif
+ 	so_update_last_owner_locked(so, p);
+ 	so_update_policy(so);
+ 
+@@ -3456,6 +3490,11 @@
+ 			sb_empty_assert(sb, __func__);
+ 		}
+ 		socket_unlock(so, 1);
++#if defined(PANDORA)
++		if (sy_peer) {
++			songyuan_ld_io(sy_peer, sy_generation, "read", sy_before - uio_resid(uio), error);
++		}
++#endif
+ 		return error;
+ 	}
+ 
+@@ -3471,6 +3510,11 @@
+ 
+ 		if (error) {
+ 			socket_unlock(so, 1);
++#if defined(PANDORA)
++			if (sy_peer) {
++				songyuan_ld_io(sy_peer, sy_generation, "read", sy_before - uio_resid(uio), error);
++			}
++#endif
+ 			return error;
+ 		}
+ 	}
+@@ -3507,6 +3551,11 @@
+ 			socket_unlock(so, 1);
+ 			KERNEL_DEBUG(DBG_FNC_SORECEIVE | DBG_FUNC_END,
+ 			    ENOBUFS, 0, 0, 0, 0);
++#if defined(PANDORA)
++			if (sy_peer) {
++				songyuan_ld_io(sy_peer, sy_generation, "read", sy_before - uio_resid(uio), ENOBUFS);
++			}
++#endif
+ 			return ENOBUFS;
+ 		}
+ 		error = (*pr->pr_usrreqs->pru_rcvoob)(so, m, flags & MSG_PEEK);
+@@ -3548,6 +3597,11 @@
+ 		KERNEL_DEBUG(DBG_FNC_SORECEIVE | DBG_FUNC_END, error,
+ 		    0, 0, 0, 0);
+ 
++#if defined(PANDORA)
++		if (sy_peer) {
++			songyuan_ld_io(sy_peer, sy_generation, "read", sy_before - uio_resid(uio), error);
++		}
++#endif
+ 		return error;
+ 	}
+ nooob:
+@@ -3587,6 +3641,11 @@
+ 	if ((so->so_state & (SS_NOFDREF | SS_CANTRCVMORE)) ==
+ 	    (SS_NOFDREF | SS_CANTRCVMORE) && !(so->so_flags & SOF_MP_SUBFLOW)) {
+ 		socket_unlock(so, 1);
++#if defined(PANDORA)
++		if (sy_peer) {
++			songyuan_ld_io(sy_peer, sy_generation, "read", sy_before - uio_resid(uio), 0);
++		}
++#endif
+ 		return 0;
+ 	}
+ 
+@@ -3600,6 +3659,11 @@
+ 			    VM_KERNEL_ADDRPERM(so), 0,
+ 			    (int64_t)(orig_resid - uio_resid(uio)));
+ 		}
++#if defined(PANDORA)
++		if (sy_peer) {
++			songyuan_ld_io(sy_peer, sy_generation, "read", sy_before - uio_resid(uio), error);
++		}
++#endif
+ 		return error;
+ 	}
+ 
+@@ -3708,6 +3772,11 @@
+ 				    VM_KERNEL_ADDRPERM(so), 0,
+ 				    (int64_t)(orig_resid - uio_resid(uio)));
+ 			}
++#if defined(PANDORA)
++			if (sy_peer) {
++				songyuan_ld_io(sy_peer, sy_generation, "read", sy_before - uio_resid(uio), error);
++			}
++#endif
+ 			return error;
+ 		}
+ 		goto restart;
+@@ -4135,6 +4204,11 @@
+ 	KERNEL_DEBUG(DBG_FNC_SORECEIVE | DBG_FUNC_END, so, uio_resid(uio),
+ 	    so->so_rcv.sb_cc, 0, error);
+ 
++#if defined(PANDORA)
++	if (sy_peer) {
++		songyuan_ld_io(sy_peer, sy_generation, "read", sy_before - uio_resid(uio), error);
++	}
++#endif
+ 	return error;
+ }
+ 
+@@ -6719,7 +6793,19 @@
+ 	 */
+ 	result = knote_fops(kn)->f_attach(kn, kev);
+ 
++#if defined(PANDORA)
++	{
++		extern int songyuan_ld_listener(struct socket *);
++		extern void songyuan_ld_event(unsigned, const char *, long long, int);
++		int sy_listener = kn->kn_filter == EVFILT_READ && songyuan_ld_listener(so);
++#endif
+ 	socket_unlock(so, 1);
++#if defined(PANDORA)
++		if (sy_listener) {
++			songyuan_ld_event(0, "watch", 0, 0);
++		}
++	}
++#endif
+ 
+ 	return result;
+ }
+@@ -6892,7 +6978,19 @@
+ 
+ 	socket_lock(so, 1);
+ 	retval = filt_soread_common(kn, kev, so);
++#if defined(PANDORA)
++	{
++		extern int songyuan_ld_listener(struct socket *);
++		extern void songyuan_ld_event(unsigned, const char *, long long, int);
++		int sy_listener = retval != 0 && songyuan_ld_listener(so);
++#endif
+ 	socket_unlock(so, 1);
++#if defined(PANDORA)
++		if (sy_listener) {
++			songyuan_ld_event(0, "ready", 0, 0);
++		}
++	}
++#endif
+ 
+ 	return retval;
+ }
+diff --git a/bsd/kern/kern_descrip.c b/bsd/kern/kern_descrip.c
+--- a/bsd/kern/kern_descrip.c
++++ b/bsd/kern/kern_descrip.c
+@@ -5773,6 +5773,13 @@
+ 		goto out;
+ 	}
+ 
++
++#if defined(PANDORA)
++	{
++		extern void songyuan_usb_fileport(proc_t, struct fileglob *, int, int);
++		songyuan_usb_fileport(p, fg, fd, 1);
++	}
++#endif
+ 	/* Tag the fileglob for debugging purposes */
+ 	lck_mtx_lock_spin(&fg->fg_lock);
+ 	fg->fg_lflags |= FG_PORTMADE;
+@@ -5847,6 +5854,13 @@
+ 
+ 	procfdtbl_releasefd(p, fd, fp);
+ 	proc_fdunlock(p);
++
++#if defined(PANDORA)
++	{
++		extern void songyuan_usb_fileport(proc_t, struct fileglob *, int, int);
++		songyuan_usb_fileport(p, fg, fd, 0);
++	}
++#endif
+ 
+ 	*retval = fd;
+ 	err = 0;
+diff --git a/osfmk/ipc/ipc_kmsg.c b/osfmk/ipc/ipc_kmsg.c
+--- a/osfmk/ipc/ipc_kmsg.c
++++ b/osfmk/ipc/ipc_kmsg.c
+@@ -4216,6 +4216,10 @@
+ 	}
+ #endif /* IMPORTANCE_INHERITANCE */
+ 
++#if defined(PANDORA) && defined(ARM64_BOARD_CONFIG_SWEET) && DEVELOPMENT && CONFIG_SERVICE_PORT_INFO
++	extern void sy_ld_wait_label(uint64_t, const char *);
++	sy_ld_wait_label(thread_tid(current_thread()), sp_info ? sp_info->mspi_string_name : NULL);
++#endif
+ 	/* dport is unlocked */
+ 
+ 	if (dest_soright != IP_NULL) {
+diff --git a/osfmk/ipc/mach_msg.c b/osfmk/ipc/mach_msg.c
+--- a/osfmk/ipc/mach_msg.c
++++ b/osfmk/ipc/mach_msg.c
+@@ -381,6 +381,97 @@
+ 	return mr;
+ }
+ 
++#if defined(PANDORA) && defined(ARM64_BOARD_CONFIG_SWEET) && DEVELOPMENT && CONFIG_SERVICE_PORT_INFO
++
++/* Only the thread's short-lived wait category. No messages, addresses, port
++ * rights or strings are retained. A slot collision loses the observation. */
++static uint64_t sy_wait_slots[64];
++static uint64_t *
++sy_wait_slot(uint64_t tid)
++{
++	return &sy_wait_slots[tid & 63u];
++}
++static bool
++sy_wait_track(uint64_t tid)
++{
++	uint64_t empty = 0;
++	if (!tid || tid > (UINT64_MAX >> 4)) {
++		return false;
++	}
++	return __atomic_compare_exchange_n(sy_wait_slot(tid), &empty, (tid << 4) | 1,
++	           false, __ATOMIC_RELAXED, __ATOMIC_RELAXED);
++}
++
++static unsigned
++sy_wait_kind(const char *name)
++{
++	if (!name || !name[0]) {
++		return 2;
++	}
++	if (!strcmp(name, "com.apple.fairplayd") ||
++	    !strcmp(name, "com.apple.fairplayd.versioned") ||
++	    !strcmp(name, "com.apple.unfreed")) {
++		return 3;
++	}
++	if (!strcmp(name, "com.apple.fairplaydeviceidentityd")) {
++		return 4;
++	}
++	if (!strcmp(name, "com.apple.adid") || !strcmp(name, "com.apple.adid.xpc")) {
++		return 5;
++	}
++	return 6;
++}
++
++void sy_ld_wait_label(uint64_t, const char *);
++void
++sy_ld_wait_label(uint64_t tid, const char *name)
++{
++	uint64_t *slot = sy_wait_slot(tid);
++	uint64_t old = __atomic_load_n(slot, __ATOMIC_RELAXED);
++	if ((old & 15u) != 1 || (old >> 4) != tid) {
++		return;
++	}
++	__atomic_store_n(slot, (tid << 4) | sy_wait_kind(name), __ATOMIC_RELAXED);
++}
++
++static void
++sy_wait_receiving(uint64_t tid)
++{
++	uint64_t *slot = sy_wait_slot(tid);
++	uint64_t old = __atomic_load_n(slot, __ATOMIC_RELAXED);
++	if (old && (old >> 4) == tid) {
++		__atomic_store_n(slot, old | 8u, __ATOMIC_RELAXED);
++	}
++}
++
++static void
++sy_wait_end(uint64_t tid)
++{
++	uint64_t *slot = sy_wait_slot(tid);
++	uint64_t old = __atomic_load_n(slot, __ATOMIC_RELAXED);
++	if (old && (old >> 4) == tid) {
++		__atomic_store_n(slot, 0, __ATOMIC_RELAXED);
++	}
++}
++
++const char *sy_ld_wait_category(uint64_t);
++const char *
++sy_ld_wait_category(uint64_t tid)
++{
++	uint64_t old = __atomic_load_n(sy_wait_slot(tid), __ATOMIC_RELAXED);
++	if ((old >> 4) != tid || !(old & 8u)) {
++		return "unknown";
++	}
++	switch (old & 7u) {
++	case 3: return "fairplayd.H2";
++	case 4: return "fairplaydeviceidentityd";
++	case 5: return "adid";
++	case 6: return "other-label";
++	default: return "unlabelled";
++	}
++}
++
++#endif
+ mach_msg_return_t
+ mach_msg_receive_results(void)
+ {
+@@ -393,6 +484,9 @@
+ 	mach_msg_return_t mr;
+ 	thread_t self = current_thread();
+ 
++#if defined(PANDORA) && defined(ARM64_BOARD_CONFIG_SWEET) && DEVELOPMENT && CONFIG_SERVICE_PORT_INFO
++	sy_wait_end(thread_tid(self));
++#endif
+ 	ipc_port_thread_group_unblocked();
+ 	if (self->ith_state == MACH_PEEK_READY) {
+ 		mr = MACH_PEEK_READY;
+@@ -926,6 +1020,9 @@
+ 	self->ith_receiver_name = MACH_PORT_NULL;
+ 	self->ith_knote = ITH_KNOTE_NULL;
+ 
++#if defined(PANDORA) && defined(ARM64_BOARD_CONFIG_SWEET) && DEVELOPMENT && CONFIG_SERVICE_PORT_INFO
++	sy_wait_receiving(thread_tid(self));
++#endif
+ 	ipc_mqueue_receive(io_waitq(object),
+ 	    option64, max_msg_rcv_size,
+ 	    max_aux_rcv_size, msg_timeout,
+@@ -1188,6 +1285,15 @@
+ 		}
+ 
+ 		/* for scalar send: msg_send_size (from mb_ss) has not been bound checked */
++#if defined(PANDORA) && defined(ARM64_BOARD_CONFIG_SWEET) && DEVELOPMENT && CONFIG_SERVICE_PORT_INFO
++		if ((option64 & MACH64_RCV_MSG) && MACH_PORT_VALID(user_header.msgh_local_port) &&
++		    user_header.msgh_local_port == (mach_port_name_t)(dc_rn >> 32)) {
++			struct proc *p = get_bsdtask_info(current_task());
++			if (p && !strcmp(proc_name_address(p), "lockdownd")) {
++				(void)sy_wait_track(thread_tid(current_thread()));
++			}
++		}
++#endif
+ 		mr = mach_msg_trap_send(msg_addr, aux_addr, option64,
+ 		    msg_timeout, priority, filter_nonfatal,
+ 		    user_header, msg_send_size,
+@@ -1235,6 +1341,9 @@
+ 	}
+ 
+ end:
++#if defined(PANDORA) && defined(ARM64_BOARD_CONFIG_SWEET) && DEVELOPMENT && CONFIG_SERVICE_PORT_INFO
++	sy_wait_end(thread_tid(current_thread()));
++#endif
+ 	/* unblock call is idempotent */
+ 	ipc_port_thread_group_unblocked();
+ 	return mr;
+diff --git a/osfmk/kern/exception.c b/osfmk/kern/exception.c
+--- a/osfmk/kern/exception.c
++++ b/osfmk/kern/exception.c
+@@ -1021,6 +1021,12 @@
+ 		if (ss == NULL || !is_saved_state64(ss)) {
+ 			continue;
+ 		}
++#if defined(PANDORA) && defined(ARM64_BOARD_CONFIG_SWEET) && DEVELOPMENT && CONFIG_SERVICE_PORT_INFO
++		if (!strcmp(name, "lockdownd")) {
++			extern const char *sy_ld_wait_category(uint64_t);
++			printf("SMP LD_WAIT t%d category=%s\n", tn, sy_ld_wait_category(thread_tid(thread)));
++		}
++#endif
+ 		fp = get_saved_state_fp(ss);
+ 		n = snprintf(line, sizeof(line), "SMP %s t%d pc 0x%llx lr 0x%llx sp 0x%llx bt", name, tn++,
+ 		    get_saved_state_pc(ss), get_saved_state_lr(ss), get_saved_state_sp(ss));
+diff --git a/bsd/vfs/vfs_syscalls.c b/bsd/vfs/vfs_syscalls.c
+--- a/bsd/vfs/vfs_syscalls.c
++++ b/bsd/vfs/vfs_syscalls.c
+@@ -3589,6 +3589,13 @@
+ 	sfs->f_files = vsfs->f_files;
+ 	sfs->f_ffree = vsfs->f_ffree;
+ 	sfs->f_fsid = vsfs->f_fsid;
++#if !XNU_TARGET_OS_OSX
++	if ((mp->mnt_flag & MNT_UNION) && mp->mnt_vnodecovered != NULLVP &&
++	    (mp->mnt_vnodecovered->v_flag & VROOT) &&
++	    (mp->mnt_vnodecovered->v_mount->mnt_flag & MNT_ROOTFS)) {
++		sfs->f_fsid = mp->mnt_vnodecovered->v_mount->mnt_vfsstat.f_fsid;
++	}
++#endif
+ 	sfs->f_owner = vsfs->f_owner;
+ 	sfs->f_type = mp->mnt_vtable->vfc_typenum;
+ 	sfs->f_flags = mp->mnt_flag & MNT_VISFLAGMASK;
+diff --git a/bsd/dev/pandora_adsp.c b/bsd/dev/pandora_adsp.c
+--- a/bsd/dev/pandora_adsp.c
++++ b/bsd/dev/pandora_adsp.c
+@@ -1676,8 +1676,8 @@
+ 	const char *name;
+ } bm_props[] = {
+ 	{0x2027, "pack_vbat"}, {0x2028, "pack_ibat"}, {0x202b, "pack_tbat"}, {0x2001, "chg_status"},
+-	{0x2002, "chg_type"}, {0x0001, "usb_type"}, {0x20002, "bus_volt"}, {0x0004, "bus_curr"},
+-	{0x0003, "usb_sns_volt"}, {0x200c, "vsys_volt"}, {0x2008, "input_current_limit"},
++	{0x2002, "chg_type"}, {0x0001, "usb_type"}, {0x20002, "bus_volt"}, {0x20004, "bus_curr"},
++	{0x20003, "usb_sns_volt"}, {0x200c, "vsys_volt"}, {0x2008, "input_current_limit"},
+ };
+ #define BM_PROPS (sizeof(bm_props) / sizeof(bm_props[0]))
+ 
+@@ -1703,6 +1703,7 @@
+ LCK_MTX_DECLARE(ad_batt_lock, &ad_batt_grp);
+ static struct pandora_battery ad_batt;   /* what pandora_battery_get hands out (nothing valid yet) */
+ #define BM_BUS_VOLT      0x20002u        /* bus_volt, µV (spk1: about 5 000 000 on the PC's USB) */
++#define BM_BUS_CURR      0x20004u        /* bus_curr, same property as qcom_subpmic_get_bus_curr */
+ #define AD_BUS_FRESH_MS  60000u
+ #define AD_BUS_ON_UV     4000000         /* spk6: unplugged 26 000-38 000, plugged 4 708 000-5 013 000 */
+ static int32_t ad_bus_uv = -1;           /* the last MCA pass's bus voltage, -1 unknown */
+@@ -1865,6 +1866,22 @@
+ 		bm.passes++;
+ 		printf("PANDORA SOCCP: MCA pass %u at %llu ms:%s (answers %u, timeouts %u)\n", bm.passes, ad_ms(ed_soccp.t0),
+ 		    bm.line, bm.answers, bm.timeouts);
++		{
++			int32_t bus_volt = 0, bus_curr = 0;
++			int have_volt = 0, have_curr = 0;
++			for (unsigned j = 0; j < BM_PROPS; j++) {
++				if (bm_props[j].prop == BM_BUS_VOLT && bm.ok[j]) {
++					bus_volt = bm.value[j];
++					have_volt = 1;
++				}
++				if (bm_props[j].prop == BM_BUS_CURR && bm.ok[j]) {
++					bus_curr = bm.value[j];
++					have_curr = 1;
++				}
++			}
++			printf("SONGYUAN CHARGE: bus_volt=%d bus_curr=%d have=%d/%d\n",
++			    have_volt ? bus_volt : -1, have_curr ? bus_curr : -1, have_volt, have_curr);
++		}
+ 		for (unsigned i = 0; i < BM_PROPS; i++) {
+ 			if (bm_props[i].prop == BM_BUS_VOLT) {
+ 				lck_mtx_lock(&ad_batt_lock);
+@@ -2292,6 +2309,9 @@
+ 	(void)PE_parse_boot_argn("pandora_adsp_delay", &delay_s, sizeof(delay_s));
+ 	(void)PE_parse_boot_argn("pandora_battery", &battery, sizeof(battery));
+ 	(void)PE_parse_boot_argn("pandora_battery_delay", &bdelay_s, sizeof(bdelay_s));
++	if (!battery) {
++		battery = 1; /* USB minbuild: SOCCP bus_volt/bus_curr stay readable */
++	}
+ 	(void)PE_parse_boot_argn("pandora_spk", &spk.level, sizeof(spk.level));
+ 	if (mode < 2) {
+ 		spk.level = 0;                     /* the speakers need the DSP */
+@@ -2371,6 +2391,9 @@
+ 	int on = 0, battery = 0;
+ 	(void)PE_parse_boot_argn("pandora_adsp", &on, sizeof(on));
+ 	(void)PE_parse_boot_argn("pandora_battery", &battery, sizeof(battery));
++	if (!battery) {
++		battery = 1;
++	}
+ 	if (!on && !battery) {
+ 		return;
+ 	}
