@@ -6355,7 +6355,7 @@ new file mode 100644
 index 0000000000000000000000000000000000000000..0000000000000000000000000000000000000000
 --- /dev/null
 +++ b/bsd/dev/songyuan_usb_hw.c
-@@ -0,0 +1,4540 @@
+@@ -0,0 +1,4564 @@
 +/*
 + * songyuan USB hardware bring-up for boot-arg usb=1.
 + * Register values are this phone's Android contract (USB_PLAN.md section 2).
@@ -6587,6 +6587,25 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +static unsigned su_host_len;
 +static unsigned su_zlp;
 +static uint8_t su_reply[2];
++static char su_usb_id[42];
++static void
++su_usb_read_id(void)
++{
++	unsigned i;
++	if (PE_parse_boot_arg_str("sy_usb_id", su_usb_id, sizeof(su_usb_id))) {
++		for (i = 0; i < 40u; ++i) {
++			char x = su_usb_id[i];
++			if (!((x >= '0' && x <= '9') || (x >= 'a' && x <= 'f') ||
++			    (x >= 'A' && x <= 'F'))) {
++				break;
++			}
++		}
++		if (i == 40u && su_usb_id[40] == 0) {
++			return;
++		}
++	}
++	su_usb_id[0] = 0;
++}
 +static uint8_t su_str_buf[128];
 +/*
 + * su_ctrl 5 waits for the no-data Status IN. su_ctrl 6 is that Status IN
@@ -8075,7 +8094,7 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 + * bcdUSB 0x0200 is the high-speed link (DCFG speed 0, CONNECTSPD 0).
 + * bMaxPacketSize0 is 64, the EP0 size su_ep0_config already programmed.
 + * String 1 is vendor-string "Apple Inc.". String 2 is Pccaproduct-string
-+ * "iPhone". String 3 is this board's serial a928b15f. The device tree
++ * "iPhone". String 3 uses the local iOS device identifier if provided. The device tree
 + * serial-number property is the syscfg placeholder, not a concrete value.
 + */
 +static int
@@ -8993,7 +9012,7 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +	su_ptp_response(0x2005u, trans);
 +}
 +
-+static uint8_t su_mux_acc[8192];
++static uint8_t su_mux_acc[65536];
 +static unsigned su_mux_acc_n;
 +static uint8_t su_mux_pending[512];
 +static unsigned su_mux_pending_n;
@@ -9002,7 +9021,7 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +static uint16_t su_mux_rx_seq;
 +static struct socket *su_mux_so;
 +static int su_mux_tcp;
-+static uint8_t su_mux_hold[4096];
++static uint8_t su_mux_hold[65536];
 +static unsigned su_mux_hold_n;
 +static unsigned su_mux_retry;
 +static unsigned su_mux_wait_n;
@@ -9128,7 +9147,7 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +	su_wbe32(body + 8, su_mux_their);
 +	body[12] = 0x50u;
 +	body[13] = flags;
-+	su_wbe16(body + 14, 512u);
++	su_wbe16(body + 14, (uint16_t)((sizeof(su_mux_hold) - su_mux_hold_n) >> 8));
 +	su_wbe16(body + 16, 0);
 +	su_wbe16(body + 18, 0);
 +	if (n != 0u && data != NULL) {
@@ -9339,7 +9358,11 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +		su_mux_peer("later");
 +	}
 +	if (su_mux_hold_n != 0u) {
++		unsigned before_flush = su_mux_hold_n;
 +		error = su_mux_flush();
++		if (before_flush >= 16384u && su_mux_hold_n < 16384u) {
++			su_mux_tcp_send(TH_ACK, NULL, 0);
++		}
 +		if (error == EAGAIN || error == EWOULDBLOCK) {
 +			return;
 +		}
@@ -9997,7 +10020,7 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +			} else if (idx == 2u) {
 +				text = "iPhone";
 +			} else if (idx == 3u) {
-+				text = "a928b15f";
++				text = su_usb_id[0] ? su_usb_id : "a928b15f";
 +			} else if (idx == 4u) {
 +				text = "PTP";
 +			} else if (idx == 5u) {
@@ -10490,7 +10513,8 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +		printf("SONGYUAN DWC3: DEVICE_INIT_FAIL unmapped\n");
 +			return -1;
 +	}
-+	printf("SONGYUAN DWC3: DEVICE_INIT_BEGIN mux-stream-104\n");
++	su_usb_read_id();
++	printf("SONGYUAN DWC3: DEVICE_INIT_BEGIN mux-stream-105\n");
 +	id = su_rd(su_dwc, 0xc120);
 +	printf("SONGYUAN DWC3: GSNPSID=%08x\n", id);
 +	if (id != 0x33313130u) {
@@ -11901,3 +11925,146 @@ diff --git a/bsd/dev/pandora_cachevol.c b/bsd/dev/pandora_cachevol.c
  	if (kernel_thread_start(pandora_cachevol_thread, NULL, &thread) == KERN_SUCCESS) {
  		thread_deallocate(thread);
  	}
+diff --git a/bsd/kern/sweet_amfi.c b/bsd/kern/sweet_amfi.c
+--- a/bsd/kern/sweet_amfi.c
++++ b/bsd/kern/sweet_amfi.c
+@@ -297,6 +297,123 @@
+  * data (container paths, extension tokens) fail with ENOENT. The first
+  * use of each operation number is logged.
+  */
++/* iOS 16.5: tccd issues an opaque generic extension after the TCC
++ * decision. Keep this bridge limited to the system photo daemon. No
++ * paths or file grants, no database overrides, no user app recipients. */
++#include <kern/locks.h>
++#include <sys/random.h>
++#include <sys/param.h>
++static LCK_GRP_DECLARE(sy_photo_group, "sy_photo");
++static LCK_MTX_DECLARE(sy_photo_lock, &sy_photo_group);
++struct sy_photo_ticket {
++	char value[36];
++	uint64_t owner;
++	uint64_t handle;
++};
++static struct sy_photo_ticket sy_photo_slots[32];
++static unsigned sy_photo_next;
++
++static unsigned sy_photo_events;
++static int
++sy_photo_binary(proc_t p, const char *identity, const char *path)
++{
++	const char *id = csproc_get_identity(p);
++	if (!id || strcmp(identity, id) != 0 || !csproc_get_platform_binary(p)) {
++		return 0;
++	}
++	vnode_t vp = proc_getexecutablevnode(p);
++	if (vp == NULLVP) {
++		return 0;
++	}
++	char buf[MAXPATHLEN];
++	int len = sizeof(buf);
++	int ok = (vn_getpath(vp, buf, &len) == 0 && strcmp(buf, path) == 0);
++	vnode_put(vp);
++	return ok;
++}
++
++static int
++sy_photo_issue(proc_t p, user_addr_t arg)
++{
++	uint64_t a[7];
++	char cls[80];
++	if (copyin(arg, a, sizeof(a)) || a[1] != 3 || a[2] || a[5] || a[6] ||
++	    copyinstr(a[0], cls, sizeof(cls), NULL) ||
++	    strcmp(cls, "com.apple.tcc.kTCCServicePhotos") != 0) {
++		return ENOENT;
++	}
++	if (!sy_photo_binary(p, "com.apple.tccd",
++	    "/System/Library/PrivateFrameworks/TCC.framework/Support/tccd")) {
++		return EPERM;
++	}
++	struct sy_photo_ticket t = {0};
++	uint32_t r[4];
++	read_random(r, sizeof(r));
++	snprintf(t.value, sizeof(t.value), "sy:%08x%08x%08x%08x", r[0], r[1], r[2], r[3]);
++	read_random(&t.handle, sizeof(t.handle));
++	t.handle = (t.handle & 0x0000ffffffffffffULL) | 0x5359000000000000ULL;
++	int err = copyout(t.value, a[4], sizeof(t.value));
++	if (err != 0) {
++		return err;
++	}
++	lck_mtx_lock(&sy_photo_lock);
++	sy_photo_slots[sy_photo_next++ % 32] = t;
++	if (sy_photo_next <= 3) {
++		printf("SONGYUAN Photos: TCC ticket issued\n");
++	}
++	lck_mtx_unlock(&sy_photo_lock);
++	return 0;
++}
++
++static int
++sy_photo_use(proc_t p, user_addr_t arg, int release)
++{
++	uint64_t a[3] = {0};
++	char token[36] = {0};
++	if (copyin(arg, a, release ? sizeof(a[0]) : sizeof(a))) {
++		return EFAULT;
++	}
++	if (release) {
++		if ((a[0] >> 48) != 0x5359) {
++			return 0; /* unchanged handling for unrelated operations */
++		}
++	} else if (a[1] != sizeof(token) || copyin(a[0], token, sizeof(token)) ||
++	    memcmp(token, "sy:", 3) != 0 || token[35] != 0) {
++		return ENOENT;
++	}
++	if (!sy_photo_binary(p, "com.apple.assetsd",
++	    "/System/Library/Frameworks/AssetsLibrary.framework/Support/assetsd")) {
++		return EPERM;
++	}
++	uint64_t owner = proc_uniqueid(p);
++	uint64_t handle = 0;
++	lck_mtx_lock(&sy_photo_lock);
++	for (unsigned i = 0; i < 32; i++) {
++		struct sy_photo_ticket *t = &sy_photo_slots[i];
++		if (release && t->owner == owner && t->handle == a[0]) {
++			handle = t->handle;
++			bzero(t, sizeof(*t));
++			break;
++		}
++		if (!release && t->handle && !t->owner &&
++		    memcmp(token, t->value, sizeof(token)) == 0) {
++			if (sy_photo_events++ < 3) {
++				printf("SONGYUAN Photos: assetsd accepted TCC ticket\n");
++			}
++			t->owner = owner;
++			bzero(t->value, sizeof(t->value));
++			handle = t->handle;
++			break;
++		}
++	}
++	lck_mtx_unlock(&sy_photo_lock);
++	if (!handle) {
++		return ENOENT;
++	}
++	return release ? 0 : copyout(&handle, a[2], sizeof(handle));
++}
++
++
+ static uint64_t sweet_sandbox_seen;
+ 
+ static int
+@@ -309,9 +426,12 @@
+ 		printf("SWEET Sandbox: %s op %d\n", name, call);
+ 	}
+ 	switch (call) {
+-	case 4:         /* container path (audit token / pid) */
+-	case 5:         /* extension issue */
+-	case 6:         /* extension consume */
++	case 5:
++		return sy_photo_issue(p, arg);
++	case 6:
++	case 7:
++		return sy_photo_use(p, arg, call == 7);
++	case 4:
+ 	case 0x43:      /* container expected */
+ 		return ENOENT;
+ 	default:
