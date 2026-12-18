@@ -13689,7 +13689,7 @@ diff --git a/iokit/Kernel/arm/SongyuanUsbNub.cpp b/iokit/Kernel/arm/SongyuanUsbN
 new file mode 100644
 --- /dev/null
 +++ b/iokit/Kernel/arm/SongyuanUsbNub.cpp
-@@ -0,0 +1,1080 @@
+@@ -0,0 +1,1095 @@
 +/*
 + * Publish Apple's AppleNubSynopsysOTGDevice (20H392) on this phone's DWC3.
 + *
@@ -14673,6 +14673,11 @@ new file mode 100644
 + * IsActive true, or from messages 0xe3ff8110 / 0xe3ff8201. The 16.7.16 USB
 + * kexts stay unloaded. These two services are the native DWC3 stand-in for
 + * that contract.
++ *
++ * IOUSBDeviceControllerCreate matches the class name IOUSBDeviceController
++ * and, when that service is absent, sleeps 0.5 s up to 60 times. lockdownd
++ * calls Create before it registers the mux match, so the controller service
++ * has to be published with the other two.
 + */
 +class IOUSBDeviceInterface : public IOService {
 +	OSDeclareDefaultStructors(IOUSBDeviceInterface)
@@ -14684,8 +14689,14 @@ new file mode 100644
 +};
 +OSDefineMetaClassAndStructors(AppleUSBDeviceMux, IOService)
 +
++class IOUSBDeviceController : public IOService {
++	OSDeclareDefaultStructors(IOUSBDeviceController)
++};
++OSDefineMetaClassAndStructors(IOUSBDeviceController, IOService)
++
 +static IOService *su_hostio_iface;
 +static IOService *su_hostio_mux;
++static IOService *su_hostio_ctrl;
 +static int su_hostio_active;
 +
 +static IOService *
@@ -14709,15 +14720,18 @@ new file mode 100644
 +{
 +	IOUSBDeviceInterface *iface;
 +	AppleUSBDeviceMux *mux;
++	IOUSBDeviceController *ctrl;
 +
-+	if (su_hostio_iface && su_hostio_mux) {
++	if (su_hostio_iface && su_hostio_mux && su_hostio_ctrl) {
 +		return 0;
 +	}
 +	iface = new IOUSBDeviceInterface;
 +	mux = new AppleUSBDeviceMux;
++	ctrl = new IOUSBDeviceController;
 +	su_hostio_iface = su_hostio_make(iface, "IOUSBDeviceInterface");
 +	su_hostio_mux = su_hostio_make(mux, "AppleUSBDeviceMux");
-+	if (!su_hostio_iface || !su_hostio_mux) {
++	su_hostio_ctrl = su_hostio_make(ctrl, "IOUSBDeviceController");
++	if (!su_hostio_iface || !su_hostio_mux || !su_hostio_ctrl) {
 +		printf("SONGYUAN USB HOSTIO: publish failed\n");
 +		return -1;
 +	}
@@ -14725,7 +14739,8 @@ new file mode 100644
 +	su_hostio_iface->setProperty("IsActive", false);
 +	su_hostio_iface->registerService(kIOServiceSynchronous);
 +	su_hostio_mux->registerService(kIOServiceSynchronous);
-+	printf("SONGYUAN USB HOSTIO: published IOUSBDeviceInterface AppleUSBDeviceMux\n");
++	su_hostio_ctrl->registerService(kIOServiceSynchronous);
++	printf("SONGYUAN USB HOSTIO: published IOUSBDeviceInterface AppleUSBDeviceMux IOUSBDeviceController\n");
 +	return 0;
 +}
 +
