@@ -6355,7 +6355,7 @@ new file mode 100644
 index 0000000000000000000000000000000000000000..0000000000000000000000000000000000000000
 --- /dev/null
 +++ b/bsd/dev/songyuan_usb_hw.c
-@@ -0,0 +1,4518 @@
+@@ -0,0 +1,4540 @@
 +/*
 + * songyuan USB hardware bring-up for boot-arg usb=1.
 + * Register values are this phone's Android contract (USB_PLAN.md section 2).
@@ -6413,6 +6413,7 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +#include <sys/proc_internal.h>
 +#include <sys/user.h>
 +#include <kern/thread.h>
++#include <kern/sched_prim.h>
 +extern kern_return_t thread_abort(thread_t);
 +extern int songyuan_lockdown_receive_state(thread_t);
 +static void songyuan_lockdown_kick(void);
@@ -9007,7 +9008,6 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +static unsigned su_mux_wait_n;
 +static unsigned su_mux_peer_n;
 +static unsigned su_mux_peer_tick;
-+static int su_mux_eof_noted;
 +static uint16_t su_mux_sport;
 +static uint16_t su_mux_dport;
 +static uint32_t su_mux_our;
@@ -9056,7 +9056,6 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +	su_mux_wait_n = 0;
 +	su_mux_peer_n = 0;
 +	su_mux_peer_tick = 0;
-+	su_mux_eof_noted = 0;
 +
 +}
 +
@@ -9372,10 +9371,9 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +		return;
 +	}
 +	if (got <= 0) {
-+		if (!su_mux_eof_noted) {
-+			su_mux_eof_noted = 1;
-+			su_mux_peer("eof");
-+		}
++		su_mux_peer("eof");
++		su_mux_tcp_send(TH_FIN | TH_ACK, NULL, 0);
++		su_mux_close();
 +		return;
 +	}
 +	su_mux_tcp_send(TH_ACK, buf, (unsigned)got);
@@ -9443,6 +9441,10 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +		return;
 +	}
 +	if (su_mux_tcp == 0 || sport != su_mux_sport || dport != su_mux_dport) {
++		return;
++	}
++	/* Do not turn an ACK-only packet into another ACK. */
++	if (n == doff && !(flags & TH_FIN)) {
 +		return;
 +	}
 +	if (seq != su_mux_their) {
@@ -9723,10 +9725,14 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +}
 +
 +static void
-+su_on_reset(void)
++su_disconnect(void)
 +{
-+	uint32_t dcfg, pena;
++	unsigned i;
 +
++	for (i = 0; i < sizeof(su_pipes) / sizeof(su_pipes[0]); ++i) {
++		su_pipes[i].armed = 0;
++	}
++	su_ptp_follow = 0;
 +	su_ep0_active = 0;
 +	su_in_active = 0;
 +	su_status_active = 0;
@@ -9749,6 +9755,14 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +	su_in_src = NULL;
 +	su_in_len = 0;
 +	su_ctrl = 0;
++}
++
++static void
++su_on_reset(void)
++{
++	uint32_t dcfg, pena;
++
++	su_disconnect();
 +	su_wr(su_dwc, 0xc720, 3u);
 +	pena = su_rd(su_dwc, 0xc720);
 +	dcfg = su_rd(su_dwc, SU_DCFG);
@@ -10290,7 +10304,10 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +		unsigned dev = (event >> 1) & 127u;
 +		unsigned type = (event >> 8) & 15u;
 +
-+		if (dev == 0u && type == 1u) {
++		if (dev == 0u && type == 0u) {
++			su_disconnect();
++			printf("SONGYUAN DWC3: disconnect\n");
++		} else if (dev == 0u && type == 1u) {
 +			su_on_reset();
 +		} else if (dev == 0u && type == 2u) {
 +			su_on_connect();
@@ -10383,7 +10400,8 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +su_ep0_listen(void)
 +{
 +	uint32_t devten, siz, dctl, dsts = 0;
-+	unsigned pass, n;
++	unsigned n;
++	static unsigned char poll_wait;
 +
 +	if (su_dma_page(&su_trb, &su_trb_pa, "TRB")) {
 +		return -1;
@@ -10442,20 +10460,24 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +	if (n == 50u) {
 +		return -1;
 +	}
-+	for (pass = 0; pass < 60000u; pass++) {
++	/* The device role lives until controller failure or shutdown. Poll from
++	 * this worker, sleeping between polls instead of spinning on a CPU. */
++	for (;;) {
++		uint64_t deadline;
++
 +		songyuan_lockdown_kick();
 +		if (su_drain_events()) {
++			printf("SONGYUAN DWC3: POLL error events=%u last=%08x\n",
++			    su_evt_n, su_ev_last);
++			su_mux_close();
 +			return -1;
 +		}
 +		su_mux_pump();
-+		delay(10000);
++		clock_interval_to_deadline(su_drain_took ? 2u : 10u,
++		    NSEC_PER_MSEC, &deadline);
++		(void)assert_wait_deadline(&poll_wait, THREAD_UNINT, deadline);
++		thread_block(THREAD_CONTINUE_NULL);
 +	}
-+	printf("SONGYUAN DWC3: POLL events=%u setup=%u status=%u rearm=%u addr=%u "
-+	    "off=%03x cnt=%08x last=%08x dctl=%08x dsts=%08x\n",
-+	    su_evt_n, su_setup_seen, su_status_done, su_rearm_n, su_addr_done,
-+	    su_ev_off, su_rd(su_dwc, 0xc40c), su_ev_last,
-+	    su_rd(su_dwc, 0xc704), su_rd(su_dwc, 0xc70c));
-+	return 0;
 +}
 +
 +int
@@ -10468,7 +10490,7 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +		printf("SONGYUAN DWC3: DEVICE_INIT_FAIL unmapped\n");
 +			return -1;
 +	}
-+	printf("SONGYUAN DWC3: DEVICE_INIT_BEGIN mux-stream-103\n");
++	printf("SONGYUAN DWC3: DEVICE_INIT_BEGIN mux-stream-104\n");
 +	id = su_rd(su_dwc, 0xc120);
 +	printf("SONGYUAN DWC3: GSNPSID=%08x\n", id);
 +	if (id != 0x33313130u) {
