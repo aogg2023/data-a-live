@@ -1,15 +1,19 @@
 diff --git a/iokit/Kernel/arm/hid/IOHIDEventServiceUserClient.cpp b/iokit/Kernel/arm/hid/IOHIDEventServiceUserClient.cpp
 --- a/iokit/Kernel/arm/hid/IOHIDEventServiceUserClient.cpp
 +++ b/iokit/Kernel/arm/hid/IOHIDEventServiceUserClient.cpp
-@@ -617,7 +617,10 @@ void IOHIDEventServiceUserClient::eventServiceCallback(
+@@ -617,7 +617,14 @@ void IOHIDEventServiceUserClient::eventServiceCallback(
      }
  #endif
      
 -    _commandGate->runAction(OSMemberFunctionCast(IOCommandGate::Action, this, &IOHIDEventServiceUserClient::enqueueEventGated), event);
-+    /* Touch runs off the HID workloop. runAction sleeps until that loop
-+     * drains the enqueue, so once the lock screen keeps the loop busy the
-+     * finger thread never reads the chip again. The queue is atomic. */
-+    enqueueEventGated(event);
++    /* The finger thread must not sleep on the HID workloop. runAction does
++     * that once the lock screen holds the gate, and the chip is never read
++     * again. Take the gate when it is free. If the lock screen has it,
++     * enqueue without waiting: the queue head and tail are atomic.
++     */
++    if (_commandGate->attemptAction(OSMemberFunctionCast(IOCommandGate::Action, this, &IOHIDEventServiceUserClient::enqueueEventGated), event) == kIOReturnCannotLock) {
++        enqueueEventGated(event);
++    }
    
  }
  
