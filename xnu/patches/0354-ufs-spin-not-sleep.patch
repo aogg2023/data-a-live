@@ -1,0 +1,15 @@
+diff --git a/bsd/dev/sweet_ufs.c b/bsd/dev/sweet_ufs.c
+--- a/bsd/dev/sweet_ufs.c
++++ b/bsd/dev/sweet_ufs.c
+@@ -207,5 +207,11 @@
+ 	bool sleepable = su.wait && su.ready && ml_get_interrupts_enabled() &&
+ 	    !ml_at_interrupt_context() && get_preemption_level() == 0;
++	/* Do not THREAD_UNINT-sleep while sweet_ufs_lock is held. A missed
++	 * completion then blocks every filesystem read: the logo never
++	 * appears and the timed reboot never runs. The deadline loop below
++	 * still returns.
++	 */
++	sleepable = false;
+ 	uint64_t spin_until = 0, sleep_interval = 0;
+ 	if (sleepable) {
+ 		nanoseconds_to_absolutetime(CMD_SPIN_NS, &spin_until);
