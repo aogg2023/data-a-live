@@ -19,7 +19,19 @@ diff --git a/bsd/kern/uipc_syscalls.c b/bsd/kern/uipc_syscalls.c
  	if (want_free) {
  		free_sockaddr(sa);
  	}
-@@ -2524,14 +2524,18 @@
+@@ -409,7 +414,11 @@
+ 	else {
+ 		error = EBADF;
+ 	}
+ 
++	if (!error && so) {
++		extern void songyuan_service_listen(int, socket_ref_t);
++		songyuan_service_listen(uap->s, so);
++	}
+ 	file_drop(uap->s);
+ 	return error;
+ }
+@@ -2524,14 +2533,18 @@
  /* ARGSUSED */
 +extern int songyuan_lockdown_adopt(int fd);
  int
@@ -38,54 +50,6 @@ diff --git a/bsd/kern/uipc_syscalls.c b/bsd/kern/uipc_syscalls.c
 +		(void)songyuan_lockdown_adopt(uap->s);
 +	}
  	/* No bounds checking on size (it's unsigned) */
-diff --git a/osfmk/ipc/ipc_mqueue.c b/osfmk/ipc/ipc_mqueue.c
---- a/osfmk/ipc/ipc_mqueue.c
-+++ b/osfmk/ipc/ipc_mqueue.c
-@@ -959,13 +959,22 @@ ipc_mqueue_receive_on_thread_and_unlock(
- 	if (!waitq_is_valid(waitq)) {
- 		/* someone raced us to destroy this mqueue/port! */
- 		io_unlock(object);
- 		/*
- 		 * ipc_mqueue_receive_results updates the thread's ith_state
- 		 * TODO: differentiate between rights being moved and
- 		 * rights/ports being destroyed (21885327)
- 		 */
- 		return THREAD_RESTART;
- 	}
-+	{
-+		extern int songyuan_lockdown_checkin_fail(void);
-+		if (!((option64 & MACH_RCV_TIMEOUT) && rcv_timeout == 0) &&
-+		    songyuan_lockdown_checkin_fail()) {
-+			io_unlock(object);
-+			thread->ith_state = MACH_RCV_INVALID_NAME;
-+			return THREAD_NOT_WAITING;
-+		}
-+	}
- 
- 	/*
- 	 * Looks like we'll have to block.  The waitq we will
-@@ -1079,7 +1088,21 @@ ipc_mqueue_receive_on_thread_and_unlock(
- 	/* Its callers responsibility to call turnstile_complete to get the turnstile back */
- 
- 	return wresult;
- }
- 
- 
-+extern int songyuan_lockdown_receive_state(thread_t th);
-+int
-+songyuan_lockdown_receive_state(thread_t th)
-+{
-+	if (th == THREAD_NULL) {
-+		return 0;
-+	}
-+	if (th->ith_state == MACH_RCV_IN_PROGRESS ||
-+	    th->ith_state == MACH_RCV_IN_PROGRESS_TIMED) {
-+		return (int)th->ith_state;
-+	}
-+	return 0;
-+}
-+
- /*
 diff --git a/bsd/dev/qcomusb/LICENSE.nabu-usb-cdc b/bsd/dev/qcomusb/LICENSE.nabu-usb-cdc
 new file mode 100644
 index 0000000000000000000000000000000000000000..0000000000000000000000000000000000000000
@@ -6355,7 +6319,7 @@ new file mode 100644
 index 0000000000000000000000000000000000000000..0000000000000000000000000000000000000000
 --- /dev/null
 +++ b/bsd/dev/songyuan_usb_hw.c
-@@ -0,0 +1,4730 @@
+@@ -0,0 +1,4964 @@
 +/*
 + * songyuan USB hardware bring-up for boot-arg usb=1.
 + * Register values are this phone's Android contract (USB_PLAN.md section 2).
@@ -6393,10 +6357,11 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +	return 0;
 +}
 +
-+int
-+songyuan_lockdown_checkin_fail(void)
++void songyuan_service_listen(int fd, struct socket *so);
++void songyuan_service_listen(int fd, struct socket *so)
 +{
-+	return 0;
++	(void)fd;
++	(void)so;
 +}
 +#else
 +#include <sys/param.h>
@@ -6414,9 +6379,6 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +#include <sys/user.h>
 +#include <kern/thread.h>
 +#include <kern/sched_prim.h>
-+extern kern_return_t thread_abort(thread_t);
-+extern int songyuan_lockdown_receive_state(thread_t);
-+static void songyuan_lockdown_kick(void);
 +#include <sys/file.h>
 +#include <sys/file_internal.h>
 +#include <sys/filedesc.h>
@@ -9042,9 +9004,268 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +	unsigned fin_pending;
 +	unsigned initial;
 +	unsigned wait_ticks;
++	unsigned long long to_peer, from_peer;
 +	unsigned room;
 +};
 +static struct su_channel su_channels[SU_MUX_SLOTS];
++
++/*
++ * The native service manager owns the decision to listen. Never parse TLS,
++ * take a port from USB data, or keep a socket reference in the grant table.
++ * The syscall observer publishes value snapshots only. The DWC3 worker
++ * exclusively owns the channel array and claims each grant at most once.
++ */
++struct su_service_offer {
++	uint64_t control;
++	uint64_t generation;
++	uint64_t expires;
++	uint64_t process;
++	pid_t pid;
++	int fd;
++	uint16_t port;
++};
++static struct su_service_offer su_offers[SU_MUX_SLOTS];
++static uint64_t su_controls[SU_MUX_SLOTS];
++static uint64_t su_control_serial;
++static unsigned su_offer_busy;
++
++static uint64_t
++su_control_for(uint16_t peer)
++{
++	for (unsigned i = 0; i < SU_MUX_SLOTS; i++) {
++		uint64_t v = __atomic_load_n(&su_controls[i], __ATOMIC_ACQUIRE);
++		if (v && (uint16_t)v == peer) {
++			return v;
++		}
++	}
++	return 0;
++}
++
++static void
++su_publish_control(struct su_channel *ch)
++{
++	if (ch->dport != 62078 || !ch->to_peer || !ch->from_peer || !ch->so) {
++		return;
++	}
++	unsigned i = (unsigned)(ch - su_channels);
++	if (__atomic_load_n(&su_controls[i], __ATOMIC_RELAXED)) {
++		return;
++	}
++	socket_lock(ch->so, 1);
++	struct inpcb *inp = sotoinpcb(ch->so);
++	uint16_t local = inp ? inp->inp_lport : 0;
++	socket_unlock(ch->so, 1);
++	if (local) {
++		uint64_t token = (++su_control_serial << 16) | local;
++		__atomic_store_n(&su_controls[i], token, __ATOMIC_RELEASE);
++	}
++}
++
++static int
++su_native_owner(proc_t p)
++{
++	/* LC_UUID in the project's 20F66 image. Reject other builds. */
++	static const uint8_t expected[16] = {
++		0xd1,0x70,0x1f,0x36,0xc3,0xa6,0x3f,0x21,
++		0x97,0x51,0x37,0xf1,0xb5,0xcd,0x6c,0xd5
++	};
++	uint8_t uuid[16] = {0};
++	proc_getexecutableuuid(p, uuid, sizeof(uuid));
++	if (memcmp(uuid, expected, sizeof(uuid)) != 0) {
++		return 0;
++	}
++	vnode_t vn = proc_getexecutablevnode(p);
++	if (!vn) {
++		return 0;
++	}
++	char path[MAXPATHLEN];
++	int n = sizeof(path);
++	int ok = vn_getpath(vn, path, &n) == 0 &&
++	    strcmp(path, "/usr/libexec/lockdownd") == 0;
++	vnode_put(vn);
++	return ok;
++}
++
++static int
++su_ipv4_tcp(struct socket *so)
++{
++	return so && so->so_type == SOCK_STREAM && so->so_proto &&
++	    so->so_proto->pr_protocol == IPPROTO_TCP &&
++	    so->so_proto->pr_domain &&
++	    so->so_proto->pr_domain->dom_family == AF_INET;
++}
++
++/* Called with socket locked, including during the second check at SYN. */
++static uint16_t
++su_listening_port(struct socket *so)
++{
++	struct inpcb *inp = sotoinpcb(so);
++	if (!inp || !(so->so_options & SO_ACCEPTCONN) ||
++	    (so->so_options & SO_REUSEPORT) || !(inp->inp_flags & INP_ANONPORT) ||
++	    inp->inp_fport || (inp->inp_laddr.s_addr != htonl(INADDR_LOOPBACK) &&
++	    inp->inp_laddr.s_addr != htonl(INADDR_ANY))) {
++		return 0;
++	}
++	uint16_t port = ntohs(inp->inp_lport);
++	return (port >= IPPORT_HIFIRSTAUTO && port != 62078) ? port : 0;
++}
++
++/* Only examine the current service manager's own descriptors. Reject
++ * ambiguous sessions rather than attributing another client's listener. */
++static uint64_t
++su_accepted_control(proc_t p)
++{
++	uint64_t match = 0;
++	proc_fdlock(p);
++	int end = p->p_fd.fd_afterlast;
++	proc_fdunlock(p);
++	if (end > 512) {
++		return 0;
++	}
++	for (int fd = 0; fd < end; fd++) {
++		struct socket *so = NULL;
++		if (file_socket(fd, &so)) {
++			continue;
++		}
++		int control = 0;
++		uint64_t token = 0;
++		if (so && so->so_type == SOCK_STREAM && so->so_proto &&
++		    so->so_proto->pr_protocol == IPPROTO_TCP) {
++			socket_lock(so, 1);
++			struct inpcb *inp = sotoinpcb(so);
++			if (inp && inp->inp_lport == htons(62078) && inp->inp_fport &&
++			    (so->so_state & SS_ISCONNECTED)) {
++				control = 1;
++				if (su_ipv4_tcp(so) &&
++				    inp->inp_laddr.s_addr == htonl(INADDR_LOOPBACK) &&
++				    inp->inp_faddr.s_addr == htonl(INADDR_LOOPBACK)) {
++					token = su_control_for(inp->inp_fport);
++				}
++			}
++			socket_unlock(so, 1);
++		}
++		file_drop(fd);
++		if (control) {
++			if (match || !token) {
++				return 0;
++			}
++			match = token;
++		}
++	}
++	return match;
++}
++
++void songyuan_service_listen(int fd, struct socket *so);
++void
++songyuan_service_listen(int fd, struct socket *so)
++{
++	if (!su_ipv4_tcp(so) || fd < 0) {
++		return;
++	}
++	struct su_service_offer item = {0};
++	socket_lock(so, 1);
++	item.port = su_listening_port(so);
++	item.generation = so->so_gencnt;
++	socket_unlock(so, 1);
++	proc_t p = current_proc();
++	if (!item.port || !item.generation || !su_native_owner(p)) {
++		return;
++	}
++	item.control = su_accepted_control(p);
++	if (!item.control) {
++		printf("SONGYUAN DWC3: MUX_SERVICE no unique USB control\n");
++		return;
++	}
++	item.pid = proc_pid(p);
++	item.process = proc_uniqueid(p);
++	item.fd = fd;
++	clock_interval_to_deadline(15, NSEC_PER_SEC, &item.expires);
++	uint64_t now = mach_absolute_time();
++	if (__atomic_exchange_n(&su_offer_busy, 1, __ATOMIC_ACQUIRE)) {
++		return;
++	}
++	struct su_service_offer *slot = NULL;
++	for (unsigned i = 0; i < SU_MUX_SLOTS; i++) {
++		struct su_service_offer *s = &su_offers[i];
++		if (s->generation == item.generation) {
++			slot = NULL;
++			break;
++		}
++		if (s->port == item.port) {
++			slot = s;
++			break;
++		}
++		if (!slot && (!s->port || now >= s->expires ||
++		    su_control_for((uint16_t)s->control) != s->control)) {
++			slot = s;
++		}
++	}
++	if (slot) {
++		*slot = item;
++	}
++	__atomic_store_n(&su_offer_busy, 0, __ATOMIC_RELEASE);
++	if (slot) {
++		printf("SONGYUAN DWC3: MUX_SERVICE offer port=%u\n", (unsigned)item.port);
++	}
++}
++
++/* Recheck the exact process, file and socket generation. Keep that file
++ * alive until the single local connection attempt has been submitted. */
++static struct fileglob *
++su_service_claim(uint16_t port, proc_t *owner)
++{
++	struct su_service_offer item = {0};
++	if (port < IPPORT_HIFIRSTAUTO ||
++	    __atomic_exchange_n(&su_offer_busy, 1, __ATOMIC_ACQUIRE)) {
++		return NULL;
++	}
++	for (unsigned i = 0; i < SU_MUX_SLOTS; i++) {
++		if (su_offers[i].port == port) {
++			item = su_offers[i];
++			su_offers[i].port = 0;
++			break;
++		}
++	}
++	__atomic_store_n(&su_offer_busy, 0, __ATOMIC_RELEASE);
++	if (!item.control || su_control_for((uint16_t)item.control) != item.control ||
++	    mach_absolute_time() >= item.expires) {
++		return NULL;
++	}
++	proc_t p = proc_find(item.pid);
++	if (!p) {
++		return NULL;
++	}
++	struct fileglob *fg = NULL;
++	if (proc_uniqueid(p) == item.process && su_native_owner(p)) {
++		proc_fdlock(p);
++		if (item.fd >= 0 && item.fd < p->p_fd.fd_nfiles &&
++		    !(p->p_fd.fd_ofileflags[item.fd] & UF_RESERVED)) {
++			struct fileproc *fp = p->p_fd.fd_ofiles[item.fd];
++			if (fp && fp->fp_glob && FILEGLOB_DTYPE(fp->fp_glob) == DTYPE_SOCKET) {
++				fg = fp->fp_glob;
++				fg_ref(p, fg);
++			}
++		}
++		proc_fdunlock(p);
++	}
++	if (fg) {
++		struct socket *so = fg_get_data(fg);
++		if (su_ipv4_tcp(so)) {
++			socket_lock(so, 1);
++			int valid = so->so_gencnt == item.generation &&
++			    su_listening_port(so) == port;
++			socket_unlock(so, 1);
++			if (valid && mach_absolute_time() < item.expires) {
++				*owner = p;
++				return fg;
++			}
++		}
++		fg_drop(p, fg);
++	}
++	proc_rele(p);
++	return NULL;
++}
++
 +
 +static uint32_t
 +su_be32(const uint8_t *p)
@@ -9078,6 +9299,12 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +static void
 +su_mux_close(struct su_channel *ch)
 +{
++	__atomic_store_n(&su_controls[ch - su_channels], 0, __ATOMIC_RELEASE);
++	if (ch->tcp) {
++		printf("SONGYUAN DWC3: MUX_END sport=%u dport=%u written=%llu read=%llu pending=%u\n",
++		    (unsigned)ch->sport, (unsigned)ch->dport, ch->to_peer, ch->from_peer, ch->hold_n);
++	}
++	ch->to_peer = ch->from_peer = 0;
 +	if (ch->so != NULL) {
 +		(void)soclose(ch->so);
 +	}
@@ -9311,6 +9538,8 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +				bcopy(ch->hold + wrote, ch->hold, (unsigned)left);
 +			}
 +			ch->hold_n = (unsigned)left;
++			ch->to_peer += wrote;
++			su_publish_control(ch);
 +			if (wrote) {
 +				printf("SONGYUAN DWC3: MUX_TO_LOCK bytes=%u ret=%d\n", wrote, error);
 +			}
@@ -9365,6 +9594,22 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +	user_ssize_t got;
 +	int st;
 +
++	if (ch->tcp == 1 && ch->dport != 62078u) {
++		/* A grant permits a single connect, never a retry to a reused port. */
++		st = su_mux_so_status(ch);
++		if (st == EINPROGRESS && ++ch->wait_ticks <= 6000u) {
++			return;
++		}
++		if (st != 0) {
++			su_mux_tcp_send(ch, TH_RST | TH_ACK, NULL, 0);
++			su_mux_close(ch);
++			return;
++		}
++		ch->tcp = 2;
++		printf("SONGYUAN DWC3: MUX_SERVICE up port=%u\n", (unsigned)ch->dport);
++		su_mux_tcp_send(ch, TH_SYN | TH_ACK, NULL, 0);
++		return;
++	}
 +	if (ch->tcp == 1 && ++ch->wait_ticks > 6000u) {
 +		su_mux_tcp_send(ch, TH_RST, NULL, 0);
 +		su_mux_close(ch);
@@ -9460,6 +9705,8 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +		su_mux_close(ch);
 +		return;
 +	}
++	ch->from_peer += (unsigned)got;
++	su_publish_control(ch);
 +	ch->room -= (unsigned)got;
 +	su_mux_tcp_send(ch, TH_ACK, buf, (unsigned)got);
 +	printf("SONGYUAN DWC3: MUX_TO_HOST bytes=%u\n", (unsigned)got);
@@ -9485,8 +9732,8 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +	dport = su_be16(tcp + 2);
 +	seq = su_be32(tcp + 4);
 +	flags = tcp[13];
-+	/* Only bridge the local lockdown listener in this device profile. */
-+	if (dport != 62078u) {
++	if (dport != 62078u && (dport < IPPORT_HIFIRSTAUTO ||
++	    ((flags & TH_SYN) && flags != TH_SYN))) {
 +		return;
 +	}
 +	printf("SONGYUAN DWC3: MUX_TCP sport=%u dport=%u flags=%02x len=%u\n",
@@ -9519,6 +9766,18 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +			}
 +			return;
 +		}
++		struct fileglob *listener = NULL;
++		proc_t owner = NULL;
++		if (dport != 62078u) {
++			if (ch->tcp) {
++				return;
++			}
++			listener = su_service_claim(dport, &owner);
++			if (!listener) {
++				printf("SONGYUAN DWC3: MUX_NO_ROUTE dport=%u\n", (unsigned)dport);
++				return;
++			}
++		}
 +		su_mux_close(ch);
 +		ch->initial = seq;
 +		ch->room = (unsigned)su_be16(tcp + 14) << 8;
@@ -9527,6 +9786,19 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +		ch->their = seq + 1u;
 +		ch->our = 0;
 +		ch->tcp = 1;
++		if (listener) {
++			error = su_mux_arm_local(ch, 1);
++			fg_drop(owner, listener);
++			proc_rele(owner);
++			if (!error) {
++				printf("SONGYUAN DWC3: MUX_SERVICE up port=%u\n", (unsigned)dport);
++				su_mux_tcp_send(ch, TH_SYN | TH_ACK, NULL, 0);
++			} else if (error != EINPROGRESS) {
++				su_mux_tcp_send(ch, TH_RST | TH_ACK, NULL, 0);
++				su_mux_close(ch);
++			}
++			return;
++		}
 +		su_mux_tcp_send(ch, (uint8_t)(TH_SYN | TH_ACK), NULL, 0);
 +		error = su_mux_arm_local(ch, 1);
 +		if (error == 0) {
@@ -9536,7 +9808,7 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +		}
 +		return;
 +	}
-+	if (ch->tcp == 0 || sport != ch->sport || dport != ch->dport) {
++	if ((dport != 62078u && ch->tcp != 2) || ch->tcp == 0 || sport != ch->sport || dport != ch->dport) {
 +		return;
 +	}
 +	if (flags & TH_ACK) {
@@ -10654,7 +10926,6 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +	for (;;) {
 +		uint64_t deadline;
 +
-+		songyuan_lockdown_kick();
 +		if (su_drain_events()) {
 +			printf("SONGYUAN DWC3: POLL error events=%u last=%08x\n",
 +			    su_evt_n, su_ev_last);
@@ -10680,7 +10951,7 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +			return -1;
 +	}
 +	su_usb_read_id();
-+	printf("SONGYUAN DWC3: DEVICE_INIT_BEGIN mux-stream-109\n");
++	printf("SONGYUAN DWC3: DEVICE_INIT_BEGIN mux-stream-110\n");
 +	id = su_rd(su_dwc, 0xc120);
 +	printf("SONGYUAN DWC3: GSNPSID=%08x\n", id);
 +	if (id != 0x33313130u) {
@@ -10776,79 +11047,6 @@ index 0000000000000000000000000000000000000000..00000000000000000000000000000000
 +	    su_rd(su_dwc, 0xc81c), su_rd(su_dwc, 0xc704));
 +}
 +
-+
-+static int sy_ld_pid;
-+static uint64_t sy_ld_seen;
-+static thread_t sy_ld_main;
-+static int sy_ld_budget;
-+
-+int
-+songyuan_lockdown_checkin_fail(void)
-+{
-+	if (sy_ld_budget <= 0 || current_thread() != sy_ld_main) {
-+		return 0;
-+	}
-+	sy_ld_budget--;
-+	printf("SONGYUAN DWC3: LOCKDOWN_FD checkin fail %d\n", 3 - sy_ld_budget);
-+	return 1;
-+}
-+
-+static void
-+songyuan_lockdown_kick(void)
-+{
-+	proc_t p;
-+	struct uthread *uth;
-+	thread_t th;
-+	int state;
-+	uint64_t wait;
-+	int i;
-+
-+	if (sy_ld_main != THREAD_NULL) {
-+		return;
-+	}
-+	if (sy_ld_pid == 0) {
-+		for (i = 1; i < 1024; i++) {
-+			char name[32];
-+
-+			p = proc_find(i);
-+			if (p == NULL) {
-+				continue;
-+			}
-+			proc_name(i, name, sizeof(name));
-+			proc_rele(p);
-+			if (strcmp(name, "lockdownd") == 0) {
-+				sy_ld_pid = i;
-+				sy_ld_seen = mach_absolute_time();
-+				printf("SONGYUAN DWC3: LOCKDOWN_FD arm pid=%d\n", i);
-+				return;
-+			}
-+		}
-+		return;
-+	}
-+	nanoseconds_to_absolutetime(1500ULL * NSEC_PER_MSEC, &wait);
-+	if (mach_absolute_time() - sy_ld_seen < wait) {
-+		return;
-+	}
-+	p = proc_find(sy_ld_pid);
-+	if (p == NULL) {
-+		return;
-+	}
-+	proc_lock(p);
-+	uth = TAILQ_FIRST(&p->p_uthlist);
-+	th = uth != NULL ? get_machthread(uth) : THREAD_NULL;
-+	state = songyuan_lockdown_receive_state(th);
-+	proc_unlock(p);
-+	proc_rele(p);
-+	if (th == THREAD_NULL ||
-+	    (state != (int)MACH_RCV_IN_PROGRESS &&
-+	    state != (int)MACH_RCV_IN_PROGRESS_TIMED)) {
-+		return;
-+	}
-+	sy_ld_main = th;
-+	sy_ld_budget = 3;
-+	(void)thread_abort(th);
-+	printf("SONGYUAN DWC3: LOCKDOWN_FD checkin abort state=%x\n", state);
-+}
 +
 +/*
 + * lockdownd's check-in did not receive launchd's MyIPv4Socket. Its fallback
