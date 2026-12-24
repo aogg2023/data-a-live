@@ -1295,3 +1295,54 @@ edit('NativeAdrenoMetalPlugin.mm',
         ++usable;
 """)
 print('client path imports the pipeline cache pack')
+
+# 6. The client path tries the user cache and temp directories only. backboardd is a client
+#    (NativeAdrenoMetal.clients), so its pipeline cache landed in the user temp directory under
+#    /private/var/tmp. dirs_cleaner targets that directory at boot. The cache volume is mounted at
+#    /private/var, and mobile/Library/Caches is owned by uid 501 mode 0700. Try that persistent
+#    directory first, then the two existing candidates. The publish path already prefers Library/Caches.
+edit('NativeAdrenoMetalPlugin.mm',
+"""    char candidates[2][512] = {};
+    if (!confstr(_CS_DARWIN_USER_CACHE_DIR, candidates[0], sizeof candidates[0] - 16)) candidates[0][0] = 0;
+    if (!confstr(_CS_DARWIN_USER_TEMP_DIR, candidates[1], sizeof candidates[1] - 16)) candidates[1][0] = 0;
+    id device = nil;
+    const char *lastError = "";
+    unsigned usable = 0;
+    for (unsigned i = 0; i < 2 && !device; ++i) {
+        if (!candidates[i][0]) continue;
+""",
+"""    char candidates[3][512] = {};
+    if (!confstr(_CS_DARWIN_USER_CACHE_DIR, candidates[0], sizeof candidates[0] - 16)) candidates[0][0] = 0;
+    if (!confstr(_CS_DARWIN_USER_TEMP_DIR, candidates[1], sizeof candidates[1] - 16)) candidates[1][0] = 0;
+    // data-a-live: Library/Caches survives reboot; the user temp directory is under /private/var/tmp.
+    if (const passwd *user = getpwuid(getuid()); user && user->pw_dir && user->pw_dir[0]) {
+        snprintf(candidates[2], sizeof candidates[2] - 16, "%s/Library/Caches/com.apple.%s", user->pw_dir, getprogname());
+        mkdir(candidates[2], 0700);
+        strlcat(candidates[2], "/", sizeof candidates[2]);
+    }
+    id device = nil;
+    const char *lastError = "";
+    unsigned usable = 0;
+    static const unsigned order[] = {2, 0, 1};
+    for (unsigned slot = 0; slot < 3 && !device; ++slot) {
+        const unsigned i = order[slot];
+        if (!candidates[i][0]) continue;
+""")
+edit('NativeAdrenoMetalPlugin.mm',
+"""            if (imported > 0) NSLog(@"pandora-metal: imported %d pipeline cache files from %s", imported, pack);
+            else if (imported < 0) NSLog(@"pandora-metal: the pipeline cache pack %s was refused", pack);
+""",
+"""            if (imported > 0) NSLog(@"pandora-metal: imported %d pipeline cache files from %s into %s", imported, pack, candidates[i]);
+            else if (imported < 0) NSLog(@"pandora-metal: the pipeline cache pack %s was refused", pack);
+""")
+edit('NativeAdrenoMetalPlugin.mm',
+"""        if (!device && !lastError[0]) lastError = nmb_last_error();
+    }
+    if (!device) clientFailure(port, usable ? "no-device" : "no-cachedir", lastError);
+""",
+"""        if (!device && !lastError[0]) lastError = nmb_last_error();
+        if (device) NSLog(@"pandora-metal: shader cache %s", candidates[i]);
+    }
+    if (!device) clientFailure(port, usable ? "no-device" : "no-cachedir", lastError);
+""")
+print('client path uses the persistent Library/Caches directory')
