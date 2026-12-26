@@ -1,0 +1,123 @@
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -544,6 +544,86 @@
+ }
+ 
+ static bool
++sweet_dsi_map(void)
++{
++	if (!sweet_dsi) {
++		sweet_dsi = ml_io_map(SWEET_DSI0_PA, 0x1000);
++	}
++	if (!sweet_dsi) {
++		return false;
++	}
++	uint32_t ctrl = sweet_dsi_rd(0x4);
++	if ((ctrl & 5u) != 5u) {
++		IOLog("SWEET DSI: DSI0 ctrl %#x not command mode\n", ctrl);
++		return false;
++	}
++	return true;
++}
++
++/* DCS long write 0x39, last packet. Pad unused FIFO bytes with 0. */
++static bool
++sweet_dsi_dcs(const uint8_t *p, unsigned n)
++{
++	uint32_t w[8];
++	unsigned nw = 0;
++	if (n == 0 || n > 16) {
++		return false;
++	}
++	w[nw++] = 0xc0390000u | n;
++	for (unsigned i = 0; i < n; ) {
++		uint32_t v = 0;
++		for (unsigned b = 0; b < 4; b++) {
++			uint8_t x = (i < n) ? p[i++] : 0;
++			v |= ((uint32_t)x) << (8 * b);
++		}
++		w[nw++] = v;
++	}
++	return sweet_dsi_send(w, nw);
++}
++
++/*
++ * 0363: p2 185 Hz timing-switch-command from android_live.dtb.
++ * Clock and porches stay the 120 Hz values; only the DDIC table changes.
++ * Android boot dmesg: fps 120->185, transition skipped.
++ */
++static int sweet_dsi_185 = -1;          /* -1 not tried, 0 failed, 1 sent */
++
++static void
++sweet_dsi_try_185(void)
++{
++	uint32_t hz = 60;
++	PE_parse_boot_argn("sweetfb_hz", &hz, sizeof(hz));
++	if (hz < 185 || sweet_dsi_185 == 1) {
++		return;
++	}
++	if (!sweet_dsi_map()) {
++		sweet_dsi_185 = 0;
++		IOLog("SWEET DSI: 185 Hz switch skipped, DSI0 not ready\n");
++		return;
++	}
++	static const uint8_t cmds[][3] = {
++		{0xf0, 0xaa, 0x10},
++		{0x65, 0x19, 0x00},
++		{0xb1, 0x00, 0x1f},
++		{0xf0, 0xaa, 0x13},
++		{0xeb, 0x0a, 0x60},
++		{0xf0, 0xaa, 0x16},
++		{0x65, 0x19, 0x00},
++		{0xd2, 0x09, 0x6b},
++		{0x6c, 0x03, 0x00},
++		{0x5e, 0x00, 0x00},
++		{0xf0, 0xaa, 0x00},
++	};
++	static const uint8_t lens[] = {3, 2, 3, 3, 3, 3, 2, 3, 2, 2, 3};
++	bool ok = true;
++	for (unsigned i = 0; i < 11 && ok; i++) {
++		ok = sweet_dsi_dcs(cmds[i], lens[i]);
++	}
++	sweet_dsi_185 = ok ? 1 : 0;
++	IOLog("SWEET DSI: 185 Hz switch %s\n", ok ? "sent" : "TIMEOUT");
++}
++
++static bool
+ sweet_dsi_brightness(uint32_t level)
+ {
+ 	if (sweet_dsi_bl < 0) {
+@@ -569,6 +649,7 @@
+ 	if (sweet_dsi_bl != 1) {
+ 		return false;
+ 	}
++	sweet_dsi_try_185();
+ 	level = level < SWEET_PANEL_BL_MIN ? SWEET_PANEL_BL_MIN :
+ 	    (level > SWEET_PANEL_BL_MAX ? SWEET_PANEL_BL_MAX : level);
+ 	/* header: word count 3, 0, DCS long write 0x39, last + long; payload 51 hi lo, pad ff */
+@@ -804,11 +885,14 @@
+ 		fTickUS = 1000000u / hz;
+ 	}
+ #if defined(FUXI)
+-	nanoseconds_to_absolutetime(SWEET_FB_VSYNC_US * 1000ULL, &fTickAbs);
++	nanoseconds_to_absolutetime(fTickUS * 1000ULL, &fTickAbs);
+ 	fNextTick = mach_absolute_time() + fTickAbs;
+ 	fStatStart = mach_absolute_time();
+ 	fVsync->wakeAtTime(kIOTimeOptionsWithLeeway, fNextTick, 0);
+-	IOLog("SWEET FB: present up to %u Hz (every %u ticks)\n", 60 / fFlushTicks, fFlushTicks);
++	IOLog("SWEET FB: present tick %u us = %u Hz (sweetfb_hz %u)\n", fTickUS, fTickUS ? 1000000u / fTickUS : 0, hz);
++#if defined(PANDORA)
++	sweet_dsi_try_185();
++#endif
+ #else
+ 	fVsync->setTimeoutUS(fTickUS);
+ 	IOLog("SWEET FB: present tick %u us = %u Hz (sweetfb_hz %u)\n", fTickUS, fTickUS ? 1000000u / fTickUS : 0, hz);
+@@ -851,7 +935,7 @@
+ 	 * sweetfb_refresh (Hz, default 120; 0 publishes nothing: 60 Hz, as the iPhone X).
+ 	 */
+ 	{
+-		uint32_t refresh = 120;
++		uint32_t refresh = 185;
+ 		PE_parse_boot_argn("sweetfb_refresh", &refresh, sizeof(refresh));
+ 		OSDictionary *d = refresh ? OSDictionary::withCapacity(2) : NULL;
+ 		OSNumber *interval = d ? OSNumber::withNumber((1ULL << 32) / refresh, 32) : NULL;
