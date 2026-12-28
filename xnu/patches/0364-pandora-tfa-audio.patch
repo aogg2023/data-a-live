@@ -1,0 +1,2376 @@
+diff --git a/bsd/dev/pandora_amp.c b/bsd/dev/pandora_amp.c
+--- a/bsd/dev/pandora_amp.c
++++ b/bsd/dev/pandora_amp.c
+@@ -843,6 +843,441 @@
+ 	printf("PANDORA GAUGE: vote back to %#x\n", pa_rd(pa_gcc, PG_VOTE));
+ }
+ 
++
++/* 0364: live amplifiers are TFA9865 at 0x34/0x35/0x36, not CS35L43 at 0x40/0x42.
++ * I2C is 8-bit register + 16-bit value. GPIOs and bitfields from this phone's DT and tfa98xx.cnt.
++ * Startup method from TFA986x (K90 constants stay on that board). */
++#define TFA_REG_REV           0x03u
++#define TFA_REG_TYPE          0x06u
++#define TFA_REG_HIDDEN        0x0fu
++#define TFA_REG_STATUS1       0x11u
++#define TFA_REG_SYSSTAT       0x12u
++#define TFA_REG_AUDIO         0x51u
++#define TFA_REG_MTP_A0        0xa0u
++#define TFA_REG_MTP_A1        0xa1u
++#define TFA_REG_SWPROF        0xe0u
++#define TFA_REG_KEY1          0xfbu
++#define TFA_BF_PWDN           0x0000u
++#define TFA_BF_AMPE           0x0030u
++#define TFA_BF_MANSCONF       0x0120u
++#define TFA_BF_AUDFS          0x0203u
++#define TFA_BF_CSKIP          0x0255u
++#define TFA_BF_OPENPROT       0x0460u
++#define TFA_BF_MANSTATE       0x1203u
++#define TFA_BF_INITDONE       0x9000u
++#define TFA_BF_SWPROFIL       0xe00fu
++#define TFA_BF_SWVSTEP        0xe10fu
++
++struct tfa_bf {
++	uint16_t bf;
++	uint16_t val;
++};
++struct tfa_rv {
++	uint8_t reg;
++	uint16_t val;
++};
++
++static const struct tfa_rv tfa65_0a[] = {
++	{0x00, 0xca41}, {0x02, 0x0628}, {0x08, 0x0002}, {0x52, 0x1400}, {0x59, 0x0001},
++	{0x5a, 0x36bc}, {0x5f, 0x0080}, {0x75, 0x9900}, {0xd2, 0x0000}, {0xda, 0x0002},
++};
++static const struct tfa_rv tfa65_0c[] = {
++	{0x02, 0x0628}, {0x08, 0x01c2}, {0x50, 0xc000}, {0x62, 0x0580}, {0x63, 0x0194},
++	{0x74, 0x61a0}, {0x75, 0x9a00}, {0x78, 0x0001}, {0xd7, 0x0001}, {0xdd, 0x0006},
++};
++static const struct tfa_rv tfa65_3c[] = {
++	{0x00, 0xc041}, {0x02, 0x0628}, {0x08, 0x01c2}, {0x50, 0xc000}, {0x5a, 0x5f5e},
++	{0x5b, 0x74e2}, {0x5c, 0x302b}, {0x62, 0x0580}, {0x63, 0x0194}, {0x68, 0x0820},
++	{0x74, 0x61a0}, {0x75, 0x9a00}, {0x78, 0x0001}, {0xd7, 0x0001}, {0xdd, 0x0006},
++};
++
++/* Device tables from this phone's tfa98xx.cnt: 0x36, 0x35, 0x34. Last dummy 0x0300 omitted. */
++static const struct tfa_bf tfa_dev36[] = {
++	{0x20c3, 3}, {0x2081, 3}, {0x20a1, 1}, {0x2061, 0}, {0x2050, 1}, {0x2140, 0},
++	{0x2183, 1}, {0x2130, 3}, {0x21c3, 0}, {0x2203, 4}, {0x6802, 1}, {0x6842, 2},
++	{0x6872, 0}, {0x8790, 5}, {0x5f54, 0}, {0x63c1, 6}, {0x62b2, 4}, {0x6243, 0},
++	{0x65b0, 2}, {0x68a1, 1}, {0x67d0, 0}, {0xce30, 6}, {0x5a13, 0x0230}, {0x7509, 8},
++	{0x75a4, 0x0a}, {0x7424, 0xf0}, {0x7687, 0x2e}, {0x6705, 0x13}, {0x0834, 0},
++	{0x50f0, 1}, {0x5b41, 3}, {0x5b62, 5}, {0x5a53, 2}, {0x5a91, 0x0b}, {0x5b03, 6},
++	{0x5ab3, 3}, {0x5c81, 0}, {0x5b93, 0}, {0x5c43, 1}, {0x7ce1, 0x0c}, {0x6765, 0x0520},
++};
++static const struct tfa_bf tfa_dev35[] = {
++	{0x20c3, 3}, {0x2081, 3}, {0x20a1, 1}, {0x2061, 0}, {0x2050, 1}, {0x2140, 1},
++	{0x2183, 1}, {0x2130, 3}, {0x21c3, 1}, {0x2203, 4}, {0x6802, 1}, {0x6842, 2},
++	{0x6872, 1}, {0x67d0, 0}, {0x8790, 5}, {0x5f54, 0}, {0x63c1, 6}, {0x62b2, 4},
++	{0x6243, 0}, {0x65b0, 2}, {0x68a1, 0}, {0xce30, 6}, {0x5a13, 0x0230}, {0x7509, 8},
++	{0x75a4, 0x0a}, {0x7424, 0xf0}, {0x7687, 0x2e}, {0x6705, 0x13}, {0x0834, 0},
++	{0x50f0, 1}, {0x5b41, 3}, {0x5b62, 5}, {0x5a53, 2}, {0x5a91, 0x0b}, {0x5b03, 6},
++	{0x5ab3, 3}, {0x5c81, 0}, {0x5b93, 0}, {0x5c43, 1}, {0x7ce1, 0x0c}, {0x6765, 0x061b},
++};
++static const struct tfa_bf tfa_dev34[] = {
++	{0x20c3, 3}, {0x2081, 3}, {0x20a1, 1}, {0x2061, 0}, {0x2050, 1}, {0x2140, 2},
++	{0x2183, 1}, {0x2130, 3}, {0x21c3, 2}, {0x2203, 4}, {0x6802, 1}, {0x6842, 2},
++	{0x6872, 1}, {0x67d0, 0}, {0x8790, 5}, {0x5f54, 0}, {0x63c1, 6}, {0x62b2, 4},
++	{0x6243, 0}, {0x65b0, 2}, {0x68a1, 0}, {0xce30, 8}, {0x5a13, 0x0230}, {0x7509, 7},
++	{0x75a4, 0x0a}, {0x7424, 0xf0}, {0x7687, 0x2e}, {0x6705, 0x13}, {0x0834, 0},
++	{0x50f0, 1}, {0x5b41, 3}, {0x5b62, 5}, {0x5a53, 2}, {0x5a91, 0x0b}, {0x5b03, 6},
++	{0x5ab3, 3}, {0x5c81, 0}, {0x5b93, 0}, {0x5c43, 1}, {0x7ce1, 0x0c}, {0x6765, 0x0716},
++};
++static const struct tfa_bf tfa_stereo[] = {
++	{0x0203, 8}, {0x0256, 0x61}, {0x2130, 1}, {0x0040, 1}, {0x2030, 0}, {0x7ce1, 1},
++};
++static const struct tfa_bf tfa_handset[] = {
++	{0x0203, 8}, {0x0256, 0x61}, {0x0040, 1}, {0x2030, 0}, {0x7687, 0x81},
++	{0x5f54, 0x0e}, {0x7ce1, 1},
++};
++
++static const uint8_t tfa_addr[3] = {0x36, 0x35, 0x34};
++static const unsigned tfa_rst[3] = {166, 10, 54};
++static const struct tfa_bf *const tfa_dev[3] = {tfa_dev36, tfa_dev35, tfa_dev34};
++static const unsigned tfa_devn[3] = {
++	sizeof(tfa_dev36) / sizeof(tfa_dev36[0]),
++	sizeof(tfa_dev35) / sizeof(tfa_dev35[0]),
++	sizeof(tfa_dev34) / sizeof(tfa_dev34[0]),
++};
++static uint32_t tfa_rev[3];
++static int pa_tfa;
++static int pa_bus;
++static volatile uint32_t pa_want, pa_mode, pa_req, pa_seen;
++static int pa_follow;
++
++static int
++tfa_rd(uint8_t addr, uint8_t reg, uint16_t *val)
++{
++	uint8_t b[2] = {0, 0};
++	int err = pa_msg(addr, &reg, 1, NULL, 0, true);
++	if (!err) {
++		err = pa_msg(addr, NULL, 0, b, 2, false);
++	}
++	*val = (uint16_t)(((uint16_t)b[0] << 8) | b[1]);
++	return err;
++}
++
++static int
++tfa_wr(uint8_t addr, uint8_t reg, uint16_t val)
++{
++	uint8_t b[3] = {reg, (uint8_t)(val >> 8), (uint8_t)val};
++	return pa_msg(addr, b, 3, NULL, 0, false);
++}
++
++static int
++tfa_get(uint8_t addr, uint16_t bf, uint16_t *value)
++{
++	uint8_t reg = (uint8_t)(bf >> 8);
++	unsigned pos = (bf >> 4) & 0x0fu;
++	unsigned width = (bf & 0x0fu) + 1u;
++	uint16_t raw = 0;
++	int err = tfa_rd(addr, reg, &raw);
++	uint32_t mask = width >= 16u ? 0xffffu : ((1u << width) - 1u);
++	*value = (uint16_t)((raw >> pos) & mask);
++	return err;
++}
++
++static int
++tfa_set(uint8_t addr, uint16_t bf, uint16_t val)
++{
++	uint8_t reg = (uint8_t)(bf >> 8);
++	unsigned pos = (bf >> 4) & 0x0fu;
++	unsigned width = (bf & 0x0fu) + 1u;
++	uint32_t field = width >= 16u ? 0xffffu : ((1u << width) - 1u);
++	uint16_t mask = (uint16_t)(field << pos);
++	uint16_t cur = 0;
++	if (pos == 0 && width == 16u) {
++		return tfa_wr(addr, reg, val);
++	}
++	int err = tfa_rd(addr, reg, &cur);
++	if (err) {
++		return err;
++	}
++	return tfa_wr(addr, reg, (uint16_t)((cur & ~mask) | (((uint32_t)val & field) << pos)));
++}
++
++static int
++tfa_wait_state(uint8_t addr, uint16_t minimum)
++{
++	for (unsigned i = 0; i < 50; i++) {
++		uint16_t state = 0;
++		if (tfa_get(addr, TFA_BF_MANSTATE, &state)) {
++			return EIO;
++		}
++		if (minimum == 0 ? state == 0 : state >= minimum) {
++			return 0;
++		}
++		pa_sleep(1);
++	}
++	return ETIMEDOUT;
++}
++
++static int
++tfa_table_bf(uint8_t addr, const struct tfa_bf *tbl, unsigned n)
++{
++	for (unsigned i = 0; i < n; i++) {
++		int err = tfa_set(addr, tbl[i].bf, tbl[i].val);
++		if (err) {
++			return err;
++		}
++	}
++	return 0;
++}
++
++static int
++tfa_table_rv(uint8_t addr, const struct tfa_rv *tbl, unsigned n)
++{
++	for (unsigned i = 0; i < n; i++) {
++		int err = tfa_wr(addr, tbl[i].reg, tbl[i].val);
++		if (err) {
++			return err;
++		}
++	}
++	return 0;
++}
++
++static int
++tfa_unlock(uint8_t addr)
++{
++	uint16_t fb = 0;
++	int err = tfa_wr(addr, TFA_REG_HIDDEN, 0x5a6b);
++	err = err ? err : tfa_rd(addr, TFA_REG_KEY1, &fb);
++	err = err ? err : tfa_wr(addr, TFA_REG_MTP_A0, (uint16_t)(fb ^ 0x005a));
++	err = err ? err : tfa_wr(addr, TFA_REG_HIDDEN, 0x5a6b);
++	err = err ? err : tfa_wr(addr, TFA_REG_MTP_A1, 0x005a);
++	return err;
++}
++
++static int
++tfa_cold_one(unsigned i)
++{
++	uint8_t addr = tfa_addr[i];
++	uint16_t rev = 0, r6 = 0, audfs = 0, cskip = 0, rst = 0, audio = 0;
++	int err = tfa_rd(addr, TFA_REG_REV, &rev);
++	err = err ? err : tfa_rd(addr, TFA_REG_TYPE, &r6);
++	if (err) {
++		printf("PANDORA AMP: TFA %#x REV read err=%d\n", addr, err);
++		return err;
++	}
++	uint16_t base = (rev & 0xffu) == 0x65u ? (uint16_t)((r6 & 0xff00u) + 0x0a65u)
++	    : (uint16_t)((((r6 & 0xf000u) | ((r6 >> 2) & 0x0300u) | (rev & 0xffu)) + 0x0a00u) & 0xffffu);
++	err = tfa_get(addr, TFA_BF_AUDFS, &audfs);
++	err = err ? err : tfa_get(addr, TFA_BF_CSKIP, &cskip);
++	err = err ? err : tfa_wr(addr, 0x00, 0x0002);
++	err = err ? err : tfa_rd(addr, 0x00, &rst);
++	if (err || (rst & 0x0002u)) {
++		printf("PANDORA AMP: TFA %#x I2CR err=%d rst=%#x\n", addr, err, rst);
++		return err ? err : EIO;
++	}
++	err = tfa_set(addr, TFA_BF_INITDONE, 1);
++	err = err ? err : tfa_set(addr, TFA_BF_PWDN, 0);
++	err = err ? err : tfa_set(addr, TFA_BF_OPENPROT, 0);
++	err = err ? err : tfa_wait_state(addr, 1);
++	err = err ? err : tfa_unlock(addr);
++	if (!err && (rev & 0xffu) == 0x65u) {
++		if (base == 0x0a65u || base == 0x2a65u) {
++			err = tfa_table_rv(addr, tfa65_0a, sizeof(tfa65_0a) / sizeof(tfa65_0a[0]));
++		} else if (base == 0x0c65u) {
++			err = tfa_table_rv(addr, tfa65_0c, sizeof(tfa65_0c) / sizeof(tfa65_0c[0]));
++		} else {
++			err = tfa_table_rv(addr, tfa65_3c, sizeof(tfa65_3c) / sizeof(tfa65_3c[0]));
++		}
++	}
++	err = err ? err : tfa_wr(addr, TFA_REG_HIDDEN, 0);
++	err = err ? err : tfa_set(addr, TFA_BF_PWDN, 1);
++	err = err ? err : tfa_wait_state(addr, 0);
++	err = err ? err : tfa_set(addr, TFA_BF_OPENPROT, 1);
++	err = err ? err : tfa_rd(addr, TFA_REG_AUDIO, &audio);
++	err = err ? err : tfa_set(addr, TFA_BF_AUDFS, audfs);
++	err = err ? err : tfa_set(addr, TFA_BF_CSKIP, cskip);
++	err = err ? err : tfa_table_bf(addr, tfa_dev[i], tfa_devn[i]);
++	err = err ? err : tfa_table_bf(addr, tfa_stereo, sizeof(tfa_stereo) / sizeof(tfa_stereo[0]));
++	err = err ? err : tfa_set(addr, TFA_BF_SWPROFIL, 1);
++	err = err ? err : tfa_set(addr, TFA_BF_SWVSTEP, 1);
++	tfa_rev[i] = base;
++	printf("PANDORA AMP: TFA %#x cold rev=%#x r6=%#x base=%#x audio=%#x err=%d\n",
++	    addr, rev, r6, base, audio, err);
++	return err;
++}
++
++static int
++tfa_start_one(unsigned i, int handset)
++{
++	uint8_t addr = tfa_addr[i];
++	int err = 0;
++	if (tfa_rev[i] == 0) {
++		err = tfa_cold_one(i);
++	}
++	if (!err && handset) {
++		err = tfa_table_bf(addr, tfa_handset, sizeof(tfa_handset) / sizeof(tfa_handset[0]));
++	} else if (!err) {
++		err = tfa_table_bf(addr, tfa_stereo, sizeof(tfa_stereo) / sizeof(tfa_stereo[0]));
++	}
++	err = err ? err : tfa_set(addr, TFA_BF_PWDN, 0);
++	err = err ? err : tfa_set(addr, TFA_BF_MANSCONF, 1);
++	err = err ? err : tfa_set(addr, TFA_BF_AMPE, 1);
++	uint16_t flg = 0, st = 0;
++	int ready = 0;
++	for (unsigned t = 0; !err && t < 150; t++) {
++		if (tfa_rd(addr, TFA_REG_STATUS1, &flg) || tfa_rd(addr, TFA_REG_SYSSTAT, &st)) {
++			err = EIO;
++			break;
++		}
++		if ((flg & 1u) && !(flg & 4u) && (st & 0x0fu) >= 9u && !(st & (1u << 13))) {
++			ready = 1;
++			break;
++		}
++		pa_sleep(1);
++	}
++	printf("PANDORA AMP: TFA %#x start handset=%d ready=%d flg=%#x st=%#x err=%d\n",
++	    addr, handset, ready, flg, st, err);
++	return err ? err : (ready ? 0 : ETIMEDOUT);
++}
++
++static int
++tfa_stop_one(unsigned i)
++{
++	uint8_t addr = tfa_addr[i];
++	int err = tfa_set(addr, TFA_BF_AMPE, 0);
++	pa_sleep(1);
++	err = err ? err : tfa_set(addr, TFA_BF_PWDN, 1);
++	err = err ? err : tfa_wait_state(addr, 0);
++	err = err ? err : tfa_set(addr, TFA_BF_OPENPROT, 1);
++	return err;
++}
++
++static void
++tfa_reset(void)
++{
++	for (unsigned i = 0; i < 3; i++) {
++		pa_gpio(tfa_rst[i], 0, 0, 16, 0);
++	}
++	pa_sleep(3);
++	for (unsigned i = 0; i < 3; i++) {
++		pa_gpio(tfa_rst[i], 0, 0, 16, 1);
++	}
++	pa_sleep(5);
++}
++
++static int
++tfa_setup_bus(void)
++{
++	unsigned level = 0;
++	if (pa_clocks(&level)) {
++		return EIO;
++	}
++	uint32_t fw = pa_rd(pa_se, SE_FW), rxp = pa_rd(pa_se, SE_HW_RX), txp = pa_rd(pa_se, SE_HW_TX);
++	pa_txw = ((txp >> 16) & 0x3fu) > 1 ? ((txp >> 16) & 0x3fu) - 1u : 1u;
++	printf("PANDORA AMP: SE fw=%#x if_disable=%#x status=%#x hw_tx=%#x hw_rx=%#x level=%u, %u TX words per refill\n", fw,
++	    pa_rd(pa_se, SE_IF_DIS), pa_rd(pa_se, SE_STATUS), txp, rxp, level, pa_txw);
++	if (((fw >> 8) & 0xff) != 3 || (pa_rd(pa_se, SE_IF_DIS) & 1u)) {
++		printf("PANDORA AMP: SE0 is not FIFO I2C\n");
++		return EIO;
++	}
++	pa_wr(pa_se, 0xe18, 0);
++	pa_wr(pa_se, 0xe1c, 0);
++	pa_wr(pa_se, 0x644, 0);
++	pa_wr(pa_se, SE_IRQ_CLR, 0xffffffffu);
++	pa_wr(pa_se, 0x648, 0xffffffffu);
++	pa_wr(pa_se, SE_DMA, 0);
++	pa_wr(pa_se, 0x28, pa_rd(pa_se, 0x28) | 0x7fu);
++	pa_wr(pa_se, 0xe30, pa_rd(pa_se, 0xe30) | 0x0fu);
++	pa_wr(pa_se, 0x24, 0x7f);
++	pa_wr(pa_se, 0x20, 1);
++	pa_wr(pa_se, SE_CLK_SEL, level);
++	pa_wr(pa_se, SE_MCLK, (7u << 4) | 1u);
++	pa_wr(pa_se, SE_SCL, (10u << 20) | (12u << 10) | 26u);
++	pa_wr(pa_se, 0x254, 0);
++	pa_wr(pa_se, 0x260, SE_PACK0);
++	pa_wr(pa_se, 0x264, SE_PACK1);
++	pa_wr(pa_se, 0x284, SE_PACK0);
++	pa_wr(pa_se, 0x288, SE_PACK1);
++	pa_wr(pa_se, SE_TX_WM, 0);
++	pa_wr(pa_se, 0x810, 0);
++	pa_wr(pa_se, 0x814, ((rxp >> 16) & 0x3fu) > 1 ? ((rxp >> 16) & 0x3fu) - 1u : 1u);
++	pa_wr(pa_se, SE_IRQ_EN, SE_EVENTS);
++	for (unsigned t = 0; t < 10000 && !pa_on(0xa8004); t++) {
++		delay(1);
++	}
++	pa_gpio(64, 1, 3, 2, -1);
++	pa_gpio(65, 1, 3, 2, -1);
++	pa_bus = 1;
++	return 0;
++}
++
++static void
++tfa_boot(void)
++{
++	if (tfa_setup_bus()) {
++		return;
++	}
++	tfa_reset();
++	pa_gpio(174, 0, 0, 8, 1);
++	unsigned ok = 0;
++	for (unsigned i = 0; i < 3; i++) {
++		uint16_t rev = 0;
++		int err = tfa_rd(tfa_addr[i], TFA_REG_REV, &rev);
++		printf("PANDORA AMP: TFA %#x REV err=%d %#x rst_gpio=%u\n", tfa_addr[i], err, rev, tfa_rst[i]);
++		if (!err && (rev & 0xffu) == 0x65u) {
++			ok++;
++			(void)tfa_cold_one(i);
++			(void)tfa_stop_one(i);
++		}
++	}
++	pa_follow = ok == 3;
++	pa_mode = 0;
++	printf("PANDORA AMP: TFA boot ok=%u follow=%d\n", ok, pa_follow);
++}
++
++uint8_t *pandora_fw_file(const char *name, uint32_t *size);
++uint8_t *
++pandora_fw_file(const char *name, uint32_t *size)
++{
++	return pa_fw_file(name, size);
++}
++
++int pandora_amp_io(int mode, unsigned wait_ms);
++int
++pandora_amp_io(int mode, unsigned wait_ms)
++{
++	(void)wait_ms;
++	if (!pa_follow || !pa_bus) {
++		return ENODEV;
++	}
++	int err = 0;
++	if (mode == 0) {
++		for (unsigned i = 0; i < 3; i++) {
++			err |= tfa_stop_one(i);
++		}
++		pa_mode = 0;
++	} else {
++		pa_gpio(174, 0, 0, 8, mode == 2 ? 0 : 1);
++		for (unsigned i = 0; i < 3; i++) {
++			if (mode == 2 && tfa_addr[i] != 0x36) {
++				err |= tfa_stop_one(i);
++				continue;
++			}
++			err |= tfa_start_one(i, mode == 2);
++		}
++		pa_mode = err ? 0 : (uint32_t)mode;
++	}
++	printf("PANDORA AMP: TFA io mode=%d now=%u err=%d\n", mode, pa_mode, err);
++	return err ? EIO : 0;
++}
++
++void pandora_amp_final(const char *why);
++void
++pandora_amp_final(const char *why)
++{
++	if (pa_follow) {
++		(void)pandora_amp_io(0, 1000);
++	}
++	printf("PANDORA AMP: %s: TFA down\n", why);
++}
++
++void pandora_amp_tdm(void);
++void
++pandora_amp_tdm(void)
++{
++	printf("PANDORA AMP: TFA tdm ready follow=%d\n", pa_follow);
++}
++
+ static void
+ pa_thread(void *arg, wait_result_t result)
+ {
+@@ -857,6 +1292,10 @@
+ 	}
+ 	if (pa_gauge_level) {
+ 		pa_gauge();
++	}
++	if (pa_tfa) {
++		tfa_boot();
++		goto out;
+ 	}
+ 	if (!pa_level) {
+ 		goto out;
+@@ -947,14 +1386,16 @@
+ pandora_amp_init(void)
+ {
+ 	thread_t thread;
+-	int on = 0, gauge = 0;
++	int on = 0, gauge = 0, spk = 0;
+ 	(void)PE_parse_boot_argn("pandora_amp", &on, sizeof(on));
+ 	(void)PE_parse_boot_argn("pandora_gauge", &gauge, sizeof(gauge));
+-	if (!on && !gauge) {
++	(void)PE_parse_boot_argn("pandora_spk", &spk, sizeof(spk));
++	if (!on && !gauge && spk < 3) {
+ 		return;
+ 	}
+ 	pa_level = on;
+ 	pa_gauge_level = gauge;
++	pa_tfa = spk >= 3;
+ 	if (kernel_thread_start(pa_thread, NULL, &thread) == KERN_SUCCESS) {
+ 		thread_deallocate(thread);
+ 	}
+diff --git a/bsd/dev/pandora_adsp.c b/bsd/dev/pandora_adsp.c
+--- a/bsd/dev/pandora_adsp.c
++++ b/bsd/dev/pandora_adsp.c
+@@ -47,6 +47,7 @@
+ #include <pexpert/device_tree.h>
+ #include <vm/vm_kern.h>
+ #include <vm/pmap.h>
++#include <kern/kalloc.h>
+ #include <arm/caches_internal.h>
+ #include "qcom/QcomSmem.h"
+ #include "qcom/QcomSmp2p.h"
+@@ -1413,7 +1414,21 @@
+  *     Android asks the PRM for it (machine_dlkm msm_common_snd_hw_params, D:\DeepSeekHarness\prmcheck:
+  *     PARAM_ID_RSC_AUDIO_HW_CLK, clock 0x200 at 48 kHz x 2 slots x 32 bits, attribute 4 from the DT's
+  *     tdm-clk-attribute, root 0), held 2 s and released.
+- * Nothing plays: the amplifiers are not configured.
++ *  3 (0262): the speaker graph Android opens for a playback (D:\DeepSeekHarness\spkstart, acdbcheck), in its
++ *     order (AGM / PAL, spkstart 1.3): the buffer stays mapped and the clock held; APM_CMD_GRAPH_OPEN with the
++ *     ACDB's subgraph and connection data and APM_CMD_SET_CFG with its calibration, both from spkgraph.bin of
++ *     the pinned pack (tools/spk_graph.py) and sent out of band in the DSP buffer as gsl does; then the
++ *     settings AGM and PAL make at run time, out of band too: the stream MFC (PAL payloadMFCConfig: 48 kHz,
++ *     32 bits, 2 channels L R), the shared-memory endpoint's media format (configure_pcm_shared_mem_ep), the
++ *     TDM endpoint's media format (configure_hw_ep_media_config: 48 kHz, 32 bits, 2 channels, fixed point)
++ *     and its interface (configure_tdm_ep: the ACDB's tag data, primary TDM of LPAIF, 2 slots of 32 bits),
++ *     the PCM decoder's and converter's output (configure_output_media_format: 32 bits, q31, deinterleaved
++ *     unpacked), the SPR's path end and session-time reset (configure_spr); GRAPH_PREPARE and GRAPH_START
++ *     with the four subgraphs. The stream side is our choice (iOS hands its own format): 48 kHz, 32 bits,
++ *     2 channels. Then pandora_amp_tdm looks at the amps on the running clock; after SPK_RUN_MS the graph is
++ *     stopped and closed, the clock released and the buffer unmapped. 0271: the stream gets a quiet 1 kHz
++ *     test tone (spk_tone_pump); before, nothing was written to it and the DSP played silence.
++ * Nothing plays: the amplifiers are not configured (level 3: not told to play).
+  */
+ #define SPK_APM_PORT          GPR_PORT_APM
+ #define SPK_PRM_PORT          2u        /* the PRM instance (Linux q6prm GPR_PRM_MODULE_IID) */
+@@ -1433,21 +1448,145 @@
+ #define SPK_TLMM_PA           0x0f100000u
+ #define SPK_TDM_GPIO0         122u
+ #define SPK_ANSWER_MS         1000u
++#define SPK_GRAPH_ANSWER_MS   3000u
+ #define SPK_HOLD_MS           2000u
+-
+-enum {SpkOff, SpkWait, SpkMap, SpkUnmap, SpkClock, SpkHold, SpkRelease, SpkDone};
++#define SPK_RUN_MS            26000u    /* 0277: 26 s, room for 15 s of play in pandora_amp_tdm */
++#define APM_CMD_GRAPH_OPEN    0x01001000u
++#define APM_CMD_GRAPH_PREPARE 0x01001001u
++#define APM_CMD_GRAPH_START   0x01001002u
++#define APM_CMD_GRAPH_STOP    0x01001003u
++#define APM_CMD_GRAPH_CLOSE   0x01001004u
++#define APM_CMD_SET_CFG       0x01001006u
++#define GPR_RSP_BASIC         0x02001005u   /* GPR_IBASIC_RSP_RESULT {opcode, status} */
++#define APM_MODULE_IID        1u
++#define APM_PARAM_SG_LIST     0x08001005u
++#define SPK_SHM_CMDS          0x40000u      /* command payloads below, the stream's buffers above */
++
++enum {SpkOff, SpkWait, SpkMap, SpkUnmap, SpkClock, SpkHold, SpkRelease, SpkDone, SpkGraph, SpkRunning, SpkUnmapEnd,
++    SpkIdle};
+ 
+ static vm_offset_t ad_shm_va;            /* the DSP buffer (smmu_survey) */
+ static uint64_t ad_shm_pa, ad_shm_size;
+ static bool ad_smmu_audio;               /* the audio streams pass the apps SMMU */
++
++/* One APM command of the graph sequence: out of band (its payload at shm offset off) or in band. */
++struct spk_cmd {
++	const char *what;
++	uint32_t opcode, off, len;
++	bool oob, must;
++	uint8_t inband[56];
++};
+ 
+ static struct {
+ 	int level;
+ 	unsigned state;
+ 	uint8_t tx[128];
+ 	uint32_t tx_len, token, handle, others;
+-	uint64_t answer_by, hold_until, t0;
++	uint64_t answer_by, hold_until, t0, run_until;
++	struct spk_cmd cmds[16];
++	unsigned ncmd, icmd, failed;
++	bool opened, closing;
++	uint32_t cursor, nsg, sg[8];
+ } spk;
++
++/*
++ * 0271: a test tone into the running speaker graph, through its shared-memory endpoint (instance 0x4001,
++ * MODULE_ID_WR_SHARED_MEM_EP; spf wr_sh_mem_ep_api.h). 0272: DATA_CMD_WR_SH_MEM_EP_DATA_BUFFER_V2, as gsl writes
++ * (gsl_datapath.c); spk14's version-1 command came back with AR_EUNSUPPORTED (3) for every buffer. Payload
++ * {data address lsw, msw (the stream index in the upper word, as for the command payloads), mem map handle, size,
++ * timestamp lsw, msw, flags 0, metadata address lsw, msw, handle, size: all 0}, one per 20 ms buffer in the stream
++ * area above SPK_SHM_CMDS; DATA_CMD_RSP_WR_SH_MEM_EP_DATA_BUFFER_DONE_V2 {data address lsw, msw, handle, status,
++ * ...} hands it back and the next 20 ms go into it. 1 kHz on both channels, interleaved q31 as the endpoint's
++ * media format says; 0277: -12 dBFS steady (0275: -20 dBFS beeps; 0271: -30 dBFS steady; the user heard neither).
++ * Four in flight. Audible only while the amplifiers
++ * play (pandora_amp_tdm: PLAY ... PAUSE).
++ */
++#define SPK_TONE_MIID         0x4001u
++#define SPK_DATA_WRITE        0x0400100Au
++#define SPK_DATA_WRITE_DONE   0x05001004u
++#define SPK_TONE_FRAMES       960u                       /* 20 ms at 48 kHz */
++#define SPK_TONE_BYTES        (SPK_TONE_FRAMES * 2u * 4u)
++#define SPK_TONE_SLOT         0x2000u
++#define SPK_TONE_SLOTS        8u
++#define SPK_TONE_INFLIGHT     4u
++static const int32_t spk_sine[96] = {         /* one period of 500 Hz at 48 kHz, -12 dBFS q31 (0279; 1 kHz before) */
++	0, 35279985, 70408896, 105236305, 139613076, 173392003, 206428438, 238580915,
++	269711752, 299687642, 328380223, 355666630, 381430018, 405560063, 427953439, 448514252,
++	467154458, 483794237, 498362335, 510796368, 521043094, 529058633, 534808661, 538268557,
++	539423504, 538268557, 534808661, 529058633, 521043094, 510796368, 498362335, 483794237,
++	467154458, 448514252, 427953439, 405560063, 381430018, 355666630, 328380223, 299687642,
++	269711752, 238580915, 206428438, 173392003, 139613076, 105236305, 70408896, 35279985,
++	0, -35279985, -70408896, -105236305, -139613076, -173392003, -206428438, -238580915,
++	-269711752, -299687642, -328380223, -355666630, -381430018, -405560063, -427953439, -448514252,
++	-467154458, -483794237, -498362335, -510796368, -521043094, -529058633, -534808661, -538268557,
++	-539423504, -538268557, -534808661, -529058633, -521043094, -510796368, -498362335, -483794237,
++	-467154458, -448514252, -427953439, -405560063, -381430018, -355666630, -328380223, -299687642,
++	-269711752, -238580915, -206428438, -173392003, -139613076, -105236305, -70408896, -35279985,
++};
++/*
++ * 0279 (spk20: the speakers play; the user could not tell whether one or both): the bottom speaker 500 Hz, the top
++ * 1 kHz, at different times, by the time since the tone started (the amps play from about 1.8 s to 19.8 s). Left
++ * (TDM slot 0) is the top amp, right (slot 1) the bottom: the amps' receive slots 0x4820 (0x42 slot 0, 0x40 slot 1).
++ * Each piece faded in and out over 20 ms.
++ */
++static const struct {
++	uint32_t from_ms, to_ms;
++	bool bottom, top;
++} spk_plan[] = {{3000, 8000, true, false}, {9000, 14000, false, true}, {15000, 18000, true, true}};
++#define SPK_TONE_FADE         SPK_TONE_FRAMES
++
++static int32_t
++spk_tone_sample(uint64_t n, bool top)
++{
++	for (unsigned i = 0; i < sizeof(spk_plan) / sizeof(spk_plan[0]); i++) {
++		const uint64_t a = (uint64_t)spk_plan[i].from_ms * 48u, b = (uint64_t)spk_plan[i].to_ms * 48u;
++		if (n < a || n >= b || !(top ? spk_plan[i].top : spk_plan[i].bottom)) {
++			continue;
++		}
++		int64_t v = spk_sine[(top ? 2u * n : n) % 96u];
++		const uint64_t edge = n - a < b - 1u - n ? n - a : b - 1u - n;
++		if (edge < SPK_TONE_FADE) {
++			v = v * (int64_t)edge / (int64_t)SPK_TONE_FADE;
++		}
++		return (int32_t)v;
++	}
++	return 0;
++}
++static struct {
++	bool on;
++	uint32_t sent, done, bad, inflight, busy;
++	uint64_t frames;
++} spk_tone;
++/*
++ * 0295: boot-arg pandora_spk_live=1: the speaker graph runs on (no SPK_RUN_MS stop, no test tone) and its buffers
++ * carry iOS's output, pandora_audio_out_fill (PandoraAudio.cpp: the "Speaker" device's ring, silence while its IO is
++ * stopped); pandora_amp.c keeps the amps playing.
++ */
++static int spk_live;
++extern uint32_t pandora_audio_out_fill(int32_t *dst, uint32_t frames);
++
++/*
++ * 0300: with pandora_spk_live the graph follows the route: pandora_adsp_route (PandoraAudio.cpp) asks for the
++ * speaker's graph (spkgraph.bin), the receiver's (rcvgraph.bin, tools/spk_graph.py ACDB OUT receiver) or none. The
++ * instances the run-time settings go to come from the file's IIDS section (tagged modules, spk_graph.py); a file
++ * without it gets the speaker graph's.
++ * 0301: aud30 closed the graph when the route went to none, as PAL closes a stream's graph at its standby, and released
++ * the TDM clock: 60 ms later the DSP crashed, "systemcache.c:1048:F03C0C44: Island SCID 12 is not configured" (with no
++ * use case left it goes to its island low-power mode, which needs a system cache (LLCC) slice that Android's kernel
++ * configures and ours does not). So a graph always runs: none keeps the one there is (silence, the amps down), and a
++ * change of route closes the graph and opens the other with the clock held. Without a graph (SpkIdle) only after a
++ * failure; the next request tries again.
++ */
++enum {SpkNone = 0, SpkSpeaker = 1, SpkReceiver = 2};
++static volatile uint32_t spk_want = SpkSpeaker;   /* the graph asked for */
++static uint32_t spk_cur = SpkSpeaker;             /* the graph running, opening or closing */
++static volatile uint32_t spk_req, spk_done;       /* route requests, the last one dealt with */
++static uint32_t spk_doing;                        /* the request the change under way is for */
++static bool spk_amp_started;
++static bool spk_swap;                             /* 0301: closing for the other graph, the clock held */
++static struct {
++	uint32_t ch, sh_ep, dec, cnv, vol, spr, mfc, tdm;
++} spk_ii;
+ 
+ static void
+ spk_put32(uint8_t *p, uint32_t v)
+@@ -1537,6 +1676,371 @@
+ 	spk_clock(SPK_TDM_HZ);
+ }
+ 
++/* ---- level 3: the speaker graph (0262) ---- */
++extern uint8_t *pandora_fw_file(const char *name, uint32_t *size);   /* pandora_amp.c: a file of the pinned pack */
++extern void pandora_amp_tdm(void);                                    /* pandora_amp.c */
++
++static void
++spk_put16(uint8_t *p, uint32_t v)
++{
++	p[0] = (uint8_t)v;
++	p[1] = (uint8_t)(v >> 8);
++}
++
++/* Into the DSP buffer's command area; the offset, ~0u when it does not fit. */
++static uint32_t
++spk_shm(const void *data, uint32_t len)
++{
++	const uint32_t off = spk.cursor;
++	if ((uint64_t)off + len > SPK_SHM_CMDS || (uint64_t)off + len > ad_shm_size) {
++		return ~0u;
++	}
++	memcpy((void *)(ad_shm_va + off), data, len);
++	spk.cursor = (off + len + 0xffu) & ~0xffu;
++	return off;
++}
++
++/* An apm_module_param_data_t {instance, parameter, size, error code 0} and its data, padded to 8; its length. */
++static uint32_t
++spk_param(uint8_t *b, uint32_t miid, uint32_t pid, const void *data, uint32_t n)
++{
++	const uint32_t len = (16u + n + 7u) & ~7u;
++	bzero(b, len);
++	spk_put32(b, miid);
++	spk_put32(b + 4, pid);
++	spk_put32(b + 8, n);
++	memcpy(b + 16, data, n);
++	return len;
++}
++
++static void
++spk_add_oob(const char *what, uint32_t opcode, const void *data, uint32_t len, bool must)
++{
++	const uint32_t off = spk_shm(data, len);
++	if (spk.ncmd >= 16 || off == ~0u) {
++		printf("PANDORA SPK: %s (%u bytes) does not fit\n", what, len);
++		spk.failed++;
++		return;
++	}
++	struct spk_cmd *c = &spk.cmds[spk.ncmd++];
++	c->what = what;
++	c->opcode = opcode;
++	c->off = off;
++	c->len = len;
++	c->oob = true;
++	c->must = must;
++}
++
++/* PREPARE, START, STOP, CLOSE: APM_PARAM_ID_SUB_GRAPH_LIST of the graph's subgraphs, in band. */
++static void
++spk_add_sgs(const char *what, uint32_t opcode, bool must)
++{
++	if (spk.ncmd >= 16) {
++		return;
++	}
++	uint8_t list[4 + 4 * 8];
++	spk_put32(list, spk.nsg);
++	for (unsigned i = 0; i < spk.nsg; i++) {
++		spk_put32(list + 4 + 4 * i, spk.sg[i]);
++	}
++	struct spk_cmd *c = &spk.cmds[spk.ncmd++];
++	c->what = what;
++	c->opcode = opcode;
++	c->oob = false;
++	c->must = must;
++	c->len = spk_param(c->inband, APM_MODULE_IID, APM_PARAM_SG_LIST, list, 4 + 4 * spk.nsg);
++}
++
++/* apm_cmd_header {payload address lsw, msw, mem map handle, payload size}: out of band the DSP buffer's address
++ * as it was mapped (the stream index in the upper word), in band the payload after it. */
++static void
++spk_cmd_send(void)
++{
++	const struct spk_cmd *c = &spk.cmds[spk.icmd];
++	uint8_t pl[16 + sizeof(c->inband)];
++	bzero(pl, sizeof(pl));
++	if (c->oob) {
++		const uint64_t a = ad_shm_pa + c->off;
++		spk_put32(pl, (uint32_t)a);
++		spk_put32(pl + 4, SPK_SID_INDEX | (uint32_t)(a >> 32));
++		spk_put32(pl + 8, spk.handle);
++	} else {
++		memcpy(pl + 16, c->inband, c->len);
++	}
++	spk_put32(pl + 12, c->len);
++	__asm__ volatile ("dsb sy" ::: "memory");
++	spk_send(SPK_APM_PORT, c->opcode, pl, c->oob ? 16u : 16u + c->len, SpkGraph);
++	clock_interval_to_deadline(SPK_GRAPH_ANSWER_MS, NSEC_PER_MSEC, &spk.answer_by);
++}
++
++/* The PCM decoder's and converter's output (payload_pcm_output_format_cfg_t in a media_format_t). */
++static uint32_t
++spk_pcm_out(uint8_t *b, uint32_t miid)
++{
++	uint8_t d[30];
++	bzero(d, sizeof(d));
++	spk_put32(d, 1);                       /* DATA_FORMAT_FIXED_POINT */
++	spk_put32(d + 4, 0x09001000u);         /* MEDIA_FMT_ID_PCM */
++	spk_put32(d + 8, 18);
++	spk_put16(d + 12, 32);                 /* bit width */
++	spk_put16(d + 14, 1);                  /* PCM_LSB_ALIGNED */
++	spk_put16(d + 16, 32);                 /* bits per sample */
++	spk_put16(d + 18, 31);                 /* q factor */
++	spk_put16(d + 20, 1);                  /* PCM_LITTLE_ENDIAN */
++	spk_put16(d + 22, 3);                  /* PCM_DEINTERLEAVED_UNPACKED: playback */
++	spk_put16(d + 26, 2);                  /* channels */
++	d[28] = 1;                             /* PCM_CHANNEL_L */
++	d[29] = 2;                             /* PCM_CHANNEL_R */
++	return spk_param(b, miid, 0x08001008u, d, sizeof(d));
++}
++
++static void spk_graph_done(bool aborted);
++
++/* spkgraph.bin: "PSPKGR01", u32 sections, {u32 type, u32 bytes, data padded to 8}: 1 open, 2 calibration,
++ * 3 TDM tag data, 4 subgraphs (tools/spk_graph.py). */
++static void
++spk_graph_begin(void)
++{
++	uint32_t size = 0;
++	const char *file = spk_cur == SpkReceiver ? "rcvgraph.bin" : "spkgraph.bin";
++	uint8_t *f = pandora_fw_file(file, &size);
++	const uint8_t *sec[6] = {NULL};
++	uint32_t len[6] = {0};
++	spk.ncmd = spk.icmd = spk.failed = 0;
++	spk.cursor = 0;
++	spk.opened = spk.closing = false;
++	if (f && size >= 12 && memcmp(f, "PSPKGR01", 8) == 0) {
++		const uint32_t n = spk_le32(f + 8);
++		uint32_t o = 12;
++		for (uint32_t i = 0; i < n && o + 8 <= size; i++) {
++			const uint32_t t = spk_le32(f + o), b = spk_le32(f + o + 4);
++			if (o + 8 + b > size) {
++				break;
++			}
++			if (t >= 1 && t <= 5) {
++				sec[t] = f + o + 8;
++				len[t] = b;
++			}
++			o += 8 + ((b + 7u) & ~7u);
++		}
++	}
++	if (!sec[1] || !sec[3] || len[4] < 8 || spk_le32(sec[4]) == 0 || spk_le32(sec[4]) > 8) {
++		printf("PANDORA SPK: %s %s: no graph\n", file, f ? "incomplete" : "not in the pack");
++		if (f) {
++			kfree_data(f, (vm_size_t)size);
++		}
++		spk.closing = true;
++		spk_graph_done(true);
++		return;
++	}
++	spk.nsg = spk_le32(sec[4]);
++	for (unsigned i = 0; i < spk.nsg; i++) {
++		spk.sg[i] = spk_le32(sec[4] + 4 + 4 * i);
++	}
++	/* 0300: IIDS {u32 TDM channels, u32 count, <tag, instance>...}; the speaker graph's instances otherwise */
++	spk_ii.ch = 2;
++	spk_ii.sh_ep = 0x4001;
++	spk_ii.dec = 0x4003;
++	spk_ii.cnv = 0x4004;
++	spk_ii.vol = 0x401f;
++	spk_ii.spr = 0x4163;
++	spk_ii.mfc = 0x40b6;
++	spk_ii.tdm = 0x4023;
++	if (sec[5] && len[5] >= 8) {
++		const uint32_t ch = spk_le32(sec[5]), n = spk_le32(sec[5] + 4);
++		spk_ii.ch = ch == 1 ? 1 : 2;
++		for (uint32_t i = 0; i < n && 16 + 8 * i <= len[5]; i++) {
++			const uint32_t t = spk_le32(sec[5] + 8 + 8 * i), iid = spk_le32(sec[5] + 12 + 8 * i);
++			switch (t) {
++			case 0xc0000001: spk_ii.sh_ep = iid; break;
++			case 0xc000000e: spk_ii.dec = iid; break;
++			case 0xc0000010: spk_ii.cnv = iid; break;
++			case 0xc000000d: spk_ii.vol = iid; break;
++			case 0xc0000013: spk_ii.spr = iid; break;
++			case 0xc0000019: spk_ii.mfc = iid; break;
++			case 0xc0000004: spk_ii.tdm = iid; break;
++			default: break;
++			}
++		}
++	}
++	spk_add_oob("graph open", APM_CMD_GRAPH_OPEN, sec[1], len[1], true);
++	if (len[2]) {
++		spk_add_oob("calibration", APM_CMD_SET_CFG, sec[2], len[2], false);
++	}
++	uint8_t b[64], d[32];
++	/* the stream MFC (pspd_mfc): param_id_mfc_output_media_fmt_t {sample rate, bit width, channels, types}; the
++	 * device's channels (0300: the receiver's one is PCM_CHANNEL_C, as PAL maps one channel) */
++	bzero(d, sizeof(d));
++	spk_put32(d, 48000);
++	spk_put16(d + 4, 32);
++	spk_put16(d + 6, spk_ii.ch);
++	if (spk_ii.ch == 1) {
++		spk_put16(d + 8, 3);
++	} else {
++		spk_put16(d + 8, 1);
++		spk_put16(d + 10, 2);
++	}
++	spk_add_oob("stream MFC", APM_CMD_SET_CFG, b, spk_param(b, spk_ii.mfc, 0x08001024u, d, 8 + 2 * spk_ii.ch), false);
++	/* the shared-memory endpoint (sh_ep): PARAM_ID_MEDIA_FORMAT, payload_media_fmt_pcm_t */
++	bzero(d, sizeof(d));
++	spk_put32(d, 1);
++	spk_put32(d + 4, 0x09001000u);
++	spk_put32(d + 8, 18);
++	spk_put32(d + 12, 48000);
++	spk_put16(d + 16, 32);                 /* bit width */
++	d[18] = 1;                             /* PCM_LSB_ALIGNED; interleaved left 0, as AGM leaves it */
++	spk_put16(d + 20, 32);                 /* bits per sample */
++	spk_put16(d + 22, 31);                 /* q factor */
++	spk_put16(d + 24, 1);                  /* PCM_LITTLE_ENDIAN */
++	spk_put16(d + 26, 2);
++	d[28] = 1;
++	d[29] = 2;
++	spk_add_oob("stream media format", APM_CMD_SET_CFG, b, spk_param(b, spk_ii.sh_ep, 0x0800100Cu, d, 30), false);
++	/* the TDM endpoint's media format: param_id_hw_ep_mf_t */
++	bzero(d, sizeof(d));
++	spk_put32(d, 48000);
++	spk_put16(d + 4, 32);
++	spk_put16(d + 6, spk_ii.ch);
++	spk_put32(d + 8, 1);
++	spk_add_oob("TDM media format", APM_CMD_SET_CFG, b, spk_param(b, spk_ii.tdm, 0x08001017u, d, 12), false);
++	/* 0304: the backend's LPAIF type and interface index in PARAM_ID_TDM_INTF_CFG, as AGM's configure_tdm_ep fills
++	 * them for TDM-LPAIF-RX-PRIMARY (LPAIF 0, primary 0): the ACDB's values are placeholders. The speaker's tag data
++	 * holds 0 and 0 already; the receiver's holds interface 1 (aud33: no sound, the samples went to the secondary
++	 * TDM, which no amp listens to). */
++	{
++		uint8_t *t = (uint8_t *)(uintptr_t)sec[3];
++		for (uint32_t o = 0; o + 16 <= len[3];) {
++			const uint32_t pid = spk_le32(t + o + 4), n = spk_le32(t + o + 8);
++			if (pid == 0x0800101Bu && n >= 8 && o + 16 + n <= len[3]) {
++				if (spk_le32(t + o + 16) != 0 || spk_le32(t + o + 20) != 0) {
++					printf("PANDORA SPK: TDM interface: LPAIF %u interface %u in the ACDB, primary TDM set\n",
++					    spk_le32(t + o + 16), spk_le32(t + o + 20));
++				}
++				spk_put32(t + o + 16, 0);
++				spk_put32(t + o + 20, 0);
++			}
++			o += 16 + ((n + 7u) & ~7u);
++		}
++	}
++	spk_add_oob("TDM interface", APM_CMD_SET_CFG, sec[3], len[3], false);
++	spk_add_oob("PCM decoder output", APM_CMD_SET_CFG, b, spk_pcm_out(b, spk_ii.dec), false);
++	spk_add_oob("PCM converter output", APM_CMD_SET_CFG, b, spk_pcm_out(b, spk_ii.cnv), false);
++	spk_put32(d, spk_ii.tdm);              /* param_id_spr_delay_path_end_t: the TDM endpoint */
++	spk_add_oob("SPR path end", APM_CMD_SET_CFG, b, spk_param(b, spk_ii.spr, 0x080010C4u, d, 4), false);
++	spk_put32(d, 1);                       /* SPR_SESSION_TIME_SKIP_RESET_GAPLESS_SWITCH */
++	spk_add_oob("SPR session time reset", APM_CMD_SET_CFG, b, spk_param(b, spk_ii.spr, 0x08001B07u, d, 4), false);
++	{
++		/* 0276: unity gain and unmute on the stream's volume control (0x401f, MODULE_ID_VOL_CTRL;
++		 * PARAM_ID_VOL_CTRL_MASTER_GAIN 0x08001035 {u16 gain Q13, u16 0}, _MUTE 0x08001036 {u32 0}) and unmute on
++		 * the device volume control (0x437e, calibrated to 0x2000), as Linux q6apm's VOL_CTRL_DEFAULT_GAIN.
++		 * spk17b: the tone went in (buffers consumed) but the amps read AUDIO_IN_MAX 0. 0x401f's calibration is
++		 * the ACDB's Volume table (spkgraph.bin): Level_15, which the graph had until aud25, mutes it and gives
++		 * its channels 0x00170894 (Q28, -45 dB) in 0x08001038, which this does not touch; Level_0 has no mute
++		 * and 0x10000000 (0 dB) there. */
++		uint8_t v[96], g[4] = {0x00, 0x20, 0, 0}, m[4] = {0, 0, 0, 0};
++		uint32_t vl = spk_param(v, spk_ii.vol, 0x08001035u, g, 4);
++		vl += spk_param(v + vl, spk_ii.vol, 0x08001036u, m, 4);
++		if (spk_cur != SpkReceiver) {
++			vl += spk_param(v + vl, 0x437e, 0x08001036u, m, 4);   /* the speaker's device volume control */
++		}
++		spk_add_oob("volume", APM_CMD_SET_CFG, v, vl, false);
++	}
++	spk_add_sgs("graph prepare", APM_CMD_GRAPH_PREPARE, true);
++	spk_add_sgs("graph start", APM_CMD_GRAPH_START, true);
++	kfree_data(f, (vm_size_t)size);
++	printf("PANDORA SPK: %s graph: %u subgraphs, open %u bytes, calibration %u, TDM %u (%u channels, endpoint %#x); "
++	    "%u commands\n", spk_cur == SpkReceiver ? "receiver" : "speaker", spk.nsg, len[1], len[2], len[3], spk_ii.ch,
++	    spk_ii.tdm, spk.ncmd);
++	spk_cmd_send();
++}
++
++/* STOP (when it started) and CLOSE. */
++static void
++spk_graph_end(bool started)
++{
++	spk.ncmd = spk.icmd = 0;
++	spk.closing = true;
++	if (started) {
++		spk_add_sgs("graph stop", APM_CMD_GRAPH_STOP, false);
++	}
++	spk_add_sgs("graph close", APM_CMD_GRAPH_CLOSE, false);
++	spk_cmd_send();
++}
++
++/* The sequence ended: started (running), or aborted (close what was opened), or closed (release the clock). */
++static void
++spk_graph_done(bool aborted)
++{
++	if (spk.closing && spk_swap && spk_live && spk.handle && spk_want != SpkNone) {
++		spk_swap = false;                     /* 0301: straight to the other graph, the clock held */
++		spk_cur = spk_want;
++		spk_graph_begin();
++	} else if (spk.closing) {
++		spk_swap = false;
++		spk_clock(0);
++	} else if (!aborted) {
++		printf("PANDORA SPK: %s graph running after %llu ms, %u commands refused\n",
++		    spk_cur == SpkReceiver ? "receiver" : "speaker", ad_ms(spk.t0), spk.failed);
++		spk.state = SpkRunning;
++		clock_interval_to_deadline(SPK_RUN_MS, NSEC_PER_MSEC, &spk.run_until);
++		if (spk_live) {
++			spk.run_until = ~0ull;
++			__atomic_store_n(&spk_done, spk_doing, __ATOMIC_RELEASE);
++			thread_wakeup((event_t)&spk_done);
++		}
++		bzero(&spk_tone, sizeof(spk_tone));
++		spk_tone.on = true;                   /* 0271: the test tone, from now until the graph stops */
++		if (!spk_amp_started) {
++			spk_amp_started = true;           /* 0300: the amps' first play, once */
++			pandora_amp_tdm();
++		}
++	} else if (spk.opened) {
++		spk_graph_end(false);
++	} else {
++		spk.closing = true;
++		spk_clock(0);
++	}
++}
++
++/* An answer (or none) to the current graph command. */
++static void
++spk_graph_answer(bool answered, uint32_t opcode, uint32_t cmd, uint32_t status)
++{
++	const struct spk_cmd *c = &spk.cmds[spk.icmd];
++	const bool ok = answered && opcode == GPR_RSP_BASIC && cmd == c->opcode && status == 0;
++	if (answered) {
++		printf("PANDORA SPK: %s: answer %#x for %#x, status %#x (%llu ms)\n", c->what, opcode, cmd, status,
++		    ad_ms(spk.t0));
++	} else {
++		printf("PANDORA SPK: %s: no answer\n", c->what);
++	}
++	if (c->opcode == APM_CMD_GRAPH_OPEN && ok) {
++		spk.opened = true;
++	}
++	if (!ok) {
++		spk.failed++;
++	}
++	if (!ok && c->must && !spk.closing) {
++		spk_graph_done(true);
++	} else if (spk.icmd + 1 >= spk.ncmd) {
++		spk_graph_done(false);
++	} else {
++		spk.icmd++;
++		spk_cmd_send();
++	}
++}
++
++/* 0300: no graph and no clock: the route's request (if any) is done. */
++static void
++spk_idle(void)
++{
++	spk.state = SpkIdle;
++	spk_cur = SpkNone;
++	__atomic_store_n(&spk_done, spk_doing, __ATOMIC_RELEASE);
++	thread_wakeup((event_t)&spk_done);
++	printf("PANDORA SPK: no graph (%llu ms)\n", ad_ms(spk.t0));
++}
++
+ static void
+ spk_receive(const uint8_t *data, uint32_t len)
+ {
+@@ -1546,6 +2050,28 @@
+ 	}
+ 	const uint32_t w0 = p.payload_bytes >= 4 ? spk_le32(p.payload) : 0;
+ 	const uint32_t w1 = p.payload_bytes >= 8 ? spk_le32(p.payload + 4) : 0;
++	if (p.opcode == GPR_RSP_BASIC && w0 == SPK_DATA_WRITE) {     /* a tone buffer refused (0272) */
++		spk_tone.bad++;
++		if (spk_tone.inflight) {
++			spk_tone.inflight--;
++		}
++		if (spk_tone.bad <= 3) {
++			printf("PANDORA SPK: tone buffer refused by port %#x: status %#x\n", p.src_port, w1);
++		}
++		return;
++	}
++	if (p.opcode == SPK_DATA_WRITE_DONE) {         /* a tone buffer back (0271): its status is the fourth word */
++		const uint32_t status = p.payload_bytes >= 16 ? spk_le32(p.payload + 12) : ~0u;
++		spk_tone.done++;
++		spk_tone.bad += status != 0;
++		if (spk_tone.inflight) {
++			spk_tone.inflight--;
++		}
++		if (status != 0 && spk_tone.bad <= 3) {
++			printf("PANDORA SPK: tone buffer %#x returned with status %#x\n", w0, status);
++		}
++		return;
++	}
+ 	if (spk.state == SpkOff || spk.state == SpkDone || p.token != 0x5300u + spk.token) {
+ 		if (spk.others++ < 8) {
+ 			printf("PANDORA SPK: GPR in: opcode %#x token %#x from port %#x, %u bytes, words %#x %#x\n", p.opcode,
+@@ -1560,6 +2086,10 @@
+ 			spk.handle = w0;
+ 			printf("PANDORA SPK: the APM mapped %#llx + %#llx (address word %#x) as handle %#x after %llu ms\n",
+ 			    ad_shm_pa, ad_shm_size, SPK_SID_INDEX, spk.handle, ad_ms(spk.t0));
++			if (spk.level >= 3) {
++				spk_level2();                  /* kept mapped for the graph */
++				break;
++			}
+ 			uint8_t pl[4];
+ 			spk_put32(pl, spk.handle);
+ 			spk_send(SPK_APM_PORT, APM_CMD_MEM_UNMAP, pl, 4, SpkUnmap);
+@@ -1575,19 +2105,91 @@
+ 	case SpkClock:
+ 		printf("PANDORA SPK: PRM clock request (%u Hz, attribute %u) answer opcode %#x: command %#x status %#x\n",
+ 		    SPK_TDM_HZ, PRM_CLK_ATTR, p.opcode, w0, w1);
+-		if (p.opcode == PRM_RSP_REQUEST && w1 == 0) {
++		if (p.opcode == PRM_RSP_REQUEST && w1 == 0 && spk.level >= 3 && spk.handle) {
++			spk_graph_begin();
++		} else if (p.opcode == PRM_RSP_REQUEST && w1 == 0) {
+ 			spk.state = SpkHold;
+ 			clock_interval_to_deadline(SPK_HOLD_MS, NSEC_PER_MSEC, &spk.hold_until);
++		} else if (spk_live && spk.handle) {
++			spk_idle();                        /* 0300: no clock, no graph; the next request tries again */
+ 		} else {
+ 			spk.state = SpkDone;
+ 		}
+ 		break;
+ 	case SpkRelease:
+ 		printf("PANDORA SPK: PRM clock release answer opcode %#x: command %#x status %#x\n", p.opcode, w0, w1);
++		if (spk_live && spk.level >= 3 && spk.handle) {
++			spk_idle();                        /* 0300: the map stays for the next graph */
++		} else if (spk.level >= 3 && spk.handle) {
++			uint8_t pl[4];
++			spk_put32(pl, spk.handle);
++			spk_send(SPK_APM_PORT, APM_CMD_MEM_UNMAP, pl, 4, SpkUnmapEnd);
++		} else {
++			spk.state = SpkDone;
++		}
++		break;
++	case SpkGraph:
++		spk_graph_answer(true, p.opcode, w0, w1);
++		break;
++	case SpkUnmapEnd:
++		printf("PANDORA SPK: unmap answer opcode %#x: command %#x status %#x; done\n", p.opcode, w0, w1);
++		spk.handle = 0;
+ 		spk.state = SpkDone;
+ 		break;
+ 	default:
+ 		break;
++	}
++}
++
++/* Tone buffers into the endpoint while the graph runs and no graph command is waiting to go out (0271). */
++static void
++spk_tone_pump(void)
++{
++	while (spk_tone.on && spk.state == SpkRunning && !spk.tx_len && spk_tone.inflight < SPK_TONE_INFLIGHT) {
++		const uint32_t off = SPK_SHM_CMDS + (spk_tone.sent % SPK_TONE_SLOTS) * SPK_TONE_SLOT;
++		if ((uint64_t)off + SPK_TONE_BYTES > ad_shm_size) {
++			spk_tone.on = false;
++			break;
++		}
++		int32_t *s = (int32_t *)(ad_shm_va + off);
++		if (spk_live) {
++			(void)pandora_audio_out_fill(s, SPK_TONE_FRAMES);
++		} else {
++			for (uint32_t f = 0; f < SPK_TONE_FRAMES; f++) {
++				const uint64_t n = spk_tone.frames + f;
++				s[2 * f] = spk_tone_sample(n, true);
++				s[2 * f + 1] = spk_tone_sample(n, false);
++			}
++		}
++		__asm__ volatile ("dsb sy" ::: "memory");
++		const uint64_t a = ad_shm_pa + off;
++		uint8_t pl[44], tx[GPR_HEADER_BYTES + 44];      /* 0273: the GPR header is 24 bytes (spk15: 64 was short) */
++		bzero(pl, sizeof(pl));
++		spk_put32(pl, (uint32_t)a);
++		spk_put32(pl + 4, SPK_SID_INDEX | (uint32_t)(a >> 32));
++		spk_put32(pl + 8, spk.handle);
++		spk_put32(pl + 12, SPK_TONE_BYTES);
++		GprPacket p;
++		bzero(&p, sizeof(p));
++		p.dst_domain = GPR_DOMAIN_ADSP;
++		p.src_domain = GPR_DOMAIN_APPS;
++		p.src_port = SPK_APM_PORT;
++		p.dst_port = spk_ii.sh_ep;
++		p.token = 0x5400u + (spk_tone.sent & 0xffu);
++		p.opcode = SPK_DATA_WRITE;
++		const uint32_t n = gpr_encode(tx, sizeof(tx), &p, pl, sizeof(pl));
++		if (!n) {
++			printf("PANDORA SPK: tone: the data command does not encode; tone off\n");
++			spk_tone.on = false;
++			break;
++		}
++		if (qcom_glink_send(&ed_adsp.gl, ad_gpr, tx, n) != QcomGlinkOk) {
++			spk_tone.busy++;
++			break;
++		}
++		spk_tone.frames += SPK_TONE_FRAMES;
++		spk_tone.sent++;
++		spk_tone.inflight++;
+ 	}
+ }
+ 
+@@ -1625,11 +2227,49 @@
+ 	if (spk.state == SpkHold && now >= spk.hold_until) {
+ 		spk_clock(0);
+ 	}
++	if (spk.state == SpkRunning && now >= spk.run_until) {
++		spk_tone.on = false;
++		printf("PANDORA SPK: %u ms up: stopping the speaker graph; tone: %u buffers sent, %u back (%u with an error), "
++		    "%u in flight, sends refused %u\n", SPK_RUN_MS, spk_tone.sent, spk_tone.done, spk_tone.bad, spk_tone.inflight,
++		    spk_tone.busy);
++		spk_graph_end(true);
++	}
++	/* 0300: the route's graph (spk_want, pandora_adsp_route): close the one that runs, open the one asked for */
++	if (spk_live && !spk.tx_len && (spk.state == SpkRunning || spk.state == SpkIdle)) {
++		const uint32_t req = __atomic_load_n(&spk_req, __ATOMIC_ACQUIRE);
++		const uint32_t want = spk_want;
++		const bool fresh = __atomic_load_n(&spk_done, __ATOMIC_ACQUIRE) != req;
++		if (spk.state == SpkRunning && want != SpkNone && want != spk_cur) {
++			spk_doing = req;
++			spk_tone.on = false;
++			spk_swap = true;
++			printf("PANDORA SPK: closing the %s graph for the %s's\n", spk_cur == SpkReceiver ? "receiver" : "speaker",
++			    want == SpkReceiver ? "receiver" : "speaker");
++			spk_graph_end(true);
++		} else if (spk.state == SpkIdle && want != SpkNone && fresh) {
++			spk_doing = req;
++			spk_cur = want;
++			spk.t0 = now;
++			spk_clock(SPK_TDM_HZ);
++		} else if (fresh) {
++			__atomic_store_n(&spk_done, req, __ATOMIC_RELEASE);      /* already as asked (none: the graph stays) */
++			thread_wakeup((event_t)&spk_done);
++		}
++	}
++	spk_tone_pump();
++	static uint64_t live_log;
++	if (spk_live && spk.state == SpkRunning && now >= live_log) {
++		clock_interval_to_deadline(10000, NSEC_PER_MSEC, &live_log);
++		printf("PANDORA SPK: live at %llu ms: %u buffers sent, %u back (%u with an error), %u in flight, sends refused "
++		    "%u\n", ad_ms(spk.t0), spk_tone.sent, spk_tone.done, spk_tone.bad, spk_tone.inflight, spk_tone.busy);
++	}
+ 	if (spk.answer_by && now >= spk.answer_by) {
+ 		spk.answer_by = 0;
+ 		spk.tx_len = 0;
+ 		printf("PANDORA SPK: no answer in state %u\n", spk.state);
+-		if (spk.state == SpkMap || spk.state == SpkUnmap) {
++		if (spk.state == SpkGraph) {
++			spk_graph_answer(false, 0, 0, 0);
++		} else if (spk.state == SpkMap || spk.state == SpkUnmap) {
+ 			spk_level2();
+ 		} else if (spk.state == SpkClock) {
+ 			spk_clock(0);                          /* in case it was taken */
+@@ -1640,6 +2280,44 @@
+ 	if (spk.tx_len && qcom_glink_send(&ed_adsp.gl, ad_gpr, spk.tx, spk.tx_len) == QcomGlinkOk) {
+ 		spk.tx_len = 0;
+ 	}
++}
++
++/*
++ * 0300: from PandoraAudio.cpp: the graph the route needs, 0 none, 1 the speaker's, 2 the receiver's; waits up to
++ * WAIT_MS for it to run (or for no graph). 0 when it is as asked, ENODEV without live graphs, ETIMEDOUT, EIO.
++ */
++int pandora_adsp_route(unsigned which, unsigned wait_ms);
++int
++pandora_adsp_route(unsigned which, unsigned wait_ms)
++{
++	if (!spk_live || spk.level < 3) {
++		return ENODEV;
++	}
++	spk_want = which <= SpkReceiver ? which : SpkNone;
++	const uint32_t req = __atomic_add_fetch(&spk_req, 1, __ATOMIC_ACQ_REL);
++	__atomic_store_n(&ad_irq_pending, 1, __ATOMIC_RELEASE);
++	thread_wakeup((event_t)&ad_irq_pending);
++	if (!wait_ms) {
++		return 0;
++	}
++	uint64_t deadline;
++	clock_interval_to_deadline(wait_ms, NSEC_PER_MSEC, &deadline);
++	for (;;) {
++		(void)assert_wait_deadline((event_t)&spk_done, THREAD_UNINT, deadline);
++		if ((int32_t)(__atomic_load_n(&spk_done, __ATOMIC_ACQUIRE) - req) >= 0) {
++			clear_wait(current_thread(), THREAD_AWAKENED);
++			break;
++		}
++		if (thread_block(THREAD_CONTINUE_NULL) == THREAD_TIMED_OUT) {
++			if ((int32_t)(__atomic_load_n(&spk_done, __ATOMIC_ACQUIRE) - req) >= 0) {
++				break;
++			}
++			printf("PANDORA SPK: route %u not ready after %u ms (state %u)\n", which, wait_ms, spk.state);
++			return ETIMEDOUT;
++		}
++	}
++	const bool ok = which == SpkNone || (spk.state == SpkRunning && spk_cur == which);
++	return ok ? 0 : EIO;
+ }
+ 
+ /* ---- the battery: the SOCCP's side of Xiaomi's battery manager over PMIC GLINK --------- */
+@@ -2313,6 +2991,9 @@
+ 		battery = 1; /* USB minbuild: SOCCP bus_volt/bus_curr stay readable */
+ 	}
+ 	(void)PE_parse_boot_argn("pandora_spk", &spk.level, sizeof(spk.level));
++	if (spk.level >= 3) {
++		spk_live = 1;                      /* 0364: live graph without a new boot-arg */
++	}
+ 	if (mode < 2) {
+ 		spk.level = 0;                     /* the speakers need the DSP */
+ 	}
+diff --git a/iokit/Kernel/arm/PandoraAudio.cpp b/iokit/Kernel/arm/PandoraAudio.cpp
+new file mode 100644
+--- /dev/null
++++ b/iokit/Kernel/arm/PandoraAudio.cpp
+@@ -0,0 +1,1075 @@
++/*
++ * The speaker as iOS's built-in audio device, step 1 (0281): our own IOAudio2Device and IOAudio2DeviceUserClient.
++ * Apple's IOAudio2Family is not prelinked here (tools/mkprelink.py keeps AMFI and its libraries only), so the class
++ * names are free; CoreAudio's HALS_IOA2Manager looks devices up with IOServiceMatching("IOAudio2Device").
++ *
++ * The contract, from the iPhone X kernelcache (20H392) and its CoreAudio (PLAN 2026-10-28, iosaudiocheck2-4):
++ *  - the description is in the device's registry properties, lower-case keys with spaces, set by Apple's hardware
++ *    subclasses (AppleARMIISAudio, AppleEmbeddedAudio) with IOAudio2Family's helpers: numbers are 32 bits, sample
++ *    rates 64 bits in 32.32 fixed point (HALS_IOA2UCDevice::GetNominalSampleRate); "transport type" 'bltn';
++ *    "output streams" an array of stream dictionaries ("stream ID", "starting channel", "terminal type",
++ *    "current format", "available formats"); CoreAudio needs "device name" and "device UID";
++ *  - user client: 13 methods (old-style table, every one a device virtual), one trap (DoIO, a no-op for built-in
++ *    devices), clientMemoryForType type >> 28: 0 = the engine status page (u64 sample time, host time, seed, read
++ *    twice by HALS_IOA2Engine2::GetZeroTimeStamp), 1 = the IO buffer of stream (type & 0x0fffffff);
++ *  - order: open, map status and IO buffers, method 0 (engine start) and 10 (StartIOWithFlags), then the IO thread
++ *    reads zero time stamps; 1 and 11 stop.
++ * Step 1 plays nothing: every call is logged, IO runs on a clock of our own (a zero time stamp each time the ring
++ * wraps) and the ring's peak is logged each second, to see that mediaserverd finds the device, opens it, maps the
++ * buffers and writes into them. Boot-arg pandora_audio=1.
++ */
++#include <pexpert/arm64/board_config.h>
++#if defined(PANDORA)
++#include <IOKit/IOService.h>
++#include <IOKit/IOUserClient.h>
++#include <IOKit/IOBufferMemoryDescriptor.h>
++#include <IOKit/IOLib.h>
++#include <IOKit/IOMessage.h>
++#include <IOKit/pwr_mgt/RootDomain.h>
++#include <libkern/c++/OSArray.h>
++#include <libkern/c++/OSCollectionIterator.h>
++#include <libkern/c++/OSSymbol.h>
++#include <libkern/c++/OSDictionary.h>
++#include <libkern/c++/OSNumber.h>
++#include <libkern/c++/OSString.h>
++#include <kern/clock.h>
++#include <kern/thread.h>
++#include <sys/proc.h>
++#include <pexpert/pexpert.h>
++
++#define PA_4CC(a, b, c, d) (((uint32_t)(a) << 24) | ((uint32_t)(b) << 16) | ((uint32_t)(c) << 8) | (uint32_t)(d))
++#define PA_RATE           48000u
++#define PA_CHANNELS       2u
++#define PA_CODEC_MICS     2u                                 /* 0303: the microphones the Codec device carries */
++#define PA_BYTES_FRAME    (PA_CHANNELS * 4u)                 /* 32-bit signed integer, interleaved */
++#define PA_RING_FRAMES    16384u
++#define PA_RING_BYTES     (PA_RING_FRAMES * PA_BYTES_FRAME)
++#define PA_STREAM_ID      1u
++#define PA_STATUS_BYTES   4096u                              /* CoreAudio wants at least 40 */
++#define PA_OUT_LATENCY    480u
++#define PA_OUT_SAFETY     960u
++
++struct PaEngineStatus {                                      /* CoreAudio's IOAudio2EngineStatus {QQQQQ} */
++	volatile uint64_t sample_time;
++	volatile uint64_t host_time;
++	volatile uint64_t seed;
++	uint64_t unused[2];
++};
++
++static void
++pa_num(OSDictionary *d, const char *key, uint64_t value, unsigned bits)
++{
++	OSNumber *n = OSNumber::withNumber(value, bits);
++	if (n != nullptr) {
++		d->setObject(key, n);
++		n->release();
++	}
++}
++
++/* A stream format as IOAudio2Family writes one: "current format" with "sample rate", an entry of "available
++ * formats" with "min sample rate" / "max sample rate". */
++static OSDictionary *
++pa_format(bool range, uint32_t channels = PA_CHANNELS)
++{
++	OSDictionary *f = OSDictionary::withCapacity(10);
++	if (f == nullptr) {
++		return nullptr;
++	}
++	if (range) {
++		pa_num(f, "min sample rate", (uint64_t)PA_RATE << 32, 64);
++		pa_num(f, "max sample rate", (uint64_t)PA_RATE << 32, 64);
++	} else {
++		pa_num(f, "sample rate", (uint64_t)PA_RATE << 32, 64);
++	}
++	pa_num(f, "format ID", PA_4CC('l', 'p', 'c', 'm'), 32);
++	pa_num(f, "format flags", 0x4u | 0x8u, 32);          /* kAudioFormatFlagIsSignedInteger | IsPacked */
++	pa_num(f, "bytes per packet", channels * 4u, 32);
++	pa_num(f, "frames per packet", 1, 32);
++	pa_num(f, "bytes per frame", channels * 4u, 32);
++	pa_num(f, "channels per frame", channels, 32);
++	pa_num(f, "bits per channel", 32, 32);
++	return f;
++}
++
++static OSDictionary *
++pa_stream(bool input, uint32_t id = PA_STREAM_ID, uint32_t terminal = 0, uint32_t channels = PA_CHANNELS,
++    uint32_t max_channels = 0)
++{
++	OSDictionary *s = OSDictionary::withCapacity(6);
++	OSDictionary *cur = pa_format(false, channels), *avail = pa_format(true, channels);
++	OSArray *list = avail == nullptr ? nullptr : OSArray::withObjects((const OSObject **)&avail, 1);
++	for (uint32_t ch = 1; list != nullptr && ch <= max_channels; ch++) {   /* 0303: the other formats offered */
++		if (ch != channels) {
++			OSDictionary *f = pa_format(true, ch);
++			if (f != nullptr) {
++				list->setObject(f);
++			}
++			OSSafeReleaseNULL(f);
++		}
++	}
++	if (s == nullptr || cur == nullptr || list == nullptr) {
++		OSSafeReleaseNULL(s);
++	} else {
++		pa_num(s, "stream ID", id, 32);
++		pa_num(s, "starting channel", 1, 32);
++		/* kAudioStreamTerminalTypeMicrophone / kAudioStreamTerminalTypeSpeaker unless given */
++		pa_num(s, "terminal type", terminal ? terminal : input ? PA_4CC('m', 'i', 'c', 'r') : PA_4CC('s', 'p', 'k', 'r'),
++		    32);
++		s->setObject("current format", cur);
++		s->setObject("available formats", list);
++	}
++	OSSafeReleaseNULL(cur);
++	OSSafeReleaseNULL(avail);
++	OSSafeReleaseNULL(list);
++	return s;
++}
++
++/*
++ * 0299: a control as IOAudio2Family describes one (keys in the iPhone X kernelcache next to "control ID": "base class",
++ * "class", "scope", "element", "read only", "value", "selectors"; CoreAudio's HALS_IOA2UCDevice reads the same).
++ * ITEMS: for a selector, its items {"value", "name"}.
++ */
++static OSDictionary *
++pa_control(uint32_t id, uint32_t base, uint32_t cls, uint32_t scope, uint32_t element, uint32_t value,
++    const uint32_t *items = nullptr, const char *const *names = nullptr, unsigned nitems = 0)
++{
++	OSDictionary *c = OSDictionary::withCapacity(8);
++	if (c == nullptr) {
++		return nullptr;
++	}
++	pa_num(c, "control ID", id, 32);
++	pa_num(c, "base class", base, 32);
++	pa_num(c, "class", cls, 32);
++	pa_num(c, "scope", scope, 32);
++	pa_num(c, "element", element, 32);
++	pa_num(c, "value", value, 32);
++	c->setObject("read only", kOSBooleanFalse);
++	if (nitems) {
++		OSArray *list = OSArray::withCapacity(nitems);
++		for (unsigned i = 0; list != nullptr && i < nitems; i++) {
++			OSDictionary *it = OSDictionary::withCapacity(2);
++			OSString *name = OSString::withCString(names[i]);
++			if (it != nullptr && name != nullptr) {
++				pa_num(it, "value", items[i], 32);
++				it->setObject("name", name);
++				list->setObject(it);
++			}
++			OSSafeReleaseNULL(it);
++			OSSafeReleaseNULL(name);
++		}
++		if (list != nullptr) {
++			c->setObject("selectors", list);
++		}
++		OSSafeReleaseNULL(list);
++	}
++	return c;
++}
++
++class IOAudio2Device : public IOService {
++	OSDeclareDefaultStructors(IOAudio2Device);
++
++public:
++	IOBufferMemoryDescriptor *status_ = nullptr;
++	IOBufferMemoryDescriptor *ring_ = nullptr;
++	IOBufferMemoryDescriptor *in_ring_ = nullptr;           /* 0299: the "Codec" device's input stream (ID 2) */
++	IOLock *lock_ = nullptr;
++	volatile bool running_ = false;
++	volatile bool thread_on_ = false;
++	uint64_t seed_ = 0;
++	uint64_t t0_ = 0;
++	volatile uint32_t traps_ = 0;
++	bool hawking_ = false;                                   /* 0292: the "Hawking" input device, else "Speaker" */
++	bool codec_ = false;                                     /* 0299: the "Codec" device (receiver, microphones) */
++	volatile bool out_active_ = false;                       /* 0300: its output stream set active (method 6) */
++	uint32_t in_channels_ = 1;                               /* 0303: the Codec's microphone stream's channels */
++	volatile bool routed_ = false;                           /* 0293: a client set a stream active */
++	uint64_t rp_ = 0, rp_seed_ = 0;                          /* 0295: where pandora_audio_out_fill reads */
++	uint32_t resyncs_ = 0;
++	uint64_t lv_seed_ = 0, lv_sq_[2] = {};                   /* 0305: the start's levels (pandora_audio_out_fill) */
++	uint32_t lv_frames_ = 0, lv_win_ = 0, lv_peak_[2] = {};
++
++	const char *tag(void) const { return codec_ ? "Codec" : hawking_ ? "Hawking" : "Speaker"; }
++	bool speaker(void) const { return !hawking_ && !codec_; }
++	bool start(IOService *provider) APPLE_KEXT_OVERRIDE;
++	void free(void) APPLE_KEXT_OVERRIDE;
++	IOReturn setProperties(OSObject *properties) APPLE_KEXT_OVERRIDE;
++	IOReturn newUserClient(task_t owningTask, void *securityID, UInt32 type, OSDictionary *properties,
++	    IOUserClient **handler) APPLE_KEXT_OVERRIDE;
++	IOReturn startIO(void);
++	void stopIO(void);
++	void clockThread(void);
++};
++
++OSDefineMetaClassAndStructors(IOAudio2Device, IOService);
++
++class IOAudio2DeviceUserClient : public IOUserClient {
++	OSDeclareDefaultStructors(IOAudio2DeviceUserClient);
++
++public:
++	IOAudio2Device *device_ = nullptr;
++	char name_[32] = {};
++	bool started_ = false;
++
++	IOReturn clientClose(void) APPLE_KEXT_OVERRIDE;
++	void free(void) APPLE_KEXT_OVERRIDE;
++	IOReturn setProperties(OSObject *properties) APPLE_KEXT_OVERRIDE;
++	IOReturn clientMemoryForType(UInt32 type, IOOptionBits *options, IOMemoryDescriptor **memory) APPLE_KEXT_OVERRIDE;
++	IOReturn registerNotificationPort(mach_port_t port, UInt32 type, io_user_reference_t refCon) APPLE_KEXT_OVERRIDE;
++	IOReturn externalMethod(uint32_t selector, IOExternalMethodArguments *args, IOExternalMethodDispatch *dispatch,
++	    OSObject *target, void *reference) APPLE_KEXT_OVERRIDE;
++	IOExternalTrap *getTargetAndTrapForIndex(IOService **targetP, UInt32 index) APPLE_KEXT_OVERRIDE;
++	IOReturn doIO(void *p1, void *p2, void *p3, void *p4, void *p5, void *p6);
++};
++
++OSDefineMetaClassAndStructors(IOAudio2DeviceUserClient, IOUserClient);
++
++/*
++ * 0290/0293: when the speaker is published. VirtualAudio picks a route in full only when ports come or go, and the
++ * speaker port is dropped from the default device's route while the ringer is off ("Culling route connection because
++ * ringer switch is off"); a later ringer change does not bring it back (the default category's routing database entry
++ * is not ringer dependent: "Ringer switch update." -> "Route did not change"). The ringer is off until SpringBoard
++ * posts its state, about 11 s after backboardd reads the switch (SweetHIDButtons::copyEvent; aud13, unified log times
++ * x52). So the speaker is published 3 s after that read and then watched: when VirtualAudio routes the default device
++ * to it, it sets our stream active (aud19: "set stream active" 1 1 at "Route change succeeded"). Without that within
++ * 5 s the speaker is plugged in again (a new instance, the old one terminated), up to 12 times. Fallbacks: first
++ * publication at 120 s uptime if nobody reads the switch; boot-arg pandora_audio_delay=SECONDS a fixed time instead,
++ * pandora_audio_now=1 at once.
++ */
++static volatile bool pa_ringer_known;
++static IOAudio2Device *pa_speaker;                           /* the instance the supervisor publishes (retained) */
++static IOAudio2Device *pa_codec;                             /* 0300: the "Codec" device */
++static IOAudio2Device *volatile pa_out;                      /* 0300: the device the DSP plays (pa_route_update) */
++
++extern "C" void pandora_audio_ringer_known(void);
++void
++pandora_audio_ringer_known(void)
++{
++	pa_ringer_known = true;
++}
++
++/* 0298: the amps' power follows the speaker's IO (bsd/dev/pandora_amp.c); a power off or restart takes them down
++ * first, through the root domain's priority power-state message (IOPMrootDomain::handlePlatformHaltRestart sends
++ * kIOMessageSystemWillPowerOff / WillRestart to these clients one after another and waits for each). */
++#define PA_AMP_WAIT_MS 300u
++extern "C" int pandora_amp_io(int mode, unsigned wait_ms);
++extern "C" void pandora_amp_final(const char *why);
++extern "C" int pandora_adsp_route(unsigned which, unsigned wait_ms);
++
++/*
++ * 0300: the route: the receiver while the "Codec" device runs with its output stream active (VirtualAudio sets the
++ * stream of the port it routes to active, method 6), else the speaker while the "Speaker" device runs, else nothing.
++ * A change goes as on Android: the amps down, the DSP's graph closed and the route's one opened (pandora_adsp.c;
++ * PRM's TDM clock with it), the amps up in the route's mode (pandora_amp.c: speaker, or the top amp alone on the
++ * earpiece). Called before a start's clock starts (STARTING runs from then on), after a stop and when a stream is set
++ * active; the caller waits for it, as a start waits for the amps since 0298.
++ */
++static IOLock *pa_route_lock;
++static int pa_route_mode;                                    /* 0 none, 1 speaker, 2 receiver */
++static const char *const pa_route_name[3] = {"none", "speaker", "receiver"};
++
++static void
++pa_route_update(IOAudio2Device *starting)
++{
++	if (pa_route_lock == nullptr) {
++		return;
++	}
++	IOLockLock(pa_route_lock);
++	IOAudio2Device *spk = pa_speaker, *codec = pa_codec;
++	const bool codec_on = codec != nullptr && (codec->running_ || codec == starting) && codec->out_active_;
++	const bool spk_on = spk != nullptr && (spk->running_ || spk == starting);
++	const int want = codec_on ? 2 : spk_on ? 1 : 0;
++	if (want != pa_route_mode) {
++		const uint64_t t0 = mach_absolute_time();
++		const int down = pa_route_mode ? pandora_amp_io(0, PA_AMP_WAIT_MS) : 0;
++		pa_out = want == 2 ? codec : want == 1 ? spk : nullptr;
++		const int graph = pandora_adsp_route((unsigned)want, 1000);
++		const int up = want ? pandora_amp_io(want, PA_AMP_WAIT_MS) : 0;
++		uint64_t ns = 0;
++		absolutetime_to_nanoseconds(mach_absolute_time() - t0, &ns);
++		IOLog("PANDORA AUDIO: route %s -> %s in %llu ms (amps down %d, graph %d, amps up %d)\n",
++		    pa_route_name[pa_route_mode], pa_route_name[want], ns / NSEC_PER_MSEC, down, graph, up);
++		pa_route_mode = want;
++	}
++	IOLockUnlock(pa_route_lock);
++}
++
++static IOReturn
++pa_power_message(void *, void *, UInt32 type, IOService *, void *, vm_size_t)
++{
++	if (type == kIOMessageSystemWillPowerOff || type == kIOMessageSystemWillRestart) {
++		pandora_amp_final(type == kIOMessageSystemWillRestart ? "restart" : "power off");
++	}
++	return kIOReturnSuccess;
++}
++
++static uint64_t
++pa_uptime_ms(void)
++{
++	uint64_t ns = 0;
++	absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
++	return ns / NSEC_PER_MSEC;
++}
++
++/* A new speaker instance, started (described) but not published. */
++static IOAudio2Device *
++pa_new_speaker(IOService *provider)
++{
++	IOAudio2Device *d = OSTypeAlloc(IOAudio2Device);
++	if (d == nullptr || !d->init()) {
++		OSSafeReleaseNULL(d);
++		return nullptr;
++	}
++	if (!d->attach(provider)) {
++		d->release();
++		return nullptr;
++	}
++	if (!d->start(provider)) {
++		d->detach(provider);
++		d->release();
++		return nullptr;
++	}
++	return d;
++}
++
++static void
++pa_supervise(void *arg, wait_result_t)
++{
++	IOService *provider = static_cast<IOService *>(arg);
++	int delay = 0, now = 0, spk = 0;
++	(void)PE_parse_boot_argn("pandora_audio_delay", &delay, sizeof(delay));
++	(void)PE_parse_boot_argn("pandora_audio_now", &now, sizeof(now));
++	(void)PE_parse_boot_argn("pandora_spk", &spk, sizeof(spk));
++	if (spk >= 3 && !now && delay <= 0) {
++		delay = 12;                                      /* 0364: TFA boot runs at 8 s */
++	}
++	const char *why;
++	if (now) {
++		why = "at once";
++	} else if (delay > 0) {
++		while (pa_uptime_ms() < (uint64_t)delay * 1000) {
++			IOSleep(200);
++		}
++		why = "fixed delay";
++	} else {
++		while (!pa_ringer_known && pa_uptime_ms() < 120000) {
++			IOSleep(100);
++		}
++		if (pa_ringer_known) {
++			IOSleep(3000);
++			why = "3 s after the ring/silent switch was read";
++		} else {
++			why = "nobody read the ring/silent switch by 120 s";
++		}
++	}
++	for (unsigned attempt = 1;; attempt++) {
++		IOAudio2Device *d = pa_speaker;
++		d->registerService();
++		IOLog("PANDORA AUDIO Speaker: registered at %llu ms (%s, attempt %u)\n", pa_uptime_ms(), why, attempt);
++		for (unsigned t = 0; t < 50 && !d->routed_; t++) {
++			IOSleep(100);
++		}
++		if (d->routed_) {
++			IOLog("PANDORA AUDIO Speaker: routed at %llu ms (attempt %u)\n", pa_uptime_ms(), attempt);
++			break;
++		}
++		if (attempt == 12) {
++			IOLog("PANDORA AUDIO Speaker: not routed after %u attempts, left as it is\n", attempt);
++			break;
++		}
++		IOAudio2Device *n = pa_new_speaker(provider);
++		if (n == nullptr) {
++			IOLog("PANDORA AUDIO Speaker: no memory to plug it in again\n");
++			break;
++		}
++		IOLog("PANDORA AUDIO Speaker: not routed within 5 s, plugging it in again\n");
++		pa_speaker = n;
++		d->terminate();
++		d->release();
++		why = "plugged in again";
++	}
++	provider->release();
++	(void)thread_terminate(current_thread());
++	thread_block(THREAD_CONTINUE_NULL);
++}
++
++bool
++IOAudio2Device::start(IOService *provider)
++{
++	int on = 0, spk = 0;
++	(void)PE_parse_boot_argn("pandora_audio", &on, sizeof(on));
++	(void)PE_parse_boot_argn("pandora_spk", &spk, sizeof(spk));
++	if (spk >= 2) {
++		on = 1;                                          /* 0364: boot-args have no room for pandora_audio */
++	}
++	if (!on || !IOService::start(provider)) {
++		return false;
++	}
++	lock_ = IOLockAlloc();
++	if (pa_route_lock == nullptr) {
++		pa_route_lock = IOLockAlloc();                       /* 0300; devices start one after another */
++	}
++	status_ = IOBufferMemoryDescriptor::withOptions(kIODirectionInOut | kIOMemoryKernelUserShared, PA_STATUS_BYTES,
++	    page_size);
++	ring_ = IOBufferMemoryDescriptor::withOptions(kIODirectionInOut | kIOMemoryKernelUserShared, PA_RING_BYTES,
++	    page_size);
++	OSDictionary *stream = pa_stream(false);
++	OSArray *outs = stream == nullptr ? nullptr : OSArray::withObjects((const OSObject **)&stream, 1);
++	OSArray *ins = OSArray::withCapacity(1), *controls = OSArray::withCapacity(1);
++	if (lock_ == nullptr || status_ == nullptr || ring_ == nullptr || outs == nullptr || ins == nullptr ||
++	    controls == nullptr) {
++		IOLog("PANDORA AUDIO: no memory for the device\n");
++		OSSafeReleaseNULL(stream);
++		OSSafeReleaseNULL(outs);
++		OSSafeReleaseNULL(ins);
++		OSSafeReleaseNULL(controls);
++		return false;
++	}
++	bzero(status_->getBytesNoCopy(), PA_STATUS_BYTES);
++	bzero(ring_->getBytesNoCopy(), PA_RING_BYTES);
++	/*
++	 * 0292: a second instance (personality PandoraAudioRole = Hawking) is the iPhone's "Hawking" device, one input
++	 * stream. aud18 (VirtualAudio at trace level, speaker published after the ringer was on): the route to the speaker
++	 * is built ("Successfully Built concrete route { pap -> pspk }"), then dropped: the default device needs 8
++	 * alternate devices, Hawking (vhaw, category chaw) among them "Mandatory", and its route [ phki / pap ] has no
++	 * connected 'phki' port ("Recursion failed after skipping optional alternate VAD"), so the null device stays.
++	 * VirtualAudio's Device_Hawking_Aspen makes 'phki' ("Hawking Input") and an input volume control from the device
++	 * with UID "Hawking" (iPhone X: AppleSecondaryAudio "Hawking", /arm-io/mca4/mca4b/audio-codec-hawking). It is not
++	 * tied to the ringer and is published at once. Its input stays silent.
++	 */
++	OSString *role = OSDynamicCast(OSString, getProperty("PandoraAudioRole"));
++	hawking_ = role != nullptr && role->isEqualTo("Hawking");
++	if (hawking_) {
++		OSArray *t = outs;
++		outs = ins;
++		ins = t;
++		OSSafeReleaseNULL(stream);
++		stream = pa_stream(true);
++		if (stream == nullptr) {
++			IOLog("PANDORA AUDIO Hawking: no memory for the input stream\n");
++			OSSafeReleaseNULL(outs);
++			OSSafeReleaseNULL(ins);
++			OSSafeReleaseNULL(controls);
++			return false;
++		}
++		ins->replaceObject(0, stream);
++		setProperty("device UID", "Hawking");
++		setProperty("device name", "Hawking");
++		setProperty("device manufacturer", "Pandora");
++		setProperty("transport type", PA_4CC('b', 'l', 't', 'n'), 32);
++		setProperty("sample rate", (unsigned long long)PA_RATE << 32, 64);
++		setProperty("io buffer frame size", PA_RING_FRAMES, 32);
++		setProperty("output latency", 0ull, 32);
++		setProperty("output safety offset", 0ull, 32);
++		setProperty("input latency", PA_OUT_LATENCY, 32);
++		setProperty("input safety offset", PA_OUT_SAFETY, 32);
++		setProperty("clock domain", PA_4CC('p', 'a', 'n', 'd'), 32);
++		setProperty("output streams", outs);
++		setProperty("input streams", ins);
++		setProperty("controls", controls);
++		OSSafeReleaseNULL(stream);
++		OSSafeReleaseNULL(outs);
++		OSSafeReleaseNULL(ins);
++		OSSafeReleaseNULL(controls);
++		registerService();
++		IOLog("PANDORA AUDIO Hawking: registered: 1 input stream, %u Hz, %u channels, s32, ring %u frames\n", PA_RATE,
++		    PA_CHANNELS, PA_RING_FRAMES);
++		return true;
++	}
++	/*
++	 * 0299: a third instance (personality PandoraAudioRole = Codec) is the iPhone's "Codec" device (iPhone X:
++	 * AppleCS42L75Audio's "Codec": receiver, headphones and microphones). VirtualAudio's Device_Codec_Aspen
++	 * (0x23f8d0) makes its ports from the device's properties: a receiver port ("Built-In Receiver") when
++	 * kAudioDevicePropertyMute exists on output element 3 (element 4 makes a speaker port, 5 hearing aid
++	 * compliance), an internal microphone port when kAudioDevicePropertyDataSources ('ssc#') on the input scope lists
++	 * one of imic, smic, fmic, lmic, tmic, umic, imi1-imi4 and the transducer database has imic or imi1. In IOAudio2
++	 * terms: a mute control on output element 3 and a data source selector on the input. Output stream 1 (the
++	 * receiver), input stream 2 (the microphones, silent until they are driven). Published at once, as Hawking.
++	 * 0303: aud31: every route with the built-in microphone failed to activate: its DSP chain "d22_bottom_mic_general"
++	 * has an AUAGCV2 that refused the 2-channel format ("DSP (agc2) format setup failed with error: (-10868) ...
++	 * [ 32/48000/2 ...]", "Routing is not supported"), so play-and-record fell back to the speaker. The device now
++	 * describes its channels as iPhone X's AppleEmbeddedAudio does (kernelcache 20H392, 0xfffffff00597c3a0):
++	 * "maxChannelCount" {"MaxOutputChannelCount", "MaxInputChannelCount": the hardware's channels},
++	 * "LowPowerEnableChannelMask" and "LowPowerActiveChannelMask" 0, and "custom property info", the table HAL reads
++	 * its custom properties through ({"property selector", "registry key"}: 'MCCs' maxChannelCount, 'LPEm', 'LPAm');
++	 * VirtualAudio's Device_Codec_Aspen reads MaxInputChannelCount from 'MCCs'. The input carries this phone's
++	 * microphones: two, as Android's handset recording (handset-dmic-endfire: AMIC1 bottom and AMIC4).
++	 * aud32: the same refusal with two channels; HAL never asked for another format (method 5), as only one was
++	 * offered. The stream now offers mono (current: one microphone, what iPhone X's general recording chain takes)
++	 * and two channels; method 5 switches between them.
++	 */
++	codec_ = role != nullptr && role->isEqualTo("Codec");
++	if (codec_) {
++		static const uint32_t mics[5] = {PA_4CC('i', 'm', 'i', '1'), PA_4CC('i', 'm', 'i', '2'),
++		    PA_4CC('i', 'm', 'i', '3'), PA_4CC('i', 'm', 'i', '4'), PA_4CC('i', 'm', 'i', 'c')};
++		static const char *const mic_names[5] = {"Bottom", "Front", "Back", "Top", "Microphone"};
++		in_ring_ = IOBufferMemoryDescriptor::withOptions(kIODirectionInOut | kIOMemoryKernelUserShared, PA_RING_BYTES,
++		    page_size);
++		OSSafeReleaseNULL(stream);
++		stream = pa_stream(false, 1, PA_4CC('r', 's', 'p', 'k'));     /* kAudioStreamTerminalTypeReceiverSpeaker */
++		OSDictionary *in = pa_stream(true, 2, 0, in_channels_, PA_CODEC_MICS);
++		OSDictionary *mute = pa_control(1, PA_4CC('t', 'o', 'g', 'l'), PA_4CC('m', 'u', 't', 'e'),
++		    PA_4CC('o', 'u', 't', 'p'), 3, 0);
++		OSDictionary *source = pa_control(2, PA_4CC('s', 'l', 'c', 't'), PA_4CC('d', 's', 'r', 'c'),
++		    PA_4CC('i', 'n', 'p', 't'), 0, mics[0], mics, mic_names, 5);
++		if (in_ring_ == nullptr || stream == nullptr || in == nullptr || mute == nullptr || source == nullptr) {
++			IOLog("PANDORA AUDIO Codec: no memory for the device\n");
++			OSSafeReleaseNULL(stream);
++			OSSafeReleaseNULL(in);
++			OSSafeReleaseNULL(mute);
++			OSSafeReleaseNULL(source);
++			OSSafeReleaseNULL(outs);
++			OSSafeReleaseNULL(ins);
++			OSSafeReleaseNULL(controls);
++			return false;
++		}
++		bzero(in_ring_->getBytesNoCopy(), PA_RING_BYTES);
++		outs->replaceObject(0, stream);
++		ins->setObject(in);
++		controls->setObject(mute);
++		controls->setObject(source);
++		setProperty("device UID", "Codec");
++		setProperty("device name", "Codec");
++		setProperty("device manufacturer", "Pandora");
++		setProperty("transport type", PA_4CC('b', 'l', 't', 'n'), 32);
++		setProperty("sample rate", (unsigned long long)PA_RATE << 32, 64);
++		setProperty("io buffer frame size", PA_RING_FRAMES, 32);
++		setProperty("output latency", PA_OUT_LATENCY, 32);
++		setProperty("output safety offset", PA_OUT_SAFETY, 32);
++		setProperty("input latency", PA_OUT_LATENCY, 32);
++		setProperty("input safety offset", PA_OUT_SAFETY, 32);
++		setProperty("clock domain", PA_4CC('p', 'a', 'n', 'd'), 32);
++		setProperty("output streams", outs);
++		setProperty("input streams", ins);
++		setProperty("controls", controls);
++		{
++			OSDictionary *maxc = OSDictionary::withCapacity(2);
++			OSArray *info = OSArray::withCapacity(3);
++			static const struct {
++				uint32_t selector;
++				const char *key;
++			} custom[3] = {{PA_4CC('M', 'C', 'C', 's'), "maxChannelCount"},
++			    {PA_4CC('L', 'P', 'E', 'm'), "LowPowerEnableChannelMask"},
++			    {PA_4CC('L', 'P', 'A', 'm'), "LowPowerActiveChannelMask"}};
++			if (maxc != nullptr && info != nullptr) {
++				pa_num(maxc, "MaxOutputChannelCount", PA_CHANNELS, 32);
++				pa_num(maxc, "MaxInputChannelCount", PA_CODEC_MICS, 32);
++				setProperty("maxChannelCount", maxc);
++				setProperty("LowPowerEnableChannelMask", 0ull, 32);
++				setProperty("LowPowerActiveChannelMask", 0ull, 32);
++				for (unsigned i = 0; i < 3; i++) {
++					OSDictionary *e = OSDictionary::withCapacity(2);
++					OSString *k = OSString::withCString(custom[i].key);
++					if (e != nullptr && k != nullptr) {
++						pa_num(e, "property selector", custom[i].selector, 32);
++						e->setObject("registry key", k);
++						info->setObject(e);
++					}
++					OSSafeReleaseNULL(e);
++					OSSafeReleaseNULL(k);
++				}
++				setProperty("custom property info", info);
++			}
++			OSSafeReleaseNULL(maxc);
++			OSSafeReleaseNULL(info);
++		}
++		OSSafeReleaseNULL(stream);
++		OSSafeReleaseNULL(in);
++		OSSafeReleaseNULL(mute);
++		OSSafeReleaseNULL(source);
++		OSSafeReleaseNULL(outs);
++		OSSafeReleaseNULL(ins);
++		OSSafeReleaseNULL(controls);
++		pa_codec = this;
++		registerService();
++		IOLog("PANDORA AUDIO Codec: registered: receiver output (mute control, element 3), microphone input "
++		    "(data source selector), %u Hz, %u channels out, %u in, s32\n", PA_RATE, PA_CHANNELS, PA_CODEC_MICS);
++		return true;
++	}
++	/* 0282: the UID VirtualAudio looks the speaker up by (aud1: HAL activated "PandoraBuiltInSpeaker" as device 33,
++	 * but VirtualAudio built no route to it). Its table of physical devices takes the iPhone's UIDs: "Codec"
++	 * (CS42L75: receiver, headphones, mics), "Speaker" (CS35L26), "Voice", "Reference", "Baseband Voice". */
++	/* 0283: boot-arg pandora_audio_tt=1 makes it a Thunderbolt device, as sheng's plug-in on iPadOS 17
++	 * (VirtualAudio there routes a Thunderbolt device as a generic driver device; built-in devices it takes only
++	 * from the product's transducer database). aud2/aud3 (built-in, UID "Speaker"): still no route.
++	 * 0291: aud12-aud14 (built-in "Speaker", VirtualAudio loaded): no category ever gets a route to the speaker port,
++	 * whatever the ringer; the iPhone X routing database wants more than this one device. The Thunderbolt device
++	 * takes its own UID so that VirtualAudio does not build the built-in speaker (Device_Speaker_Aspen) from it. */
++	int tt = 0;
++	(void)PE_parse_boot_argn("pandora_audio_tt", &tt, sizeof(tt));
++	setProperty("device UID", tt == 1 ? "PandoraSpeaker" : "Speaker");
++	setProperty("device name", "Speaker");
++	setProperty("device manufacturer", "Pandora");
++	setProperty("transport type", tt == 1 ? PA_4CC('t', 'h', 'u', 'n') : PA_4CC('b', 'l', 't', 'n'), 32);
++	setProperty("sample rate", (unsigned long long)PA_RATE << 32, 64);
++	setProperty("io buffer frame size", PA_RING_FRAMES, 32);
++	setProperty("output latency", PA_OUT_LATENCY, 32);
++	setProperty("output safety offset", PA_OUT_SAFETY, 32);
++	setProperty("input latency", 0ull, 32);
++	setProperty("input safety offset", 0ull, 32);
++	setProperty("clock domain", PA_4CC('p', 'a', 'n', 'd'), 32);
++	setProperty("output streams", outs);
++	setProperty("input streams", ins);
++	setProperty("controls", controls);
++	OSSafeReleaseNULL(stream);
++	OSSafeReleaseNULL(outs);
++	OSSafeReleaseNULL(ins);
++	OSSafeReleaseNULL(controls);
++	/* 0293: published and watched by pa_supervise; an instance made to plug the speaker in again is published there. */
++	if (pa_speaker == nullptr) {
++		retain();
++		pa_speaker = this;
++		if (registerPrioritySleepWakeInterest(pa_power_message, this, nullptr) == nullptr) {
++			IOLog("PANDORA AUDIO Speaker: no power-off message: the amps are not taken down first\n");
++		}
++		provider->retain();
++		thread_t thread;
++		if (kernel_thread_start(pa_supervise, provider, &thread) == KERN_SUCCESS) {
++			thread_deallocate(thread);
++		} else {
++			provider->release();
++			registerService();
++		}
++	}
++	IOLog("PANDORA AUDIO Speaker: made: 1 output stream, %u Hz, %u channels, s32, ring %u frames\n", PA_RATE,
++	    PA_CHANNELS, PA_RING_FRAMES);
++	return true;
++}
++
++void
++IOAudio2Device::free(void)
++{
++	OSSafeReleaseNULL(status_);
++	OSSafeReleaseNULL(ring_);
++	OSSafeReleaseNULL(in_ring_);
++	if (lock_ != nullptr) {
++		IOLockFree(lock_);
++		lock_ = nullptr;
++	}
++	IOService::free();
++}
++
++/*
++ * 0287 (aud7: VirtualAudio loaded, but "HALB_UCObject::SetProperty: got an error from the IORegistry, Error:
++ * 0xE00002C7", "Unable to take hog mode.", "Could not add PhysicalDevice ID: 33"): clients set registry properties
++ * on the device, first "exclusive access owner" (hog mode; HALS_IOA2Device::_ReadHogModeOwnerStore reads it back).
++ * Every key is kept as given and logged.
++ */
++IOReturn
++IOAudio2Device::setProperties(OSObject *properties)
++{
++	OSDictionary *d = OSDynamicCast(OSDictionary, properties);
++	OSCollectionIterator *it = d == nullptr ? nullptr : OSCollectionIterator::withCollection(d);
++	if (it == nullptr) {
++		IOLog("PANDORA AUDIO: setProperties without a dictionary\n");
++		return kIOReturnBadArgument;
++	}
++	char name[32];
++	proc_selfname(name, sizeof(name));
++	while (const OSSymbol *k = OSDynamicCast(OSSymbol, it->getNextObject())) {
++		OSObject *v = d->getObject(k);
++		OSNumber *n = OSDynamicCast(OSNumber, v);
++		OSString *s = OSDynamicCast(OSString, v);
++		IOLog("PANDORA AUDIO %s: %s sets \"%s\" = %s%llu%s\n", tag(), name, k->getCStringNoCopy(),
++		    n != nullptr ? "" : s != nullptr ? s->getCStringNoCopy() : v->getMetaClass()->getClassName(),
++		    n != nullptr ? n->unsigned64BitValue() : 0ull, n != nullptr ? "" : " (not a number)");
++		setProperty(k, v);
++	}
++	it->release();
++	return kIOReturnSuccess;
++}
++
++IOReturn
++IOAudio2Device::newUserClient(task_t owningTask, void *securityID, UInt32 type, __unused OSDictionary *properties,
++    IOUserClient **handler)
++{
++	IOAudio2DeviceUserClient *uc = OSTypeAlloc(IOAudio2DeviceUserClient);
++	if (uc == nullptr || !uc->initWithTask(owningTask, securityID, type)) {
++		OSSafeReleaseNULL(uc);
++		return kIOReturnNoMemory;
++	}
++	retain();                                                /* 0293: a speaker plugged in again is terminated */
++	uc->device_ = this;
++	proc_selfname(uc->name_, sizeof(uc->name_));
++	if (!uc->attach(this) || !uc->start(this)) {
++		uc->detach(this);
++		uc->release();
++		return kIOReturnError;
++	}
++	IOLog("PANDORA AUDIO %s: opened by %s (type %u)\n", tag(), uc->name_, (unsigned)type);
++	*handler = uc;
++	return kIOReturnSuccess;
++}
++
++/* Sample time of ring wrap N: N * ring; its host time: t0 + N * ring / rate seconds (exact, no drift). */
++static uint64_t
++pa_wrap_host(uint64_t t0, uint64_t n)
++{
++	uint64_t abs = 0;
++	nanoseconds_to_absolutetime(n * PA_RING_FRAMES * 62500ull / 3ull, &abs);   /* 1e9 / 48000 = 62500 / 3 */
++	return t0 + abs;
++}
++
++static void
++pa_publish(IOAudio2Device *d, uint64_t n)
++{
++	PaEngineStatus *st = (PaEngineStatus *)d->status_->getBytesNoCopy();
++	st->sample_time = n * PA_RING_FRAMES;
++	st->host_time = pa_wrap_host(d->t0_, n);
++	st->seed = d->seed_;
++	__asm__ volatile ("dmb ish" ::: "memory");
++}
++
++void
++IOAudio2Device::clockThread(void)
++{
++	uint64_t n = 0, last_log = mach_absolute_time(), one_s = 0;
++	nanoseconds_to_absolutetime(NSEC_PER_SEC, &one_s);
++	while (running_) {
++		IOSleep(5);
++		const uint64_t now = mach_absolute_time();
++		while (running_ && pa_wrap_host(t0_, n + 1) <= now) {
++			pa_publish(this, ++n);
++		}
++		if (now - last_log >= one_s) {
++			last_log = now;
++			const int32_t *s = (const int32_t *)ring_->getBytesNoCopy();
++			uint32_t peak = 0, nonzero = 0;
++			for (uint32_t i = 0; i < PA_RING_FRAMES * PA_CHANNELS; i++) {
++				const uint32_t a = s[i] < 0 ? (uint32_t)-(int64_t)s[i] : (uint32_t)s[i];
++				peak = a > peak ? a : peak;
++				nonzero += s[i] != 0;
++			}
++			IOLog("PANDORA AUDIO %s: running: wrap %llu, ring peak %#x, %u of %u samples nonzero, traps %u, DSP reads at "
++			    "%llu (%u restarts)\n", tag(), n, peak, nonzero, PA_RING_FRAMES * PA_CHANNELS, traps_, rp_, resyncs_);
++		}
++	}
++	thread_on_ = false;
++}
++
++static void
++pa_clock_thread(void *arg, wait_result_t)
++{
++	static_cast<IOAudio2Device *>(arg)->clockThread();
++	(void)thread_terminate(current_thread());
++	thread_block(THREAD_CONTINUE_NULL);
++}
++
++IOReturn
++IOAudio2Device::startIO(void)
++{
++	/* 0298: the amps up before the clock starts (Android powers them up before its first buffer, iOS before the
++	 * engine runs): the start waits for them, up to PA_AMP_WAIT_MS, and goes on either way. 0300: the route's graph
++	 * and amps (pa_route_update). */
++	if (!hawking_ && !running_) {
++		pa_route_update(this);
++	}
++	for (unsigned t = 0; t < 50 && !running_ && thread_on_; t++) {
++		IOSleep(10);                                     /* the last run's clock thread is still leaving */
++	}
++	IOLockLock(lock_);
++	if (running_ || thread_on_) {
++		IOLockUnlock(lock_);
++		return running_ ? kIOReturnSuccess : kIOReturnBusy;
++	}
++	seed_++;
++	bzero(ring_->getBytesNoCopy(), PA_RING_BYTES);           /* 0295: no tail of the last run reaches the DSP */
++	if (in_ring_ != nullptr) {
++		bzero(in_ring_->getBytesNoCopy(), PA_RING_BYTES);    /* 0299: the microphones are silent for now */
++	}
++	t0_ = mach_absolute_time();
++	pa_publish(this, 0);
++	running_ = true;
++	thread_on_ = true;
++	thread_t thread;
++	if (kernel_thread_start(pa_clock_thread, this, &thread) == KERN_SUCCESS) {
++		thread_deallocate(thread);
++	} else {
++		running_ = false;
++		thread_on_ = false;
++	}
++	IOLockUnlock(lock_);
++	IOLog("PANDORA AUDIO %s: IO started (seed %llu)\n", tag(), seed_);
++	return running_ ? kIOReturnSuccess : kIOReturnNoResources;
++}
++
++void
++IOAudio2Device::stopIO(void)
++{
++	IOLockLock(lock_);
++	const bool was = running_;
++	running_ = false;
++	IOLockUnlock(lock_);
++	if (was) {
++		IOLog("PANDORA AUDIO %s: IO stopped\n", tag());
++		if (!hawking_) {
++			pa_route_update(nullptr);          /* 0298/0300: the amps down and the graph closed, as Android's standby */
++		}
++	}
++}
++
++/*
++ * 0295: the speaker's samples for the audio DSP (pandora_adsp.c, pandora_spk_live=1): FRAMES interleaved s32 stereo
++ * frames, slot 0 the top amp, slot 1 the bottom, as the ring holds them. Silence when IO is not running. The DSP takes
++ * a 20 ms buffer each time one comes back and keeps four queued; reads follow on from the last one and stay behind
++ * the sample time of now (our clock, the one the zero time stamps come from), where HAL has written already: it
++ * writes the safety offset (960 frames) ahead of now. A run starts PA_OUT_LAG + 4 buffers back so that after the
++ * first four the reads are PA_OUT_LAG behind; a read ahead of now or more than PA_OUT_SLACK behind starts over there.
++ * Returns the frames taken from the ring.
++ */
++#define PA_OUT_LAG        960u
++#define PA_OUT_SLACK      (PA_RING_FRAMES / 2u)
++
++extern "C" uint32_t pandora_audio_out_fill(int32_t *dst, uint32_t frames);
++uint32_t
++pandora_audio_out_fill(int32_t *dst, uint32_t frames)
++{
++	IOAudio2Device *d = pa_out;                               /* 0300: the route's device */
++	if (d == nullptr || !d->running_ || d->ring_ == nullptr || frames > PA_RING_FRAMES) {
++		bzero(dst, (size_t)frames * PA_BYTES_FRAME);
++		return 0;
++	}
++	uint64_t ns = 0;
++	absolutetime_to_nanoseconds(mach_absolute_time() - d->t0_, &ns);
++	const uint64_t now = ns * 3u / 62500u;                    /* frames at 48 kHz */
++	const uint64_t start_back = PA_OUT_LAG + 4u * frames;
++	if (d->rp_seed_ != d->seed_ || d->rp_ + frames > now || d->rp_ + PA_OUT_SLACK < now) {
++		if (d->rp_seed_ == d->seed_) {
++			d->resyncs_++;
++		}
++		d->rp_seed_ = d->seed_;
++		d->rp_ = now > start_back ? now - start_back : 0;
++	}
++	const int32_t *ring = (const int32_t *)d->ring_->getBytesNoCopy();
++	const uint32_t at = (uint32_t)(d->rp_ % PA_RING_FRAMES);
++	const uint32_t first = frames < PA_RING_FRAMES - at ? frames : PA_RING_FRAMES - at;
++	memcpy(dst, ring + (size_t)at * PA_CHANNELS, (size_t)first * PA_BYTES_FRAME);
++	if (first < frames) {
++		memcpy(dst + (size_t)first * PA_CHANNELS, ring, (size_t)(frames - first) * PA_BYTES_FRAME);
++	}
++	d->rp_ += frames;
++	/*
++	 * 0305: the user hears the speaker's sound start low and reach its level after a few seconds (aud31, aud33), and
++	 * iOS's samples in the ring rise by about 9 dB over 4 s where the file's peaks rise by 1.4 dB. Per channel, every
++	 * 100 ms for 6 s after each start: the peak and the RMS (16-bit scale) of what the DSP gets, to compare with the
++	 * file's envelope and between the channels (AURotationShading in iPhone X's speaker chain sets their balance).
++	 */
++	if (d->lv_seed_ != d->seed_) {
++		d->lv_seed_ = d->seed_;
++		d->lv_frames_ = d->lv_win_ = 0;
++		d->lv_peak_[0] = d->lv_peak_[1] = 0;
++		d->lv_sq_[0] = d->lv_sq_[1] = 0;
++	}
++	for (uint32_t f = 0; d->lv_win_ < 60 && f < frames; f++) {
++		for (unsigned c = 0; c < 2; c++) {
++			const int32_t v = dst[2 * f + c];
++			const uint32_t a = v < 0 ? (uint32_t)(-(int64_t)v) : (uint32_t)v;
++			const uint64_t h = a >> 16;
++			d->lv_peak_[c] = a > d->lv_peak_[c] ? a : d->lv_peak_[c];
++			d->lv_sq_[c] += h * h;
++		}
++		if (++d->lv_frames_ == PA_RATE / 10u) {
++			uint32_t rms[2];
++			for (unsigned c = 0; c < 2; c++) {
++				const uint64_t m = d->lv_sq_[c] / (PA_RATE / 10u);
++				uint32_t r = 0;
++				while ((uint64_t)(r + 1) * (r + 1) <= m) {
++					r++;
++				}
++				rms[c] = r;
++			}
++			d->lv_win_++;
++			IOLog("PANDORA AUDIO %s: out +%u ms: L peak %#x rms %u, R peak %#x rms %u\n", d->tag(), d->lv_win_ * 100u,
++			    d->lv_peak_[0], rms[0], d->lv_peak_[1], rms[1]);
++			d->lv_frames_ = 0;
++			d->lv_peak_[0] = d->lv_peak_[1] = 0;
++			d->lv_sq_[0] = d->lv_sq_[1] = 0;
++		}
++	}
++	/*
++	 * 0306: the speaker's channels as iPhone X's: channel 0 for the bottom (main) speaker, channel 1 for the top one
++	 * (on iPhone X the receiver doubles as it), which iOS's speaker chain shades by orientation (AURotationShading).
++	 * aud35: iOS's channel 0 carried the full signal from the start, channel 1 started 8-12 dB lower and rose by about
++	 * 7 dB over 5 s; with channel 0 on TDM slot 0 (the top amp, Android's left) the bottom speaker played the shaded
++	 * channel, heard as a slow start. The DSP's slot 0 drives the top amp, slot 1 the bottom: the two swap here.
++	 */
++	if (d->speaker()) {
++		for (uint32_t f = 0; f < frames; f++) {
++			const int32_t t = dst[2 * f];
++			dst[2 * f] = dst[2 * f + 1];
++			dst[2 * f + 1] = t;
++		}
++	}
++	return frames;
++}
++
++IOReturn
++IOAudio2DeviceUserClient::clientClose(void)
++{
++	if (started_ && device_ != nullptr) {
++		device_->stopIO();
++		started_ = false;
++	}
++	IOLog("PANDORA AUDIO %s: closed by %s\n", device_ != nullptr ? device_->tag() : "?", name_);
++	terminate();
++	return kIOReturnSuccess;
++}
++
++void
++IOAudio2DeviceUserClient::free(void)
++{
++	OSSafeReleaseNULL(device_);
++	IOUserClient::free();
++}
++
++IOReturn
++IOAudio2DeviceUserClient::setProperties(OSObject *properties)
++{
++	return device_ != nullptr ? device_->setProperties(properties) : kIOReturnNotReady;
++}
++
++IOReturn
++IOAudio2DeviceUserClient::registerNotificationPort(mach_port_t port, UInt32 type, io_user_reference_t refCon)
++{
++	IOLog("PANDORA AUDIO %s: %s: notification port %s, type %u, ref %#llx\n",
++	    device_ != nullptr ? device_->tag() : "?", name_, port ? "set" : "cleared", (unsigned)type,
++	    (unsigned long long)refCon);
++	return kIOReturnSuccess;
++}
++
++IOReturn
++IOAudio2DeviceUserClient::clientMemoryForType(UInt32 type, IOOptionBits *options, IOMemoryDescriptor **memory)
++{
++	IOMemoryDescriptor *md = nullptr;
++	if (device_ != nullptr && (type >> 28) == 0) {
++		md = device_->status_;
++	} else if (device_ != nullptr && (type >> 28) == 1 && (type & 0x0fffffffu) == PA_STREAM_ID) {
++		md = device_->ring_;
++	} else if (device_ != nullptr && (type >> 28) == 1 && (type & 0x0fffffffu) == 2 && device_->in_ring_ != nullptr) {
++		md = device_->in_ring_;
++	}
++	IOLog("PANDORA AUDIO %s: %s maps type %#x (options %#x): %s\n", device_ != nullptr ? device_->tag() : "?",
++	    name_, (unsigned)type, options != nullptr ? (unsigned)*options : 0u, md == nullptr ? "refused" :
++	    (type >> 28) == 0 ? "engine status" : "IO buffer");
++	if (md == nullptr) {
++		return kIOReturnBadArgument;
++	}
++	md->retain();
++	*memory = md;
++	return kIOReturnSuccess;
++}
++
++IOExternalTrap *
++IOAudio2DeviceUserClient::getTargetAndTrapForIndex(IOService **targetP, UInt32 index)
++{
++	static IOExternalTrap trap = {nullptr, static_cast<IOTrap>(&IOAudio2DeviceUserClient::doIO)};
++	if (index != 0) {
++		return nullptr;
++	}
++	*targetP = this;
++	return &trap;
++}
++
++IOReturn
++IOAudio2DeviceUserClient::doIO(void *, void *, void *, void *, void *, void *)
++{
++	if (device_ != nullptr) {
++		device_->traps_++;
++	}
++	return kIOReturnSuccess;
++}
++
++static const char *const pa_method_names[13] = {"engine start", "engine stop", "set control value",
++	                                         "config change", "property action", "set stream format",
++	                                         "set stream active", "move data exchange block",
++	                                         "set multi control value", "move block control data",
++	                                         "start IO with flags", "stop IO with flags", "client description"};
++
++IOReturn
++IOAudio2DeviceUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments *a,
++    __unused IOExternalMethodDispatch *dispatch, __unused OSObject *target, __unused void *reference)
++{
++	if (device_ == nullptr || selector >= 13) {
++		IOLog("PANDORA AUDIO %s: %s: method %u refused\n", device_ != nullptr ? device_->tag() : "?", name_,
++		    selector);
++		return kIOReturnUnsupported;
++	}
++	uint64_t s[4] = {};
++	for (uint32_t i = 0; i < a->scalarInputCount && i < 4; i++) {
++		s[i] = a->scalarInput[i];
++	}
++	IOLog("PANDORA AUDIO %s: %s: method %u (%s): %u scalars %#llx %#llx %#llx, struct in %u, out %u scalars %u "
++	    "struct\n", device_->tag(), name_, selector, pa_method_names[selector], a->scalarInputCount, s[0], s[1], s[2],
++	    a->structureInputSize, a->scalarOutputCount, a->structureOutputSize);
++	IOReturn ret = kIOReturnSuccess;
++	switch (selector) {
++	case 2:                                                  /* set control value: echo the value */
++		if (a->scalarOutputCount >= 1) {
++			a->scalarOutput[0] = s[1];
++		}
++		break;
++	case 5:                                                  /* stream id + AudioStreamBasicDescription */
++		if (a->structureInputSize >= 40 && a->structureInput != nullptr) {
++			const uint8_t *b = (const uint8_t *)a->structureInput;
++			uint64_t rate_bits;                      /* a double; no floating point in the kernel */
++			uint32_t f[8];
++			memcpy(&rate_bits, b, 8);
++			memcpy(f, b + 8, 32);
++			IOLog("PANDORA AUDIO %s: %s: format of stream %llu: rate bits %#llx (48000.0 = 0x40e7700000000000) "
++			    "id %#x flags %#x %u B/packet %u frames/packet %u B/frame %u ch %u bits\n", device_->tag(), name_, s[0],
++			    rate_bits, f[0], f[1], f[2], f[3], f[4], f[5], f[6]);
++			/* 0303: the Codec's microphone stream takes 1 or 2 channels; its "current format" follows */
++			if (device_->codec_ && s[0] == 2 && f[5] >= 1 && f[5] <= PA_CODEC_MICS && f[5] != device_->in_channels_) {
++				OSDictionary *in = pa_stream(true, 2, 0, f[5], PA_CODEC_MICS);
++				OSArray *ins = in == nullptr ? nullptr : OSArray::withObjects((const OSObject **)&in, 1);
++				if (ins != nullptr) {
++					device_->setProperty("input streams", ins);
++					device_->in_channels_ = f[5];
++					IOLog("PANDORA AUDIO Codec: microphone stream now %u channels\n", f[5]);
++				} else {
++					ret = kIOReturnNoMemory;
++				}
++				OSSafeReleaseNULL(in);
++				OSSafeReleaseNULL(ins);
++			}
++		}
++		break;
++	case 6:                                                  /* stream ID, active */
++		if (s[1] != 0) {
++			device_->routed_ = true;
++		}
++		if (s[0] == PA_STREAM_ID && !device_->hawking_) {
++			const bool was = device_->out_active_;
++			device_->out_active_ = s[1] != 0;
++			if (was != device_->out_active_ && device_->running_) {
++				pa_route_update(nullptr);                    /* 0300: VirtualAudio moved the output while running */
++			}
++		}
++		break;
++	case 8:
++		ret = kIOReturnUnsupported;
++		break;
++	case 0:
++	/* 0294: aud20: the default device routed to us, the plug-in sound 1106 starts IO with method 0 (engine start)
++	 * and no method 10; HAL waits for the first zero time stamp, gives up after 5 s ("the IO thread failed to start,
++	 * Error: 'nope'") and sends method 1. The clock starts with either. */
++	case 10:
++		ret = device_->startIO();
++		started_ = ret == kIOReturnSuccess;
++		if (a->scalarOutputCount >= 1) {
++			a->scalarOutput[0] = 0;
++		}
++		break;
++	case 1:
++	case 11:
++		device_->stopIO();
++		started_ = false;
++		if (a->scalarOutputCount >= 1) {
++			a->scalarOutput[0] = 0;
++		}
++		break;
++	default:
++		break;
++	}
++	return ret;
++}
++#endif /* PANDORA */
+diff --git a/iokit/conf/files.arm64 b/iokit/conf/files.arm64
+--- a/iokit/conf/files.arm64
++++ b/iokit/conf/files.arm64
+@@ -20,6 +20,7 @@ iokit/Kernel/arm/SweetBattery.cpp                                optional iokitcpp
+ iokit/Kernel/arm/PandoraPMGRNub.cpp                              optional iokitcpp
+ iokit/Kernel/arm/PandoraAdrenoGpu.cpp                            optional iokitcpp
+ iokit/Kernel/arm/PandoraIpcc.cpp                                 optional iokitcpp
++iokit/Kernel/arm/PandoraAudio.cpp                                optional iokitcpp
+ iokit/Kernel/arm/SweetGIC.cpp                                    optional iokitcpp
+ iokit/Kernel/arm/hid/SweetHID.cpp                                optional iokitcpp
+diff --git a/iokit/KernelConfigTables.cpp b/iokit/KernelConfigTables.cpp
+--- a/iokit/KernelConfigTables.cpp
++++ b/iokit/KernelConfigTables.cpp
+@@ -73,6 +73,11 @@ const char * gIOKernelConfigTables =
+     "     'IOClass'         = PandoraIpcc;"
+     "     'IOProviderClass' = IOResources;"
+     "     'IOMatchCategory' = PandoraIpcc;"
+     "   },"
+     "   {"
++    "     'IOClass'         = IOAudio2Device;"
++    "     'IOProviderClass' = IOResources;"
++    "     'IOMatchCategory' = IOAudio2Device;"
++    "   },"
++    "   {"
+     "     'IOClass'         = AGXAccelerator;"
+     "     'IOProviderClass' = IOResources;"
+     "     'IOMatchCategory' = AGXAccelerator;"
