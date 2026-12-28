@@ -2350,7 +2350,8 @@ new file mode 100644
 diff --git a/iokit/conf/files.arm64 b/iokit/conf/files.arm64
 --- a/iokit/conf/files.arm64
 +++ b/iokit/conf/files.arm64
-@@ -20,6 +20,7 @@ iokit/Kernel/arm/SweetBattery.cpp                                optional iokitcpp
+@@ -19,6 +19,7 @@ iokit/Kernel/arm/FuxiAdrenoUserClient.cpp                         optional iokit
+ iokit/Kernel/arm/SweetBattery.cpp                                optional iokitcpp
  iokit/Kernel/arm/PandoraPMGRNub.cpp                              optional iokitcpp
  iokit/Kernel/arm/PandoraAdrenoGpu.cpp                            optional iokitcpp
  iokit/Kernel/arm/PandoraIpcc.cpp                                 optional iokitcpp
@@ -2360,7 +2361,7 @@ diff --git a/iokit/conf/files.arm64 b/iokit/conf/files.arm64
 diff --git a/iokit/KernelConfigTables.cpp b/iokit/KernelConfigTables.cpp
 --- a/iokit/KernelConfigTables.cpp
 +++ b/iokit/KernelConfigTables.cpp
-@@ -73,6 +73,11 @@ const char * gIOKernelConfigTables =
+@@ -73,8 +73,13 @@ const char * gIOKernelConfigTables =
      "     'IOClass'         = PandoraIpcc;"
      "     'IOProviderClass' = IOResources;"
      "     'IOMatchCategory' = PandoraIpcc;"
