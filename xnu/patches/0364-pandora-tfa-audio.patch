@@ -443,7 +443,14 @@ diff --git a/bsd/dev/pandora_amp.c b/bsd/dev/pandora_amp.c
  static void
  pa_thread(void *arg, wait_result_t result)
  {
-@@ -857,6 +1292,10 @@
+@@ -851,12 +1286,16 @@
+ 	pa_sleep(8000);
+ 	pa_gcc = ml_io_map_unmappable(PA_GCC_PA, 0x1f0000, VM_WIMG_IO);
+ 	pa_se = ml_io_map_unmappable(PA_SE_PA, 0x4000, VM_WIMG_IO);
+-	pa_tlmm = ml_io_map_unmappable(PA_TLMM_PA, 0xa0000, VM_WIMG_IO);
++	pa_tlmm = ml_io_map_unmappable(PA_TLMM_PA, 0x102000, VM_WIMG_IO);
+ 	if (!pa_gcc || !pa_se || !pa_tlmm) {
+ 		goto out;
  	}
  	if (pa_gauge_level) {
  		pa_gauge();
