@@ -820,7 +820,7 @@
  }
  
  static void
-@@ -51,21 +834,44473 @@
+@@ -51,21 +834,44475 @@
  		cv_sleep(100);
  	}
  	if (rootvnode == NULLVP) {
@@ -34584,8 +34584,10 @@
 +		return 1;
 +	}
 +	probe = sy_rd(sy_ce_wreg, sy_ce_win_off);
-+	printf("PANDORA WLAN: CE: window +0x278 reads %#x, +0x10c reads %#x\n",
-+	    probe, sy_rd(sy_ce_wreg, 0x10cu));
++	/* Do not touch BAR0+0x310c: one read of it on this phone's Android
++	 * starts the L2VIC 0x105 storm and the same NOC crash. */
++	printf("PANDORA WLAN: CE: window +0x278 reads %#x, +0x10c skipped\n",
++	    probe);
 +	if (probe == 0xffffffffu) {
 +		printf("PANDORA WLAN: CE: peach window 0x3278 does not decode\n");
 +		sy_log_sync();
