@@ -1,0 +1,49 @@
+diff --git a/bsd/dev/pandora_amp.c b/bsd/dev/pandora_amp.c
+--- a/bsd/dev/pandora_amp.c
++++ b/bsd/dev/pandora_amp.c
+@@ -941,6 +941,13 @@
+ static volatile uint32_t pa_want, pa_mode, pa_req, pa_seen;
+ static int pa_follow;
+ 
++/* TFA9865 revision register is family 0x98, silicon revision 0x66. Live chips read 0x9866. */
++static int
++tfa_is_9865(uint16_t rev)
++{
++	return rev == 0x9866u;
++}
++
+ static int
+ tfa_rd(uint8_t addr, uint8_t reg, uint16_t *val)
+ {
+@@ -1055,7 +1062,7 @@
+ 		printf("PANDORA AMP: TFA %#x REV read err=%d\n", addr, err);
+ 		return err;
+ 	}
+-	uint16_t base = (rev & 0xffu) == 0x65u ? (uint16_t)((r6 & 0xff00u) + 0x0a65u)
++	uint16_t base = tfa_is_9865(rev) ? (uint16_t)((r6 & 0xff00u) + 0x0a65u)
+ 	    : (uint16_t)((((r6 & 0xf000u) | ((r6 >> 2) & 0x0300u) | (rev & 0xffu)) + 0x0a00u) & 0xffffu);
+ 	err = tfa_get(addr, TFA_BF_AUDFS, &audfs);
+ 	err = err ? err : tfa_get(addr, TFA_BF_CSKIP, &cskip);
+@@ -1070,7 +1077,7 @@
+ 	err = err ? err : tfa_set(addr, TFA_BF_OPENPROT, 0);
+ 	err = err ? err : tfa_wait_state(addr, 1);
+ 	err = err ? err : tfa_unlock(addr);
+-	if (!err && (rev & 0xffu) == 0x65u) {
++	if (!err && tfa_is_9865(rev)) {
+ 		if (base == 0x0a65u || base == 0x2a65u) {
+ 			err = tfa_table_rv(addr, tfa65_0a, sizeof(tfa65_0a) / sizeof(tfa65_0a[0]));
+ 		} else if (base == 0x0c65u) {
+@@ -1214,10 +1221,12 @@
+ 		uint16_t rev = 0;
+ 		int err = tfa_rd(tfa_addr[i], TFA_REG_REV, &rev);
+ 		printf("PANDORA AMP: TFA %#x REV err=%d %#x rst_gpio=%u\n", tfa_addr[i], err, rev, tfa_rst[i]);
+-		if (!err && (rev & 0xffu) == 0x65u) {
++		if (!err && tfa_is_9865(rev)) {
+ 			ok++;
+ 			(void)tfa_cold_one(i);
+ 			(void)tfa_stop_one(i);
++		} else if (!err) {
++			printf("PANDORA AMP: TFA %#x not 9865 rev=%#x\n", tfa_addr[i], rev);
+ 		}
+ 	}
+ 	pa_follow = ok == 3;
