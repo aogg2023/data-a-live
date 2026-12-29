@@ -820,7 +820,7 @@
  }
  
  static void
-@@ -51,21 +834,44068 @@
+@@ -51,21 +834,44201 @@
  		cv_sleep(100);
  	}
  	if (rootvnode == NULLVP) {
@@ -10510,6 +10510,8 @@
 + * hole. If an allocation stops early, sy_ddr_size shrinks to that page so
 + * the advertisement and the page tables name the same span. */
 +static vm_offset_t sy_hole_l2;
++static vm_offset_t sy_pre_va;
++static uint32_t sy_pre_len;
 +
 +static vm_offset_t
 +sy_hole_l2_for(uint64_t iova)
@@ -10647,6 +10649,10 @@
 +				iova += n;
 +				goto done;
 +			}
++		}
++		if (iova == 0x1a400000ull) {
++			sy_pre_va = chunk;
++			sy_pre_len = (uint32_t)want;
 +		}
 +		iova += want;
 +		got += want;
@@ -11700,7 +11706,6 @@
 +static int sy_wlfw_aux_send(void);
 +static void sy_aux_probe(const char *);
 +static void sy_aux_place_sha(const char *);
-+static void sy_auxss_probe(const char *);
 +static void sy_wlfw_qdss_send(void);
 +static void sy_wlfw_pump(void);
 +/* sy_wlfw_rx() calls this before its definition; C99 rejects implicit
@@ -33394,31 +33399,6 @@
 +	sy_log_sync();
 +}
 +
-+static vm_offset_t sy_auxss_page;
-+
-+static void
-+sy_auxss_probe(const char *tag)
-+{
-+	uint32_t w0, w20, w24, w100;
-+
-+	printf("PANDORA WLAN: %s auxss begin\n", tag);
-+	sy_log_sync();
-+	if (!sy_auxss_page)
-+		sy_auxss_page = ml_io_map(SY_BAR0_PA + 0x40000UL, 0x1000);
-+	if (!sy_auxss_page) {
-+		printf("PANDORA WLAN: %s auxss map fail\n", tag);
-+		sy_log_sync();
-+		return;
-+	}
-+	w0 = sy_rd(sy_auxss_page, 0x00);
-+	w20 = sy_rd(sy_auxss_page, 0x20);
-+	w24 = sy_rd(sy_auxss_page, 0x24);
-+	w100 = sy_rd(sy_auxss_page, 0x100);
-+	printf("PANDORA WLAN: %s auxss 0x40000 %#x 0x40020 %#x 0x40024 %#x 0x40100 %#x\n",
-+	    tag, w0, w20, w24, w100);
-+	sy_log_sync();
-+}
-+
 +static void
 +sy_cal_window_sha(const char *tag)
 +{
@@ -33653,17 +33633,14 @@
 +	printf("PANDORA WLAN: WLFW mem: host leaves the firmware bytes\n");
 +	if (sy_wlfw_alive())
 +		sy_wlfw_m3_send();
-+	if (sy_wlfw_alive()) {
++	if (sy_wlfw_alive())
 +		sy_aux_probe("PROBE_E");
-+		sy_auxss_probe("PROBE_H");
-+	}
 +	if (sy_wlfw_alive() && sy_wlfw_aux_send() == 0) {
 +		sy_wlfw_qdss_send();
 +	}
 +	if (sy_wlfw_alive()) {
 +		sy_aux_probe("PROBE_A");
 +		sy_aux_place_sha("PROBE_D");
-+		sy_auxss_probe("PROBE_F");
 +	}
 +	sy_log_sync();
 +	sy_wlfw_busy = 0;
@@ -36719,6 +36696,162 @@
 +	}
 +}
 +
++/* Host data path rings that this phone's driver enables between HTC READY
++ * and WMI_INIT.  Order, sizes, interrupt words and the idle link count are
++ * the values recorded by c-android-dpw.txt and c-android-srng.txt.
++ * The ring memory is the first mapped chunk after the CE windows. */
++#define SY_PRE_IOVA	0x1a400000u
++#define SY_PRE_LINK	0x38c000u
++#define SY_PRE_SIZE	0x78c000u
++#define SY_PRE_IDLE_N	32768u
++
++struct sy_pre_ring {
++	uint32_t id, dev, r2, n, dw, dst, intr, msi, off;
++};
++
++static const struct sy_pre_ring sy_pre_rings[] = {
++	{ 120u, 0x00a34d3cu, 0x00a370b8u, 32768u, 2u, 0u, 0x0u, 0u, 0x0u },
++	{ 121u, 0x00a3437cu, 0x00a37010u, 1024u, 8u, 0u, 0x0u, 0u, 0x40000u },
++	{ 0u, 0x00a388c0u, 0x00a3b088u, 256u, 8u, 1u, 0x10008u, 1u, 0x48000u },
++	{ 16u, 0x00a38320u, 0x00a3b028u, 128u, 8u, 0u, 0x0u, 0u, 0x4a000u },
++	{ 131u, 0x00a34f70u, 0x00a370e0u, 1024u, 8u, 1u, 0x10008u, 1u, 0x4b000u },
++	{ 20u, 0x00a382a8u, 0x00a3b020u, 128u, 10u, 0u, 0x0u, 0u, 0x53000u },
++	{ 21u, 0x00a38aa0u, 0x00a3b0a8u, 256u, 28u, 1u, 0x1001cu, 1u, 0x55000u },
++	{ 24u, 0x00a44918u, 0x00a46000u, 5120u, 8u, 0u, 0x0u, 0u, 0x5c000u },
++	{ 128u, 0x00a34e08u, 0x00a370c8u, 8192u, 8u, 1u, 0x200000u, 1u, 0x84000u },
++	{ 25u, 0x00a44990u, 0x00a46008u, 5120u, 8u, 0u, 0x0u, 0u, 0xc4000u },
++	{ 132u, 0x00a34fe8u, 0x00a370e8u, 8192u, 8u, 1u, 0x200000u, 1u, 0xec000u },
++	{ 26u, 0x00a44a08u, 0x00a46010u, 5120u, 8u, 0u, 0x0u, 0u, 0x12c000u },
++	{ 130u, 0x00a34ef8u, 0x00a370d8u, 8192u, 8u, 1u, 0x200000u, 1u, 0x154000u },
++	{ 27u, 0x00a44a80u, 0x00a46018u, 5120u, 8u, 0u, 0x0u, 0u, 0x194000u },
++	{ 133u, 0x00a35060u, 0x00a370f0u, 8192u, 8u, 1u, 0x200000u, 1u, 0x1bc000u },
++	{ 28u, 0x00a44af8u, 0x00a46020u, 1024u, 8u, 0u, 0x0u, 0u, 0x1fc000u },
++	{ 134u, 0x00a350d8u, 0x00a370f8u, 1024u, 8u, 1u, 0x200000u, 0u, 0x204000u },
++	{ 1u, 0x00a38500u, 0x00a3b048u, 6144u, 8u, 1u, 0x400000u, 1u, 0x20c000u },
++	{ 2u, 0x00a38578u, 0x00a3b050u, 6144u, 8u, 1u, 0x400000u, 1u, 0x23c000u },
++	{ 3u, 0x00a385f0u, 0x00a3b058u, 6144u, 8u, 1u, 0x400000u, 1u, 0x26c000u },
++	{ 4u, 0x00a38668u, 0x00a3b060u, 6144u, 8u, 1u, 0x400000u, 0u, 0x29c000u },
++	{ 5u, 0x00a386e0u, 0x00a3b068u, 6144u, 8u, 1u, 0x400000u, 1u, 0x2cc000u },
++	{ 6u, 0x00a38758u, 0x00a3b070u, 6144u, 8u, 1u, 0x400000u, 1u, 0x2fc000u },
++	{ 7u, 0x00a387d0u, 0x00a3b078u, 6144u, 8u, 1u, 0x400000u, 1u, 0x32c000u },
++	{ 8u, 0x00a38848u, 0x00a3b080u, 6144u, 8u, 1u, 0x8u, 1u, 0x35c000u },
++};
++
++static void
++sy_pre_flush(uint32_t off, uint32_t len)
++{
++	uint32_t at;
++
++	for (at = off & ~0xfffu; at < off + len; at += 0x1000u)
++		flush_dcache64(sy_pa(sy_pre_va + at), 0x1000u, TRUE);
++	__asm__ volatile("dsb sy" ::: "memory");
++}
++
++static void
++sy_pre_ring_hw(const struct sy_pre_ring *r)
++{
++	uint32_t dev = r->dev;
++	uint32_t rdp = (uint32_t)(SY_CE_IOVA + SY_CE_OFF_RDP + 4u * r->id);
++	uint32_t misc = sy_ce_rd(dev + 0x10u);
++
++	*(volatile uint32_t *)(sy_ce_wc + SY_CE_OFF_RDP + 4u * r->id) = 0;
++	sy_ce_wr(dev + 0x10u, misc & ~0x40u);
++	if (r->msi) {
++		sy_ce_wr(dev + 0x48u, (uint32_t)(SY_IOVA_BASE + 0x7FE000u));
++		sy_ce_wr(dev + 0x4cu, 0x100u);
++		sy_ce_wr(dev + 0x50u, 0);
++	}
++	sy_ce_wr(dev + 0x00u, SY_PRE_IOVA + r->off);
++	sy_ce_wr(dev + 0x04u, (r->n * r->dw) << 8);
++	if (r->dst) {
++		sy_ce_wr(dev + 0x08u, r->dw | (r->id << 8));
++		sy_ce_wr(dev + 0x24u, r->intr);
++		sy_ce_wr(dev + 0x14u, rdp);
++		sy_ce_wr(dev + 0x18u, 0);
++		misc = 0x40u;
++	} else {
++		sy_ce_wr(dev + 0x08u, r->dw);
++		sy_ce_wr(dev + 0x30u, r->intr);
++		sy_ce_wr(dev + 0x34u, 0);
++		if (r->id == 120u) {
++			misc = 0x43u;
++		} else {
++			sy_ce_wr(dev + 0x1cu, rdp);
++			sy_ce_wr(dev + 0x20u, 0);
++			misc = 0x42u;
++		}
++	}
++	sy_ce_wr(r->r2, 0);
++	sy_ce_wr(r->r2 + 4u, 0);
++	sy_ce_wr(dev + 0x10u, misc);
++}
++
++static void
++sy_pre_dp(void)
++{
++	static const uint32_t dscp[6] = {
++		0x09000000u, 0x34d02082u, 0x71c71c4du,
++		0x6d924924u, 0x6db7baebu, 0xffffffdbu
++	};
++	unsigned i, k, bad = 0;
++	uint32_t v, *e;
++	const struct sy_pre_ring *r;
++
++	if (!sy_pre_va || sy_pre_len < SY_PRE_SIZE || !sy_ce_wc) {
++		printf("PANDORA WLAN: D1: host rings skipped, memory %#x\n", sy_pre_len);
++		sy_log_sync();
++		return;
++	}
++	v = sy_ce_rd(0x00a34d4cu);
++	if (v == 0xffffffffu) {
++		printf("PANDORA WLAN: D1: host rings skipped, idle misc %#x\n", v);
++		sy_log_sync();
++		return;
++	}
++	memset((void *)sy_pre_va, 0, SY_PRE_SIZE);
++	sy_pre_flush(0, SY_PRE_SIZE);
++
++	/* TCL bank 6.  Cookie conversion stays off: no conversion table here. */
++	sy_ce_wr(0x00a440a4u, 0xc04u);
++	sy_ce_wr(0x00a38070u, sy_ce_rd(0x00a38070u) & ~0x180000u);
++	sy_ce_wr(0x00a34094u, sy_ce_rd(0x00a34094u) & ~0x1ffu);
++
++	for (i = 0; i < sizeof(sy_pre_rings) / sizeof(sy_pre_rings[0]); i++) {
++		r = &sy_pre_rings[i];
++		e = (uint32_t *)(sy_pre_va + r->off);
++		if (r->id == 20u) {
++			for (k = 0; k < r->n; k++)
++				e[k * r->dw + 1u] = k + 1u;
++			sy_pre_flush(r->off, r->n * r->dw * 4u);
++		}
++		sy_pre_ring_hw(r);
++		if (r->id == 120u) {
++			for (k = 0; k < SY_PRE_IDLE_N - 1u; k++) {
++				e[2u * k] = SY_PRE_IOVA + SY_PRE_LINK + k * 128u;
++				e[2u * k + 1u] = (1u << 8) | (k << 12);
++			}
++			sy_pre_flush(r->off, SY_PRE_IDLE_N * 8u);
++			sy_ce_wr(SY_CE_SHADOW_SLOT(17u), (SY_PRE_IDLE_N - 1u) * 2u);
++		}
++		if (sy_ce_rd(r->dev) != SY_PRE_IOVA + r->off ||
++		    !(sy_ce_rd(r->dev + 0x10u) & 0x40u))
++			bad++;
++	}
++	sy_ce_wr(0x00a38004u, 0x66543211u);
++	sy_ce_wr(SY_CE_SHADOW_SLOT(25u), 0);
++	for (i = 0; i < 2u; i++) {
++		sy_ce_wr(0x00a44020u, sy_ce_rd(0x00a44020u) | 0x800000u);
++		for (k = 0; k < 6u; k++)
++			sy_ce_wr(0x00a44240u + i * 0x18u + k * 4u, dscp[k]);
++		sy_ce_wr(0x00a44020u, sy_ce_rd(0x00a44020u) & ~0x800000u);
++	}
++	sy_ce_wr(0x00a446c0u, 0x00fac688u);
++	printf("PANDORA WLAN: D1: host rings %u bad %u idle hp %#x misc %#x\n",
++	    (unsigned)(sizeof(sy_pre_rings) / sizeof(sy_pre_rings[0])), bad,
++	    sy_ce_rd(0x00a370b8u), sy_ce_rd(0x00a34d4cu));
++	sy_log_sync();
++}
++
 +/* Stage 21 entry.  Everything is bounded and every failure only prints; the driver
 + * never panics, the same convention as stages 1-20. */
 +static void
@@ -36981,6 +37114,7 @@
 +	 * regs after that wait has returned, not before the rings. */
 +	printf("PANDORA WLAN: CNSS and direct link share IOMMU group\n");
 +	sy_host_time_sync();
++	sy_pre_dp();
 +	/* HTC READY has already completed the control response.
 +	 * ath12k_htc_wait_target returns at that point. Android boot is
 +	 * 15.246503 to 15.367229, 0.120726 s (android_wifi_boot_dmesg.txt
@@ -37050,7 +37184,6 @@
 +	sy_cal_window_sha("preinit");
 +	sy_aux_probe("PROBE_B");
 +	sy_aux_place_sha("PROBE_C");
-+	sy_auxss_probe("PROBE_G");
 +	sy_snoc_sample("before-wmi-init");
 +	sy_link_retrain_gen1("mission");
 +	at = sy_wmi_init_frame(wmi);
@@ -42948,7 +43081,7 @@
 +	uint32_t mask;
 +	uint32_t hw_mode;
 +	int d2conn = 1;
-+	int legacy = 0;
++	int legacy = 1;
 +
 +	if (sy_d2_ran)
 +		return;
