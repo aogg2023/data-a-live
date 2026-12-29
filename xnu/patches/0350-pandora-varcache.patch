@@ -820,7 +820,7 @@
  }
  
  static void
-@@ -51,21 +834,44309 @@
+@@ -51,21 +834,44311 @@
  		cv_sleep(100);
  	}
  	if (rootvnode == NULLVP) {
@@ -8241,9 +8241,11 @@
 +					sy_wr(conf, SY_EP_CONF + cap + 4, (uint32_t)sink);
 +					sy_wr(conf, SY_EP_CONF + cap + 8, 0);
 +				}
-+				ctrl = (w & 0xffffu) | ((((w >> 16) & ~0x70u) | 0x20u | 1u) << 16);
++				/* Multiple Message Enable = Multiple Message Capable: 32 vectors,
++				 * as this phone's Android (ctrl 0x035b). wake_msi is vector 13. */
++				ctrl = (w & 0xffffu) | ((((w >> 16) & ~0x70u) | ((((w >> 17) & 7u) << 4)) | 1u) << 16);
 +				sy_wr(conf, SY_EP_CONF + cap, ctrl);
-+				printf("PANDORA WLAN: endpoint MSI cap %#x: addr %#llx/%u data 0 ctrl %#x -> %#x\n",
++				printf("PANDORA WLAN: endpoint MSI cap %#x: addr %#llx/%u data 0 msi32 ctrl %#x -> %#x\n",
 +				    cap, (unsigned long long)sink, is64 ? 64 : 32,
 +				    w, sy_rd(conf, SY_EP_CONF + cap));
 +			}
@@ -10650,6 +10652,8 @@
 +		sy_log_sync();
 +		return;
 +	}
++	/* Take the 56 KiB IPA tail before the hole fill wires 2.3 GiB. */
++	sy_mem_fill_ipa_tail();
 +	printf("PANDORA WLAN: MEM: hole fill 0x1a400000..0xaf000000\n");
 +	sy_log_sync();
 +	while (iova < hole_end) {
@@ -10710,8 +10714,6 @@
 +	}
 +	if (iova < 0xb0000000ull)
 +		sy_ddr_size = iova - (uint64_t)SY_MEM_IOVA;
-+	else
-+		sy_mem_fill_ipa_tail();
 +	if (sy_hole_l2)
 +		flush_dcache64(sy_pa(sy_hole_l2), (unsigned)PAGE_SIZE, TRUE);
 +	flush_dcache64(sy_pa(sy_l2), (unsigned)PAGE_SIZE, TRUE);
