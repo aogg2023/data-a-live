@@ -820,7 +820,7 @@
  }
  
  static void
-@@ -51,21 +834,44038 @@
+@@ -51,21 +834,44068 @@
  		cv_sleep(100);
  	}
  	if (rootvnode == NULLVP) {
@@ -11700,6 +11700,7 @@
 +static int sy_wlfw_aux_send(void);
 +static void sy_aux_probe(const char *);
 +static void sy_aux_place_sha(const char *);
++static void sy_auxss_probe(const char *);
 +static void sy_wlfw_qdss_send(void);
 +static void sy_wlfw_pump(void);
 +/* sy_wlfw_rx() calls this before its definition; C99 rejects implicit
@@ -33393,6 +33394,31 @@
 +	sy_log_sync();
 +}
 +
++static vm_offset_t sy_auxss_page;
++
++static void
++sy_auxss_probe(const char *tag)
++{
++	uint32_t w0, w20, w24, w100;
++
++	printf("PANDORA WLAN: %s auxss begin\n", tag);
++	sy_log_sync();
++	if (!sy_auxss_page)
++		sy_auxss_page = ml_io_map(SY_BAR0_PA + 0x40000UL, 0x1000);
++	if (!sy_auxss_page) {
++		printf("PANDORA WLAN: %s auxss map fail\n", tag);
++		sy_log_sync();
++		return;
++	}
++	w0 = sy_rd(sy_auxss_page, 0x00);
++	w20 = sy_rd(sy_auxss_page, 0x20);
++	w24 = sy_rd(sy_auxss_page, 0x24);
++	w100 = sy_rd(sy_auxss_page, 0x100);
++	printf("PANDORA WLAN: %s auxss 0x40000 %#x 0x40020 %#x 0x40024 %#x 0x40100 %#x\n",
++	    tag, w0, w20, w24, w100);
++	sy_log_sync();
++}
++
 +static void
 +sy_cal_window_sha(const char *tag)
 +{
@@ -33627,14 +33653,17 @@
 +	printf("PANDORA WLAN: WLFW mem: host leaves the firmware bytes\n");
 +	if (sy_wlfw_alive())
 +		sy_wlfw_m3_send();
-+	if (sy_wlfw_alive())
++	if (sy_wlfw_alive()) {
 +		sy_aux_probe("PROBE_E");
++		sy_auxss_probe("PROBE_H");
++	}
 +	if (sy_wlfw_alive() && sy_wlfw_aux_send() == 0) {
 +		sy_wlfw_qdss_send();
 +	}
 +	if (sy_wlfw_alive()) {
 +		sy_aux_probe("PROBE_A");
 +		sy_aux_place_sha("PROBE_D");
++		sy_auxss_probe("PROBE_F");
 +	}
 +	sy_log_sync();
 +	sy_wlfw_busy = 0;
@@ -37021,6 +37050,7 @@
 +	sy_cal_window_sha("preinit");
 +	sy_aux_probe("PROBE_B");
 +	sy_aux_place_sha("PROBE_C");
++	sy_auxss_probe("PROBE_G");
 +	sy_snoc_sample("before-wmi-init");
 +	sy_link_retrain_gen1("mission");
 +	at = sy_wmi_init_frame(wmi);
