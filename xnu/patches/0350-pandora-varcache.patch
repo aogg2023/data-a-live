@@ -820,7 +820,7 @@
  }
  
  static void
-@@ -51,21 +834,44201 @@
+@@ -51,21 +834,44309 @@
  		cv_sleep(100);
  	}
  	if (rootvnode == NULLVP) {
@@ -8336,6 +8336,36 @@
 +{
 +	sy_q6_peek_ce();
 +}
++/* Firmware register snapshot written into type 1 at crash time.
++ * Group table at Q6 VA 0x154944c: PCIE_REG starts at IOVA 0x19370000 and
++ * AUX_DBG ends at IOVA 0x195583c0. ioslog blocks 3584..4095 are unused. */
++#define SY_SNAP_IOVA	0x19370000u
++#define SY_SNAP_SIZE	0x00200000u
++#define SY_SNAP_FBLK	3584u
++
++static void
++sy_snap_store(void)
++{
++	vm_offset_t va;
++	const uint32_t *p;
++	uint32_t i, nz = 0;
++	int rc;
++
++	if (!sy_mem_va)
++		return;
++	va = sy_mem_va + (vm_offset_t)(SY_SNAP_IOVA - SY_MEM_IOVA);
++	for (i = 0; i < SY_SNAP_SIZE; i += 0x1000u)
++		flush_dcache64(sy_pa(va + i), 0x1000u, TRUE);
++	__asm__ volatile("dsb sy" ::: "memory");
++	p = (const uint32_t *)va;
++	for (i = 0; i < SY_SNAP_SIZE / 4u; i++)
++		if (p[i])
++			nz++;
++	rc = pandora_log_store(SY_SNAP_FBLK, (const void *)va, SY_SNAP_SIZE);
++	printf("PANDORA WLAN: PROBE_A: snap %#x len %#x block %u nz %u rc %d\n",
++	    SY_SNAP_IOVA, SY_SNAP_SIZE, SY_SNAP_FBLK, nz, rc);
++}
++
 +static void
 +sy_rddm_collect(void)
 +{
@@ -8384,6 +8414,7 @@
 +	rc = pandora_log_store(SY_RDDM_FBLK, (const void *)sy_rddm_va, SY_RDDM_SIZE);
 +	printf("PANDORA WLAN: RDDM stored: block %u len %#x rc %d\n",
 +	    SY_RDDM_FBLK, SY_RDDM_SIZE, rc);
++	sy_snap_store();
 +	sy_log_sync();
 +}
 +
@@ -33634,13 +33665,13 @@
 +	if (sy_wlfw_alive())
 +		sy_wlfw_m3_send();
 +	if (sy_wlfw_alive())
-+		sy_aux_probe("PROBE_E");
++		sy_aux_probe("aux-before");
 +	if (sy_wlfw_alive() && sy_wlfw_aux_send() == 0) {
 +		sy_wlfw_qdss_send();
 +	}
 +	if (sy_wlfw_alive()) {
-+		sy_aux_probe("PROBE_A");
-+		sy_aux_place_sha("PROBE_D");
++		sy_aux_probe("aux-after");
++		sy_aux_place_sha("aux-place");
 +	}
 +	sy_log_sync();
 +	sy_wlfw_busy = 0;
@@ -36852,6 +36883,79 @@
 +	sy_log_sync();
 +}
 +
++static uint32_t
++sy_ext_cap(vm_offset_t base, uint32_t id)
++{
++	uint32_t at = 0x100u, v, n;
++
++	for (n = 0; n < 48u && at >= 0x100u && at < 0xfe0u; n++) {
++		v = sy_rd(base, at);
++		if (v == 0 || v == 0xffffffffu)
++			break;
++		if ((v & 0xffffu) == id)
++			return at;
++		at = (v >> 20) & 0xffcu;
++	}
++	return 0;
++}
++
++/* Endpoint MSI capability at 0x50: 32-bit address, mask at +0xc, pending +0x10. */
++static void
++sy_probe_msi(const char *tag)
++{
++	uint32_t sink = 0;
++
++	if (!conf)
++		return;
++	if (sy_sbl_va && sy_buf_size == SY_FW_BUF) {
++		vm_offset_t va = sy_sbl_va + 0x7fe000u;
++
++		flush_dcache64(sy_pa(va), 0x1000u, TRUE);
++		__asm__ volatile("dsb sy" ::: "memory");
++		sink = *(volatile uint32_t *)va;
++	}
++	printf("PANDORA WLAN: PROBE_B: msi %s ctrl %#x addr %#x data %#x mask %#x pend %#x sink %#x\n",
++	    tag, sy_rd(conf, 0x50u), sy_rd(conf, 0x54u), sy_rd(conf, 0x58u),
++	    sy_rd(conf, 0x5cu), sy_rd(conf, 0x60u), sink);
++	sy_log_sync();
++}
++
++static void
++sy_probe_pcie(const char *tag)
++{
++	unsigned k;
++
++	if (!conf || !dbi)
++		return;
++	for (k = 0; k < 2u; k++) {
++		vm_offset_t b = k ? conf : dbi;
++		uint32_t l1 = sy_ext_cap(b, 0x1eu);
++		uint32_t aer = sy_ext_cap(b, 0x1u);
++		uint32_t ltr = sy_ext_cap(b, 0x18u);
++
++		printf("PANDORA WLAN: PROBE_C: %s %s cmd %#x dev %#x lnk %#x dev2 %#x lnk2 %#x\n",
++		    tag, k ? "ep" : "rc", sy_rd(b, 0x4u), sy_rd(b, 0x78u), sy_rd(b, 0x80u),
++		    sy_rd(b, 0x98u), sy_rd(b, 0xa0u));
++		printf("PANDORA WLAN: PROBE_C: %s %s l1ss %#x %#x %#x %#x aer %#x %#x ltr %#x\n",
++		    tag, k ? "ep" : "rc", l1, l1 ? sy_rd(b, l1 + 4u) : 0u,
++		    l1 ? sy_rd(b, l1 + 8u) : 0u, l1 ? sy_rd(b, l1 + 0xcu) : 0u,
++		    aer ? sy_rd(b, aer + 4u) : 0u, aer ? sy_rd(b, aer + 0x10u) : 0u,
++		    ltr ? sy_rd(b, ltr + 4u) : 0u);
++	}
++	sy_log_sync();
++}
++
++static void
++sy_probe_smmu(const char *tag)
++{
++	if (!sy_cb_va || !sy_smmu_va)
++		return;
++	printf("PANDORA WLAN: PROBE_D: smmu %s fsr %#x far %#x:%#x fsynr %#x gfsr %#x\n",
++	    tag, sy_rd(sy_cb_va, 0x58u), sy_rd(sy_cb_va, 0x64u), sy_rd(sy_cb_va, 0x60u),
++	    sy_rd(sy_cb_va, 0x68u), sy_rd(sy_smmu_va, 0x48u));
++	sy_log_sync();
++}
++
 +/* Stage 21 entry.  Everything is bounded and every failure only prints; the driver
 + * never panics, the same convention as stages 1-20. */
 +static void
@@ -37182,10 +37286,13 @@
 +
 +	/* 8. WMI_INIT on the WMI_CONTROL endpoint (wmi.c:3470-3492) */
 +	sy_cal_window_sha("preinit");
-+	sy_aux_probe("PROBE_B");
-+	sy_aux_place_sha("PROBE_C");
++	sy_aux_probe("aux-preinit");
++	sy_aux_place_sha("aux-place-preinit");
 +	sy_snoc_sample("before-wmi-init");
 +	sy_link_retrain_gen1("mission");
++	sy_probe_msi("pre");
++	sy_probe_pcie("pre");
++	sy_probe_smmu("pre");
 +	at = sy_wmi_init_frame(wmi);
 +	printf("PANDORA WLAN: D1: WMI_INIT %u B (chain mask %#x)\n", at,
 +	    (sy_wmi_rf_chains >= 1u && sy_wmi_rf_chains <= 4u) ?
@@ -37225,6 +37332,7 @@
 +	} else {
 +		printf("PANDORA WLAN: D1: WMI READY did not arrive (5 s)\n");
 +		sy_wmi_ready_hwdiag();
++		sy_probe_smmu("post");
 +	}
 +	if (sy_wmi_ready) {
 +	/* android_wifi_boot_dmesg.txt line 93. No IPA uc instance here, so
