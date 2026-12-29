@@ -1,0 +1,427 @@
+diff --git a/bsd/dev/pandora_adsp.c b/bsd/dev/pandora_adsp.c
+index 1397f94..5dce1bd 100644
+--- a/bsd/dev/pandora_adsp.c
++++ b/bsd/dev/pandora_adsp.c
+@@ -240,6 +240,21 @@ pandora_scm_call(uint64_t fn, uint64_t arginfo, uint64_t x2, uint64_t x3, uint64
+ 	*a1 = r.a1;
+ }
+ 
++/* This phone qcom_scm_config_set_ice_key: svc 0x10 cmd 0x5, arginfo 0x86,
++ * n_args 6 so x5 is the PA of a 56-byte extra-args buffer. HWKM cipher/dun 0. */
++void pandora_scm_config_ice_key(uint32_t slot, uint64_t key_pa, uint32_t key_len,
++    uint64_t extra_pa, uint64_t *a0, uint64_t *a1);
++
++void
++pandora_scm_config_ice_key(uint32_t slot, uint64_t key_pa, uint32_t key_len,
++    uint64_t extra_pa, uint64_t *a0, uint64_t *a1)
++{
++	struct scm_res r;
++	scm_smc(SCM_FN(0x10, 0x5), 0x86, slot, key_pa, key_len, extra_pa, &r);
++	*a0 = r.a0;
++	*a1 = r.a1;
++}
++
+ static int
+ scm_call_avail(unsigned svc, unsigned cmd)
+ {
+diff --git a/bsd/dev/sweet_ufs.c b/bsd/dev/sweet_ufs.c
+index 9f4f7fb..86db4d6 100644
+--- a/bsd/dev/sweet_ufs.c
++++ b/bsd/dev/sweet_ufs.c
+@@ -151,6 +151,26 @@ static uint16_t fx_by_part[FX_MAX_EXTENTS];
+ static unsigned fx_next;
+ static bool fx_root;                    /* extent table loaded and validated */
+ static uint64_t fx_part_first, fx_part_blocks;
++
++#if defined(PANDORA)
++#define ICE_PA          0x01d88000u
++#define ICE_SIZE        0x18000u
++#define DMA_ICEKEY      (DMA_BOUNCE + BOUNCE_SIZE)
++#define DMA_SCMEXTRA    (DMA_ICEKEY + 128)
++#undef DMA_SIZE
++#define DMA_SIZE        (DMA_SCMEXTRA + 64)
++static vm_offset_t ice_regs;
++static bool ice_ready;
++static uint8_t ice_meta[100];
++static bool ice_meta_ok;
++static uint32_t ice_dun_l, ice_dun_h;
++static bool ice_use_crypto;
++static bool pandora_plain_lba(uint64_t lba);
++static bool pandora_fw_plain(uint64_t rel);
++static void pandora_ice_start(void);
++static void pandora_ice_probe_f2fs(void);
++static void pandora_data_register(void);
++#endif
+ #if defined(PANDORA)
+ #define PL_MAX_EXTENTS 64
+ static struct { uint64_t file, part, count; } pl_ext[PL_MAX_EXTENTS];
+@@ -451,6 +471,15 @@ ufs_scsi(const uint8_t *cdb, unsigned cdb_len, uint32_t len, bool write)
+ 	memcpy(&ucd->cmd[16], cdb, cdb_len);
+ 	/* DD: 1 = memory to device, 2 = device to memory. */
+ 	utrd->dw0 = (1u << 28) | ((len ? (write ? 1u : 2u) : 0u) << 25) | (1u << 24);
++#if defined(PANDORA)
++	/* Live ufshcd_queuecommand: DW0 byte0=cci, DW0 bit23=enable_crypto,
++	 * DW1=dunl, DW3=dunu. DUN is userdata 4 KiB block index. */
++	if (ice_use_crypto) {
++		utrd->dw0 |= (1u << 23);
++		utrd->dw1 = ice_dun_l;
++		utrd->dw3 = ice_dun_h;
++	}
++#endif
+ 	utrd->dw2 = 0x0f;                       /* OCS invalid until updated */
+ 	utrd->ucdba = (uint32_t)ucd_pa;
+ 	utrd->ucdbau = (uint32_t)(ucd_pa >> 32);
+@@ -573,6 +602,43 @@ ufs_read_blocks(uint64_t lba, uint32_t count)
+ 	if (lba > UINT32_MAX || count > BOUNCE_SIZE / UFS_BLOCK) {
+ 		return EINVAL;
+ 	}
++#if defined(PANDORA)
++	ice_use_crypto = false;
++	if (ice_ready && fx_part_blocks && lba >= fx_part_first &&
++	    lba < fx_part_first + fx_part_blocks && !pandora_plain_lba(lba)) {
++		uint64_t dun = lba - fx_part_first;
++		ice_dun_l = (uint32_t)dun;
++		ice_dun_h = (uint32_t)(dun >> 32);
++		ice_use_crypto = true;
++	}
++	if (count > 1 && ice_ready && fx_part_blocks) {
++		bool mixed = false;
++		bool first_plain = pandora_plain_lba(lba) || lba < fx_part_first ||
++		    lba >= fx_part_first + fx_part_blocks;
++		for (uint32_t i = 1; i < count; i++) {
++			bool plain = pandora_plain_lba(lba + i) || lba + i < fx_part_first ||
++			    lba + i >= fx_part_first + fx_part_blocks;
++			if (plain != first_plain) {
++				mixed = true;
++				break;
++			}
++		}
++		if (mixed) {
++			uint8_t *bounce = (uint8_t *)(su.dma + DMA_BOUNCE);
++			for (int i = (int)count - 1; i >= 0; i--) {
++				int e = ufs_read_blocks(lba + (uint32_t)i, 1);
++				if (e) {
++					return e;
++				}
++				if (i) {
++					memcpy(bounce + (uint32_t)i * UFS_BLOCK, bounce, UFS_BLOCK);
++				}
++			}
++			ice_use_crypto = false;
++			return 0;
++		}
++	}
++#endif
+ 	uint8_t cdb[10] = {
+ 		0x28, 0,
+ 		(uint8_t)(lba >> 24), (uint8_t)(lba >> 16), (uint8_t)(lba >> 8), (uint8_t)lba,
+@@ -1600,6 +1666,280 @@ stop:
+ 	}
+ }
+ #endif /* PANDORA */
++#if defined(PANDORA)
++static uint32_t
++ice_rd(uint32_t off)
++{
++	return *(volatile uint32_t *)(ice_regs + off);
++}
++static void
++ice_wr(uint32_t off, uint32_t v)
++{
++	*(volatile uint32_t *)(ice_regs + off) = v;
++}
++static bool
++pandora_plain_lba(uint64_t lba);
++static void
++pandora_ice_load_key(void)
++{
++	DTEntry chosen;
++	uint8_t const *blob = NULL;
++	unsigned int size = 0;
++	if (SecureDTLookupEntry(NULL, "/chosen", &chosen) != kSuccess ||
++	    SecureDTGetProperty(chosen, "pandora-ice-meta", (void const **)&blob, &size) != kSuccess ||
++	    size != 100) {
++		printf("PANDORA ICE: no 100-byte pandora-ice-meta in /chosen\n");
++		return;
++	}
++	memcpy(ice_meta, blob, 100);
++	ice_meta_ok = true;
++	printf("PANDORA ICE: metadata ephemeral key loaded, 100 bytes\n");
++}
++static int
++pandora_ice_enable(void)
++{
++	uint32_t ver, major, v;
++	ice_regs = ml_io_map(ICE_PA, ICE_SIZE);
++	if (!ice_regs) {
++		printf("PANDORA ICE: map failed\n");
++		return ENXIO;
++	}
++	ver = ice_rd(0x8);
++	major = ver >> 24;
++	printf("PANDORA ICE: ver=0x%08x major=%u minor=%u step=%u bist=0x%08x\n",
++	    ver, major, (ver >> 16) & 0xff, ver & 0xffff, ice_rd(0x70));
++	v = ice_rd(0x1000);
++	ice_wr(0x1000, v | 0x7000);
++	v = ice_rd(0x1000);
++	delay(21475);
++	ice_wr(0x1000, v | 0x0d807100);
++	delay(21475);
++	if (major >= 2) {
++		ice_wr(0x0, ice_rd(0x0) & ~1u);
++	} else {
++		ice_wr(0x9000, 7);
++	}
++	for (unsigned i = 0; i < 5000; i++) {
++		if ((ice_rd(0x70) >> 28) == 0) {
++			break;
++		}
++		delay(50);
++	}
++	if ((ice_rd(0x70) >> 28) != 0) {
++		printf("PANDORA ICE: BIST timeout bist=0x%08x\n", ice_rd(0x70));
++		return ETIMEDOUT;
++	}
++	/* This phone wait_bist: HWKM major>=2 wants ICE+0x9004 == 0x287. */
++	if (major >= 2 && ice_rd(0x9004) != 0x287u) {
++		printf("PANDORA ICE: hwkm status 0x%08x\n", ice_rd(0x9004));
++		return EIO;
++	}
++	ice_wr(0x9000, 6);
++	ice_wr(0xd000, 0xffffffffu);
++	ice_wr(0xd004, 0xffffffffu);
++	ice_wr(0xd008, 0xffffffffu);
++	ice_wr(0xd00c, 0xffffffffu);
++	ice_wr(0xd010, 0xffffffffu);
++	ice_wr(0xa008, 8);
++	printf("PANDORA ICE: enabled bist=0x%08x\n", ice_rd(0x70));
++	return 0;
++}
++static int
++pandora_ice_program_meta(void)
++{
++	uint64_t a0 = 0, a1 = 0;
++	uint8_t *key = (uint8_t *)(su.dma + DMA_ICEKEY);
++	uint64_t *extra = (uint64_t *)(su.dma + DMA_SCMEXTRA);
++	if (!ice_meta_ok) {
++		return ENOENT;
++	}
++	ice_wr(0x4040, 0);
++	bzero(key, 128);
++	memcpy(key, ice_meta, 100);
++	bzero(extra, 64);
++	extra[0] = 0;               /* HWKM cipher 0 */
++	extra[1] = 0;               /* HWKM dun 0 */
++	extra[2] = 0;
++	clean_dcache64((addr64_t)(su.dma_pa + DMA_ICEKEY), 128, TRUE);
++	clean_dcache64((addr64_t)(su.dma_pa + DMA_SCMEXTRA), 64, TRUE);
++	pandora_scm_config_ice_key(0, su.dma_pa + DMA_ICEKEY, 100,
++	    su.dma_pa + DMA_SCMEXTRA, &a0, &a1);
++	bzero(ice_meta, sizeof(ice_meta));
++	bzero(key, 128);
++	printf("PANDORA ICE: config_set slot0 a0=0x%llx a1=0x%llx\n", a0, a1);
++	if (a0 != 0) {
++		return EIO;
++	}
++	/* dun_byte 8 = 4096 >> 9, matching this phone keyslot_program. */
++	ice_wr(0x4040, 0x80000300u | 8u);
++	return 0;
++}
++static void
++pandora_ice_start(void)
++{
++	uint32_t hce;
++	pandora_ice_load_key();
++	if (pandora_ice_enable()) {
++		return;
++	}
++	if (pandora_ice_program_meta()) {
++		return;
++	}
++	hce = ufs_rd(REG_HCE);
++	ufs_wr(REG_HCE, hce | 2u);      /* CRYPTO_GENERAL_ENABLE, live hba_enable writes 3 */
++	printf("PANDORA ICE: HCE 0x%x -> 0x%x CAP=0x%x\n", hce, ufs_rd(REG_HCE), ufs_rd(REG_CAP));
++	ice_ready = true;
++}
++static bool
++pandora_plain_lba(uint64_t lba)
++{
++	if (fx_write_allowed(lba, 1)) {
++		return true;
++	}
++	if (lba < fx_part_first) {
++		return true;
++	}
++	uint64_t rel = lba - fx_part_first;
++	for (unsigned i = 0; i < cx_next; i++) {
++		if (rel >= cx_ext[i].part && rel - cx_ext[i].part < cx_ext[i].count) {
++			return true;
++		}
++	}
++	return pandora_fw_plain(rel);
++}
++static bool pandora_fw_plain(uint64_t rel);
++static uint64_t dx_blocks;
++static uint32_t dx_secsize = 512;
++static void
++pandora_data_strategy(buf_t bp)
++{
++	int error = 0;
++	caddr_t vaddr = NULL;
++	uint64_t off = (uint64_t)buf_blkno(bp) * dx_secsize;
++	uint32_t count = buf_count(bp);
++	uint64_t part_bytes = dx_blocks * UFS_BLOCK;
++	bool rd = buf_flags(bp) & B_READ;
++	buf_setresid(bp, count);
++	if (!rd) {
++		error = EROFS;
++		goto done;
++	}
++	if (!dx_blocks || off > part_bytes || count > part_bytes - off) {
++		error = EINVAL;
++		goto done;
++	}
++	if (count == 0) {
++		goto done;
++	}
++	if (buf_map(bp, &vaddr)) {
++		error = EIO;
++		goto done;
++	}
++	lck_mtx_lock(&sweet_ufs_lock);
++	for (uint32_t done = 0; done < count;) {
++		uint64_t pos = off + done;
++		uint64_t lba = pos / UFS_BLOCK;
++		uint32_t skip = (uint32_t)(pos % UFS_BLOCK);
++		uint32_t want = MIN(count - done, BOUNCE_SIZE - skip);
++		uint32_t blocks = (skip + want + UFS_BLOCK - 1) / UFS_BLOCK;
++		uint64_t dev_lba = fx_part_first + lba;
++		void *bounce = (void *)(su.dma + DMA_BOUNCE);
++		error = ufs_read_blocks(dev_lba, blocks);
++		if (error) {
++			break;
++		}
++		memcpy(vaddr + done, (const char *)bounce + skip, want);
++		done += want;
++	}
++	lck_mtx_unlock(&sweet_ufs_lock);
++	buf_unmap(bp);
++done:
++	if (!error) {
++		buf_setresid(bp, 0);
++	} else {
++		buf_seterror(bp, error);
++	}
++	buf_biodone(bp);
++}
++static int
++pandora_data_ioctl(__unused dev_t dev, u_long cmd, caddr_t data, __unused int flag,
++    __unused struct proc *p)
++{
++	uint32_t *f = (uint32_t *)data;
++	uint64_t *o = (uint64_t *)data;
++	switch (cmd) {
++	case DKIOCGETBLOCKSIZE:
++		*f = dx_secsize;
++		return 0;
++	case DKIOCGETPHYSICALBLOCKSIZE:
++		*f = UFS_BLOCK;
++		return 0;
++	case DKIOCGETBLOCKCOUNT:
++		*o = dx_blocks * UFS_BLOCK / dx_secsize;
++		return 0;
++	case DKIOCISWRITABLE:
++		*f = 0;
++		return 0;
++	case DKIOCISSOLIDSTATE:
++		*f = 1;
++		return 0;
++	default:
++		return ENOTTY;
++	}
++}
++static int
++pandora_data_open(__unused dev_t dev, __unused int flags, __unused int devtype, __unused struct proc *p)
++{
++	return su.ready && dx_blocks ? 0 : ENXIO;
++}
++static int
++pandora_data_psize(__unused dev_t dev)
++{
++	return dx_blocks ? (int)MIN(dx_blocks * UFS_BLOCK / dx_secsize, INT_MAX) : -1;
++}
++static const struct bdevsw pandora_data_bdevsw = {
++	.d_open     = pandora_data_open,
++	.d_close    = sweet_ufs_close,
++	.d_strategy = pandora_data_strategy,
++	.d_ioctl    = pandora_data_ioctl,
++	.d_dump     = eno_dump,
++	.d_psize    = pandora_data_psize,
++	.d_type     = D_DISK,
++};
++static void
++pandora_data_register(void)
++{
++	int bmajor;
++	if (!fx_part_blocks) {
++		return;
++	}
++	dx_blocks = fx_part_blocks;
++	bmajor = bdevsw_add(-1, &pandora_data_bdevsw);
++	if (bmajor < 0) {
++		printf("PANDORA DATA: bdevsw_add failed\n");
++		return;
++	}
++	devfs_make_node(makedev(bmajor, 0), DEVFS_BLOCK, UID_ROOT, GID_OPERATOR, 0640, "ufsdata0");
++	printf("PANDORA DATA: /dev/ufsdata0 %llu MiB ice_ready=%d\n",
++	    dx_blocks * UFS_BLOCK >> 20, ice_ready);
++}
++static void
++pandora_ice_probe_f2fs(void)
++{
++	int error;
++	const uint8_t *b;
++	if (!ice_ready || !fx_part_blocks) {
++		printf("PANDORA ICE: skip f2fs probe ice_ready=%d\n", ice_ready);
++		return;
++	}
++	lck_mtx_lock(&sweet_ufs_lock);
++	error = ufs_read_blocks(fx_part_first, 1);
++	b = (const uint8_t *)(su.dma + DMA_BOUNCE);
++	printf("PANDORA ICE: userdata0 read %d magic@1024 %02x%02x%02x%02x\n",
++	    error, b[1024], b[1025], b[1026], b[1027]);
++	lck_mtx_unlock(&sweet_ufs_lock);
++}
++#endif /* PANDORA */
+ static int
+ sweet_ufs_init(void)
+ {
+@@ -1743,6 +2083,9 @@ sweet_ufs_init(void)
+ 		sweet_cache_register();
+ 	}
+ 	pandora_cachevol_start();
++	pandora_ice_start();
++	pandora_ice_probe_f2fs();
++	pandora_data_register();
+ #endif
+ 	printf("SWEET UFS: \"%s\" on LUN %u: first block 0x%llx, %llu MiB, %s, DMA at 0x%llx\n",
+ 	    want, su.lun, su.first_block, su.nblocks * UFS_BLOCK >> 20,
+@@ -2402,6 +2745,18 @@ sweet_ufs_rootdev(dev_t *dev)
+ static struct { uint64_t file, part, count; } pf_ext[PF_MAX_EXTENTS];
+ static unsigned pf_next;
+ static uint64_t pf_blocks;
++#if defined(PANDORA)
++static bool
++pandora_fw_plain(uint64_t rel)
++{
++	for (unsigned i = 0; i < pf_next; i++) {
++		if (rel >= pf_ext[i].part && rel - pf_ext[i].part < pf_ext[i].count) {
++			return true;
++		}
++	}
++	return false;
++}
++#endif
+ static void
+ pf_load_extents(void)
+ {
