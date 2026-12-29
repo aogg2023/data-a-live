@@ -820,7 +820,7 @@
  }
  
  static void
-@@ -51,21 +834,44311 @@
+@@ -51,21 +834,44473 @@
  		cv_sleep(100);
  	}
  	if (rootvnode == NULLVP) {
@@ -36958,6 +36958,139 @@
 +	sy_log_sync();
 +}
 +
++/* boot47 read-only probes. Every offset below was read through BAR0 on
++ * this phone's Android without a firmware fault. */
++static uint32_t
++sy_p47_save(void)
++{
++	return sy_rd(sy_ce_wreg, sy_ce_win_off);
++}
++
++static void
++sy_p47_restore(uint32_t saved)
++{
++	sy_wr(sy_ce_wreg, sy_ce_win_off, saved);
++	(void)sy_rd(sy_ce_wreg, sy_ce_win_off);
++	sy_ce_win_cur = saved;
++}
++
++static void
++sy_probe_pwr(const char *tag)
++{
++	uint32_t saved = sy_p47_save();
++
++	printf("PANDORA WLAN: PROBE_E: pwr %s aon %#x qf %#x gcc %#x %#x pmu %#x %#x %#x %#x %#x %#x %#x\n",
++	    tag, sy_ce_rd(0x01f80000u), sy_ce_rd(0x01f8031cu),
++	    sy_ce_rd(0x01e40088u), sy_ce_rd(0x01e400d4u),
++	    sy_ce_rd(0x01f88084u), sy_ce_rd(0x01f880b0u), sy_ce_rd(0x01f880b4u),
++	    sy_ce_rd(0x01f880ccu), sy_ce_rd(0x01f880d4u), sy_ce_rd(0x01f8819cu),
++	    sy_ce_rd(0x01f88274u));
++	sy_p47_restore(saved);
++	sy_log_sync();
++}
++
++/* Firmware L2VIC handler table, SRAM 0x014284e0, stride 0x20.
++ * +0 handler, +8 count, +0x10 last tick. Interrupt 9 and 0x105. */
++#define SY_P47_N 18u
++static uint32_t sy_p47_irq[SY_P47_N][3];
++static unsigned sy_p47_n;
++static int sy_p47_ok;
++
++static void
++sy_probe_irq_arm(void)
++{
++	uint32_t saved = sy_p47_save();
++	uint32_t h9 = sy_ce_rd(0x01428600u);
++	uint32_t h105 = h9 == 0x01225780u ? sy_ce_rd(0x0142a580u) : 0u;
++
++	sy_p47_restore(saved);
++	sy_p47_ok = (h9 == 0x01225780u && h105 == 0x01268b54u);
++	printf("PANDORA WLAN: PROBE_F: irq arm %#x %#x ok %d\n", h9, h105, sy_p47_ok);
++	sy_log_sync();
++}
++
++static void
++sy_probe_irq(void)
++{
++	uint32_t saved;
++
++	if (!sy_p47_ok || sy_p47_n >= SY_P47_N)
++		return;
++	saved = sy_p47_save();
++	sy_p47_irq[sy_p47_n][0] = sy_ce_rd(0xA28u);
++	sy_p47_irq[sy_p47_n][1] = sy_ce_rd(0x01428608u);
++	sy_p47_irq[sy_p47_n][2] = sy_ce_rd(0x0142a588u);
++	sy_p47_n++;
++	sy_p47_restore(saved);
++}
++
++static void
++sy_probe_irq_dump(const char *tag)
++{
++	unsigned i;
++	uint32_t saved, t9, t105, f105;
++
++	if (!sy_p47_ok)
++		return;
++	for (i = 0; i < sy_p47_n; i += 3u) {
++		uint32_t z[3] = { 0, 0, 0 };
++		uint32_t *a = sy_p47_irq[i];
++		uint32_t *b = i + 1u < sy_p47_n ? sy_p47_irq[i + 1u] : z;
++		uint32_t *c = i + 2u < sy_p47_n ? sy_p47_irq[i + 2u] : z;
++
++		printf("PANDORA WLAN: PROBE_F: irq %u %#x/%u/%u %#x/%u/%u %#x/%u/%u\n",
++		    i, a[0], a[1], a[2], b[0], b[1], b[2], c[0], c[1], c[2]);
++	}
++	saved = sy_p47_save();
++	t9 = sy_ce_rd(0x01428610u);
++	t105 = sy_ce_rd(0x0142a590u);
++	f105 = sy_ce_rd(0x0142a59cu);
++	printf("PANDORA WLAN: PROBE_F: irq %s now %#x gxi %u@%#x abt %u@%#x fl %#x\n",
++	    tag, sy_ce_rd(0xA28u), sy_ce_rd(0x01428608u), t9,
++	    sy_ce_rd(0x0142a588u), t105, f105);
++	sy_p47_restore(saved);
++	sy_p47_n = 0;
++	sy_log_sync();
++}
++
++static void
++sy_probe_bus(const char *tag)
++{
++	uint32_t saved = sy_p47_save();
++
++	printf("PANDORA WLAN: PROBE_G: bus %s ce %#x %#x %#x %#x %#x %#x tcsr %#x %#x pcnoc %#x %#x\n",
++	    tag, sy_ce_rd(0x01b98000u), sy_ce_rd(0x01b98014u), sy_ce_rd(0x01b98018u),
++	    sy_ce_rd(0x01b980a8u), sy_ce_rd(0x01b980b0u), sy_ce_rd(0x01b980b4u),
++	    sy_ce_rd(0x01b0000cu), sy_ce_rd(0x01b00010u),
++	    sy_ce_rd(0x01f00010u), sy_ce_rd(0x01f03448u));
++	sy_p47_restore(saved);
++	sy_log_sync();
++}
++
++static void
++sy_probe_wcss(const char *tag)
++{
++	uint32_t saved = sy_p47_save();
++
++	printf("PANDORA WLAN: PROBE_H: wcss %s %#x %#x\n",
++	    tag, sy_ce_rd(0x00b602acu), sy_ce_rd(0x00b620a0u));
++	sy_p47_restore(saved);
++	sy_log_sync();
++}
++
++static void
++sy_probe_pcw(const char *tag)
++{
++	uint32_t saved = sy_p47_save();
++
++	printf("PANDORA WLAN: PROBE_I: pcw %s %#x %#x %#x %#x %#x %#x %#x\n",
++	    tag, sy_ce_rd(0x01e04344u), sy_ce_rd(0x01e043a0u), sy_ce_rd(0x01e08180u),
++	    sy_ce_rd(0x01e081f0u), sy_ce_rd(0x01e0ac50u), sy_ce_rd(0x01e0e0a4u),
++	    sy_ce_rd(0x01e0e138u));
++	sy_p47_restore(saved);
++	sy_log_sync();
++}
++
 +/* Stage 21 entry.  Everything is bounded and every failure only prints; the driver
 + * never panics, the same convention as stages 1-20. */
 +static void
@@ -37153,17 +37286,35 @@
 +		    st, (st >> 8) & 0xffu);
 +		sy_log_sync();
 +	}
++	sy_probe_pwr("pre-ce");
++	sy_probe_bus("pre-ce");
++	sy_probe_wcss("pre-ce");
++	sy_probe_pcw("pre-ce");
++	sy_probe_irq_arm();
++	sy_probe_irq();
 +	sy_ce_ring_hw(&sy_ce_ce0_src);
++	sy_probe_irq();
 +	sy_ce_ring_hw(&sy_ce_ce3_src);
++	sy_probe_irq();
 +	sy_ce_ring_hw(&sy_ce_ce1_dst);
++	sy_probe_irq();
 +	sy_ce_ring_hw(&sy_ce_ce1_st);
++	sy_probe_irq();
 +	sy_ce_ring_hw(&sy_ce_ce2_dst);
++	sy_probe_irq();
 +	sy_ce_ring_hw(&sy_ce_ce2_st);
++	sy_probe_irq();
 +	sy_ce_ring_hw(&sy_ce_ce4_src);
++	sy_probe_irq();
 +	sy_ce_ring_hw(&sy_ce_ce5_dst);
++	sy_probe_irq();
 +	sy_ce_ring_hw(&sy_ce_ce5_st);
++	sy_probe_irq();
 +	sy_ce_ring_hw(&sy_ce_ce7_dst);
++	sy_probe_irq();
 +	sy_ce_ring_hw(&sy_ce_ce7_st);
++	sy_probe_irq();
++	sy_probe_bus("post-ring");
 +	{
 +		uint32_t win, c0, c1;
 +
@@ -37182,9 +37333,15 @@
 +		sy_log_sync();
 +	}
 +	sy_ce_post(&sy_ce_ce1_dst);
++	sy_probe_irq();
 +	sy_ce_post(&sy_ce_ce2_dst);
++	sy_probe_irq();
 +	sy_ce_post(&sy_ce_ce5_dst);
++	sy_probe_irq();
 +	sy_ce_post(&sy_ce_ce7_dst);
++	sy_probe_irq();
++	sy_probe_irq_dump("post");
++	sy_probe_bus("post");
 +	{
 +		uint32_t st = sy_rd(sy_bar_va, 0x48);
 +		uint32_t sh = sy_ce_rd(SY_CE_SHADOW_SLOT(30));
@@ -37295,6 +37452,11 @@
 +	sy_probe_msi("pre");
 +	sy_probe_pcie("pre");
 +	sy_probe_smmu("pre");
++	sy_probe_pwr("pre-init");
++	sy_probe_bus("pre-init");
++	sy_probe_wcss("pre-init");
++	sy_probe_pcw("pre-init");
++	sy_probe_irq_dump("pre-init");
 +	at = sy_wmi_init_frame(wmi);
 +	printf("PANDORA WLAN: D1: WMI_INIT %u B (chain mask %#x)\n", at,
 +	    (sy_wmi_rf_chains >= 1u && sy_wmi_rf_chains <= 4u) ?
