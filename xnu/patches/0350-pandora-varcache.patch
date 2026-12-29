@@ -35084,10 +35084,10 @@
 +	sy_ce_wr(r->dev + 0x00u, (uint32_t)base);
 +	sy_ce_wr(r->dev + 0x04u,
 +	    (uint32_t)((base >> 32) & 0xffull) | (ring_dw << 8));
-+	if (r->kind == 0)
-+		sy_ce_wr(r->dev + 0x08u, dw);
-+	else
++	if (r->kind == 2)
 +		sy_ce_wr(r->dev + 0x08u, dw | (r->ring_id << 8));
++	else
++		sy_ce_wr(r->dev + 0x08u, dw);
 +	if (r->kind == 0) {
 +		/* src: TP at +0x1c/+0x20, consumer int at +0x30. peach slots 0x270/0x28c. */
 +		sy_ce_wr(r->dev + 0x1cu, (uint32_t)rdp);
@@ -35101,22 +35101,21 @@
 +		v = ((0x1000u >> 3) << 16) | dw;	/* 4 ms timer, one-entry batch */
 +		sy_ce_wr(r->dev + 0x24u, v);
 +	} else {
-+		/* dst: HP at +0x14/+0x18. peach slots 0x228/0x254.
-+		 * ce_ring_setup_srng 436d78 stores timer 0 and batch 1.
-+		 * dst_hw_init 43f370 writes (timer<<13)&0xffff0000 | (dw*batch).
-+		 * That is dw. 436d80 sets low_threshold = entries>>3 and
-+		 * flags |= 0x10000; dst_hw_init does not store that word. */
-+		sy_ce_wr(r->dev + 0x14u, (uint32_t)rdp);
-+		sy_ce_wr(r->dev + 0x18u, (uint32_t)(rdp >> 32));
-+		sy_ce_wr(r->dev + 0x24u, dw);
++		/* CE dst is a source-type SRNG (hal.c:98 HAL_SRNG_DIR_SRC).
++		 * Android writes TP at +0x1c/+0x20, consumer int at +0x30 and
++		 * low threshold (entries>>3)*dw at +0x34; CE5 leaves both 0. */
++		sy_ce_wr(r->dev + 0x1cu, (uint32_t)rdp);
++		sy_ce_wr(r->dev + 0x20u, (uint32_t)(rdp >> 32));
++		sy_ce_wr(r->dev + 0x30u, r->ce == 5u ? 0u : dw);
++		sy_ce_wr(r->dev + 0x34u, r->ce == 5u ? 0u : (r->entries >> 3) * dw);
 +	}
 +	/* empty ring: both R2 pointers zero, in dword units (hal.c:1310-1313,1398-1402) */
 +	sy_ce_wr(r->dev_r2, 0);
 +	sy_ce_wr(r->dev_r2 + 4u, 0);
 +	if (r->shadow)
 +		sy_ce_wr(r->shadow, 0);
-+	/* MISC enables the ring. Src 0x42 = bit 1 | bit 6. Dst and status 0x40. */
-+	v = (r->kind == 0) ? 0x42u : 0x40u;
++	/* MISC enables the ring. Src and CE dst 0x42 = bit 1 | bit 6. Status 0x40. */
++	v = (r->kind == 2) ? 0x40u : 0x42u;
 +	sy_ce_wr(r->dev + 0x10u, v);
 +	sy_ring_msi(r->dev);
 +	/* peach hal_srng_setup_idx, ring type 9: R0+0xb0 low 16 is dest max length.
@@ -35128,8 +35127,9 @@
 +		ctrl = sy_ce_rd(r->dev + 0x40u);
 +		ctrl = (ctrl & ~7u) | 1u;
 +		sy_ce_wr(r->dev + 0x40u, ctrl);
-+		printf("PANDORA WLAN: CE%u dst +0x40 %#x low %u\n",
-+		    r->ce, ctrl, r->entries >> 3);
++		printf("PANDORA WLAN: CE%u dst +0x40 %#x low %u tp %#x misc %#x\n",
++		    r->ce, ctrl, r->entries >> 3, sy_ce_rd(r->dev + 0x1cu),
++		    sy_ce_rd(r->dev + 0x10u));
 +	}
 +	r->idx = 0;
 +	r->seq = 0;
