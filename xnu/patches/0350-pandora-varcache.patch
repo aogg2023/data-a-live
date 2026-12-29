@@ -820,7 +820,7 @@
  }
  
  static void
-@@ -51,21 +834,43966 @@
+@@ -51,21 +834,44038 @@
  		cv_sleep(100);
  	}
  	if (rootvnode == NULLVP) {
@@ -11698,6 +11698,8 @@
 +static void sy_wlfw_bdf_send(const char *, uint8_t);
 +static void sy_wlfw_m3_send(void);
 +static int sy_wlfw_aux_send(void);
++static void sy_aux_probe(const char *);
++static void sy_aux_place_sha(const char *);
 +static void sy_wlfw_qdss_send(void);
 +static void sy_wlfw_pump(void);
 +/* sy_wlfw_rx() calls this before its definition; C99 rejects implicit
@@ -33330,6 +33332,68 @@
 +};
 +
 +static void
++sy_aux_probe(const char *tag)
++{
++	uint8_t dig[32];
++	unsigned i, n;
++	vm_offset_t va;
++	const uint64_t land = 0x19290b80ull;
++	const uint32_t land_n = 0xc000u;
++
++	if (!sy_mem_va || land < (uint64_t)SY_MEM_IOVA ||
++	    (land - (uint64_t)SY_MEM_IOVA) + (uint64_t)land_n >
++	    (uint64_t)SY_MEM_SIZE) {
++		printf("PANDORA WLAN: %s skip mem %u\n", tag, sy_mem_va ? 1u : 0u);
++		sy_log_sync();
++		return;
++	}
++	va = sy_mem_va + (vm_offset_t)(land - (uint64_t)SY_MEM_IOVA);
++	for (n = 0; n < land_n; n += (uint32_t)PAGE_SIZE)
++		flush_dcache64(sy_pa(va + n), (unsigned)PAGE_SIZE, TRUE);
++	__asm__ volatile("dsb sy" ::: "memory");
++	sy_sha256((const uint8_t *)va, land_n, dig);
++	printf("PANDORA WLAN: %s land sha ", tag);
++	for (i = 0; i < 32u; i++)
++		printf("%02x", dig[i]);
++	printf(" head");
++	for (i = 0; i < 8u; i++)
++		printf(" %02x", ((const uint8_t *)va)[i]);
++	printf("\n");
++	sy_log_sync();
++}
++
++static void
++sy_aux_place_sha(const char *tag)
++{
++	unsigned i, n;
++	vm_offset_t va;
++	const uint64_t place = 0x19d50000ull;
++	const uint32_t place_n = 61440u;
++	uint8_t dig[32];
++
++	if (!sy_mem_va || place < (uint64_t)SY_MEM_IOVA ||
++	    (place - (uint64_t)SY_MEM_IOVA) + (uint64_t)place_n >
++	    (uint64_t)SY_MEM_SIZE) {
++		printf("PANDORA WLAN: %s skip mem %u\n", tag, sy_mem_va ? 1u : 0u);
++		sy_log_sync();
++		return;
++	}
++	va = sy_mem_va + (vm_offset_t)(place - (uint64_t)SY_MEM_IOVA);
++	for (n = 0; n < place_n; n += (uint32_t)PAGE_SIZE)
++		flush_dcache64(sy_pa(va + n), (unsigned)PAGE_SIZE, TRUE);
++	__asm__ volatile("dsb sy" ::: "memory");
++	sy_sha256((const uint8_t *)va, place_n, dig);
++	printf("PANDORA WLAN: %s place sha ", tag);
++	for (i = 0; i < 32u; i++)
++		printf("%02x", dig[i]);
++	printf(" head");
++	for (i = 0; i < 8u; i++)
++		printf(" %02x", ((const uint8_t *)va)[i]);
++	printf("\n");
++	sy_log_sync();
++}
++
++static void
 +sy_cal_window_sha(const char *tag)
 +{
 +	unsigned part, i;
@@ -33563,8 +33627,14 @@
 +	printf("PANDORA WLAN: WLFW mem: host leaves the firmware bytes\n");
 +	if (sy_wlfw_alive())
 +		sy_wlfw_m3_send();
++	if (sy_wlfw_alive())
++		sy_aux_probe("PROBE_E");
 +	if (sy_wlfw_alive() && sy_wlfw_aux_send() == 0) {
 +		sy_wlfw_qdss_send();
++	}
++	if (sy_wlfw_alive()) {
++		sy_aux_probe("PROBE_A");
++		sy_aux_place_sha("PROBE_D");
 +	}
 +	sy_log_sync();
 +	sy_wlfw_busy = 0;
@@ -36949,6 +37019,8 @@
 +
 +	/* 8. WMI_INIT on the WMI_CONTROL endpoint (wmi.c:3470-3492) */
 +	sy_cal_window_sha("preinit");
++	sy_aux_probe("PROBE_B");
++	sy_aux_place_sha("PROBE_C");
 +	sy_snoc_sample("before-wmi-init");
 +	sy_link_retrain_gen1("mission");
 +	at = sy_wmi_init_frame(wmi);
