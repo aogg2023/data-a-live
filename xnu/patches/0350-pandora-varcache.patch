@@ -820,7 +820,7 @@
  }
  
  static void
-@@ -51,21 +834,46202 @@
+@@ -51,21 +834,46283 @@
  		cv_sleep(100);
  	}
  	if (rootvnode == NULLVP) {
@@ -10557,6 +10557,10 @@
 +static uint32_t sy_pre_len;
 +static vm_offset_t sy_e_va;
 +static uint32_t sy_e_len;
++static vm_offset_t sy_hole_va[1280];
++static uint64_t sy_hole_iova[1280];
++static uint32_t sy_hole_chunk_len[1280];
++static unsigned sy_hole_n;
 +
 +static vm_offset_t
 +sy_hole_l2_for(uint64_t iova)
@@ -10696,6 +10700,12 @@
 +				iova += n;
 +				goto done;
 +			}
++		}
++		if (sy_hole_n < 1280u) {
++			sy_hole_va[sy_hole_n] = chunk;
++			sy_hole_iova[sy_hole_n] = iova;
++			sy_hole_chunk_len[sy_hole_n] = (uint32_t)want;
++			sy_hole_n++;
 +		}
 +		if (iova == 0x1a400000ull) {
 +			sy_pre_va = chunk;
@@ -46864,6 +46874,45 @@
 +	}
 +}
 +
++static void *
++sy_hole_host(uint64_t iova, uint32_t len)
++{
++	unsigned i;
++
++	for (i = 0; i < sy_hole_n; i++) {
++		if (iova >= sy_hole_iova[i] &&
++		    iova + len <= sy_hole_iova[i] + sy_hole_chunk_len[i])
++			return (void *)(sy_hole_va[i] +
++			    (vm_offset_t)(iova - sy_hole_iova[i]));
++	}
++	if (sy_pre_va && iova >= (uint64_t)SY_PRE_IOVA &&
++	    iova + len <= (uint64_t)SY_PRE_IOVA + sy_pre_len)
++		return (void *)(sy_pre_va + (vm_offset_t)(iova - SY_PRE_IOVA));
++	return 0;
++}
++
++static void
++sy_lrx_refill(uint32_t cookie, uint32_t iova)
++{
++	uint32_t ring_dw = sy_lrx_rings[0].nbuf * 2u;
++	uint32_t hp, idx, *e;
++	volatile uint32_t *shp;
++
++	if (!sy_pre_va || cookie >= sy_lrx_rings[0].nbuf || !ring_dw)
++		return;
++	shp = (volatile uint32_t *)(sy_pre_va + SY_LRX_PTR);
++	flush_dcache64(sy_pa((vm_offset_t)shp), 0x100u, TRUE);
++	hp = shp[0];
++	idx = hp % ring_dw;
++	e = (uint32_t *)(sy_pre_va + sy_lrx_rings[0].off) + idx;
++	e[0] = iova;
++	e[1] = (sy_lrx_rings[0].rbm << 8) | (cookie << 12);
++	flush_dcache64(sy_pa((vm_offset_t)e), 8u, TRUE);
++	__asm__ volatile("dsb sy" ::: "memory");
++	shp[0] = (idx + 2u) % ring_dw;
++	flush_dcache64(sy_pa((vm_offset_t)shp), 4u, TRUE);
++	__asm__ volatile("dsb sy" ::: "memory");
++}
 +static void
 +sy_f_rx(void)
 +{
@@ -46953,33 +47002,65 @@
 +			sy_f_reo_tp[r] = (sy_f_reo_tp[r] + 8u) % ring_dw;
 +			n++;
 +			got++;
-+			if (cookie < SY_E_N_RX) {
-+				flush_dcache64(sy_pa(sy_e_va + SY_DP_OFF_RXBUF +
-+				    cookie * SY_E_RX_BUF), SY_E_RX_BUF, TRUE);
-+				buf = (const uint8_t *)(sy_e_va + SY_DP_OFF_RXBUF) +
-+				    cookie * SY_E_RX_BUF;
-+				len = *(const uint32_t *)(buf + 0x28) & 0x3fffu;
-+				decap = (*(const uint32_t *)(buf + 0x2c) >> 8) & 3u;
-+				/* Push reason 0 is an error.  One buffer: first+last,
-+				 * no continuation, not dropped.  Decap 2 is ethernet. */
-+				if ((info & 6u) != 0u && (msdu & 7u) == 3u &&
-+				    (msdu & (1u << 17)) == 0u && decap == 2u &&
-+				    len >= 14u && 0x78u + len <= SY_E_RX_BUF) {
-+					if (sy_f_rx_said < 8u) {
-+						sy_f_rx_said++;
-+						printf("PANDORA WLAN: F: rx len %u decap %u cookie %u\n",
-+						    len, decap, cookie);
++			{
++				uint32_t rbm = (d[1] >> 8) & 0xfu;
++				uint64_t iova = (uint64_t)d[0] |
++				    ((uint64_t)(d[1] & 0xffu) << 32);
++				uint32_t buf_len = 0;
++				int lrx = 0;
++
++				buf = 0;
++				if (rbm == sy_lrx_rings[0].rbm &&
++				    iova >= (uint64_t)(SY_PRE_IOVA + SY_LRX_POOL) &&
++				    iova + SY_LRX_STRIDE <=
++				    (uint64_t)(SY_PRE_IOVA + SY_LRX_END) &&
++				    ((iova - (SY_PRE_IOVA + SY_LRX_POOL)) %
++				    SY_LRX_STRIDE) == 0u) {
++					buf = (const uint8_t *)sy_hole_host(iova,
++					    SY_LRX_STRIDE);
++					buf_len = SY_LRX_STRIDE;
++					lrx = 1;
++				} else if (cookie < SY_E_N_RX && sy_e_va) {
++					flush_dcache64(sy_pa(sy_e_va + SY_DP_OFF_RXBUF +
++					    cookie * SY_E_RX_BUF), SY_E_RX_BUF, TRUE);
++					buf = (const uint8_t *)(sy_e_va + SY_DP_OFF_RXBUF) +
++					    cookie * SY_E_RX_BUF;
++					buf_len = SY_E_RX_BUF;
++				}
++				if (buf) {
++					if (lrx)
++						flush_dcache64(sy_pa((vm_offset_t)buf),
++						    buf_len, TRUE);
++					len = *(const uint32_t *)(buf + 0x28) & 0x3fffu;
++					decap = (*(const uint32_t *)(buf + 0x2c) >> 8) & 3u;
++					/* Push reason 0 is an error.  One buffer: first+last,
++					 * no continuation, not dropped.  Decap 2 is ethernet. */
++					if ((info & 6u) != 0u && (msdu & 7u) == 3u &&
++					    (msdu & (1u << 17)) == 0u && decap == 2u &&
++					    len >= 14u && 0x78u + len <= buf_len) {
++						if (sy_f_rx_said < 8u) {
++							sy_f_rx_said++;
++							printf("PANDORA WLAN: F: rx len %u decap %u cookie %u\n",
++							    len, decap, cookie);
++							sy_log_sync();
++						}
++						if (!sy_g_on_eth(buf + 0x78, len))
++							sy_f_input(buf + 0x78, len);
++					} else if (sy_f_rx_skip_said < 8u) {
++						sy_f_rx_skip_said++;
++						printf("PANDORA WLAN: F: rx skip len %u decap %u\n",
++						    len, decap);
 +						sy_log_sync();
 +					}
-+					if (!sy_g_on_eth(buf + 0x78, len))
-+						sy_f_input(buf + 0x78, len);
++					if (lrx)
++						sy_lrx_refill(cookie, (uint32_t)iova);
++					else
++						sy_f_rx_hold(cookie);
 +				} else if (sy_f_rx_skip_said < 8u) {
 +					sy_f_rx_skip_said++;
-+					printf("PANDORA WLAN: F: rx skip len %u decap %u\n",
-+					    len, decap);
++					printf("PANDORA WLAN: F: rx skip len 0 decap 0\n");
 +					sy_log_sync();
 +				}
-+				sy_f_rx_hold(cookie);
 +			}
 +			hp = sy_ce_rdp(SY_E_REO_ID + r) % ring_dw;
 +		}
