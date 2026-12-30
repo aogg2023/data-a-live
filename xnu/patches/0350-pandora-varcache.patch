@@ -820,7 +820,7 @@
  }
  
  static void
-@@ -51,21 +834,44475 @@
+@@ -51,21 +834,44634 @@
  		cv_sleep(100);
  	}
  	if (rootvnode == NULLVP) {
@@ -35663,12 +35663,114 @@
 +	}
 +}
 +
++/* Management RX refill ring.  WMI_INIT flags2 bit 21 moves management RX
++ * events off CE2 onto this host-filled SW-to-SW ring.  Layout and the HTT
++ * setup words are this phone's (boot50-prep/c-htt-android.txt). */
++#define SY_MRX_N	128u
++#define SY_MRX_POST	(SY_MRX_N - 1u)
++#define SY_MRX_BUF	3520u
++#define SY_MRX_IOVA	((uint32_t)(SY_CE2_BUF_IOVA + SY_CE2_BUF_MAP))
++#define SY_MRX_HP	0x400u
++#define SY_MRX_TP	0x480u
++#define SY_MRX_POOL	0x1000u
++#define SY_MRX_STRIDE	0x1000u
++_Static_assert(SY_MRX_POOL + SY_MRX_POST * SY_MRX_STRIDE <= 0x200000u - SY_CE2_BUF_MAP,
++    "mgmt rx fits ce2 tail");
++
++static unsigned sy_mrx_on;
++static uint32_t sy_mrx_rd;
++static uint32_t sy_mrx_wr;
++static uint32_t sy_mrx_seen;
++static uint32_t sy_mrx_bad;
++static uint8_t sy_mrx_copy[SY_MRX_BUF];
++
++static void
++sy_mrx_flush(uint32_t off)
++{
++	flush_dcache64(sy_pa(sy_ce2_tail_va + (off & ~0xfffu)), 0x1000u, TRUE);
++	__asm__ volatile("dsb sy" ::: "memory");
++}
++
++static void
++sy_mrx_put(uint32_t slot, uint32_t cookie)
++{
++	volatile uint32_t *d = (volatile uint32_t *)sy_ce2_tail_va + 2u * slot;
++
++	d[0] = SY_MRX_IOVA + SY_MRX_POOL + cookie * SY_MRX_STRIDE;
++	d[1] = cookie << 12;
++}
++
++static void
++sy_mrx_poll(void)
++{
++	volatile uint32_t *base;
++	uint32_t tp, n, i, cookie, off, len, cmd;
++	uint8_t *b;
++
++	if (!sy_mrx_on)
++		return;
++	base = (volatile uint32_t *)sy_ce2_tail_va;
++	sy_mrx_flush(SY_MRX_TP);
++	tp = base[SY_MRX_TP / 4u];
++	if (tp >= 2u * SY_MRX_N || (tp & 1u)) {
++		printf("PANDORA WLAN: MRX: bad tp %#x\n", tp);
++		sy_log_sync();
++		sy_mrx_on = 0;
++		return;
++	}
++	n = ((tp >> 1) - sy_mrx_rd) & (SY_MRX_N - 1u);
++	if (n > SY_MRX_POST) {
++		printf("PANDORA WLAN: MRX: tp %#x past hp %#x\n", tp, sy_mrx_wr * 2u);
++		sy_log_sync();
++		sy_mrx_on = 0;
++		return;
++	}
++	if (!n)
++		return;
++	for (i = 0; i < n; i++) {
++		cookie = base[2u * sy_mrx_rd + 1u] >> 12;
++		if (cookie >= SY_MRX_POST) {
++			printf("PANDORA WLAN: MRX: bad cookie %u\n", cookie);
++			sy_log_sync();
++			sy_mrx_on = 0;
++			return;
++		}
++		off = SY_MRX_POOL + cookie * SY_MRX_STRIDE;
++		b = (uint8_t *)(sy_ce2_tail_va + off);
++		sy_mrx_flush(off);
++		len = (uint32_t)(b[0] | (b[1] << 8));
++		if (len >= 12u && len <= SY_MRX_BUF) {
++			memcpy(sy_mrx_copy, b + 4u, len - 4u);
++			cmd = (uint32_t)(sy_mrx_copy[0] | (sy_mrx_copy[1] << 8) |
++			    (sy_mrx_copy[2] << 16));
++			if (sy_mrx_seen < 4u || cmd != 0x7001u)
++				printf("PANDORA WLAN: MRX: event %#x (%u B) slot %u\n",
++				    cmd, len - 4u, sy_mrx_rd);
++			sy_mrx_seen++;
++			(void)sy_d2_event(cmd, sy_mrx_copy, len - 4u);
++		} else {
++			if (sy_mrx_bad < 4u)
++				printf("PANDORA WLAN: MRX: drop len %u slot %u\n", len, sy_mrx_rd);
++			sy_mrx_bad++;
++		}
++		memset(b, 0, 8u);
++		sy_mrx_flush(off);
++		sy_mrx_put(sy_mrx_wr, cookie);
++		sy_mrx_rd = (sy_mrx_rd + 1u) & (SY_MRX_N - 1u);
++		sy_mrx_wr = (sy_mrx_wr + 1u) & (SY_MRX_N - 1u);
++	}
++	sy_mrx_flush(0);
++	base[SY_MRX_HP / 4u] = sy_mrx_wr * 2u;
++	sy_mrx_flush(SY_MRX_HP);
++}
++
 +static void
 +sy_ce_pump(void)
 +{
 +	sy_ce_poll(&sy_ce_ce1_st, &sy_ce_ce1_dst);
 +	sy_ce_poll(&sy_ce_ce2_st, &sy_ce_ce2_dst);
 +	sy_ce_poll(&sy_ce_ce5_st, &sy_ce_ce5_dst);
++	sy_mrx_poll();
 +}
 +
 +/* After HTC target ready, this phone's qca_cld allocates the tx-monitor
@@ -38016,6 +38118,7 @@
 +	unsigned rsn = 0;
 +	unsigned wpa = 0;
 +	unsigned nr = 0;
++	unsigned fresh;
 +	uint8_t rates[16];
 +	const uint8_t * bssid;
 +	uint8_t ssid[33];
@@ -38023,7 +38126,7 @@
 +	if (flen < 36u)
 +		return;
 +	fc = (uint16_t)(f[0] | (f[1] << 8));
-+	if ((fc & 0x0fu) != 0x08u && (fc & 0x0fu) != 0x05u)
++	if ((fc & 0xfcu) != 0x80u && (fc & 0xfcu) != 0x50u)
 +		return;			/* only beacons and probe responses */
 +	bssid = f + 16u;		/* addr3 is the BSSID for both */
 +	cap = (uint16_t)(f[34] | (f[35] << 8));	/* capability, after timestamp+interval */
@@ -38057,6 +38160,7 @@
 +		if (!memcmp(bssid, sy_d2_bssid[i], 6))
 +			break;
 +	}
++	fresh = (i == sy_d2_results && sy_d2_results < SY_D2_MAX_RESULTS);
 +	if (i == sy_d2_results && sy_d2_results < SY_D2_MAX_RESULTS) {
 +		memcpy(sy_d2_bssid[i], bssid, 6);
 +		memcpy(sy_d2_ssid[i], ssid, sl);
@@ -38074,6 +38178,8 @@
 +		if (nr)
 +			memcpy(sy_d2_rates[i], rates, nr);
 +	}
++	if (!fresh)
++		return;
 +	printf("PANDORA WLAN: D2 BSS %u: bssid %02x:%02x:%02x:%02x:%02x:%02x ssid '%.*s' "
 +	    "freq %u ch %u rssi %d\n", i, bssid[0], bssid[1], bssid[2], bssid[3],
 +	    bssid[4], bssid[5], (int)sl, (const char *)ssid, freq, ch, rssi);
@@ -38166,6 +38272,8 @@
 +			    (b[at + 2] << 16) | (b[at + 3] << 24));
 +			tag = hdr >> 16;
 +			tl = hdr & 0xffffu;
++			if (at + 4u + tl > len)
++				break;
 +			p = b + at + 4u;
 +			if (tag == SY_D2_TAG_MGMT_RX_HDR && tl >= 68u) {
 +				buf_len = (uint32_t)(p[16] | (p[17] << 8) |
@@ -38176,14 +38284,16 @@
 +				    (p[46] << 16) | (p[47] << 24));
 +				freq = (uint32_t)(p[64] | (p[65] << 8) |
 +				    (p[66] << 16) | (p[67] << 24));
-+			} else if (tag == SY_D2_TAG_ARRAY_BYTE) {
++			} else if (tag == SY_D2_TAG_ARRAY_BYTE && !frame) {
 +				frame = p;
 +				flen = tl;
 +			}
 +			at += 4u + tl;
 +		}
 +		if (status & 0x39u) {	/* CRC | decrypt | MIC | key-cache */
-+			printf("PANDORA WLAN: D2 mgmt rx dropped status %#x\n", status);
++			static unsigned dropped;
++			if (dropped++ < 4u)
++				printf("PANDORA WLAN: D2 mgmt rx dropped status %#x\n", status);
 +			return 1;
 +		}
 +		if (frame && flen) {
@@ -43343,6 +43453,52 @@
 +	return 0;
 +}
 +
++static void
++sy_mrx_start(void)
++{
++	volatile uint32_t *base;
++	uint32_t w[14];
++	uint32_t i;
++	unsigned at;
++
++	if (!sy_ce2_tail_va || !sy_htc_htt_ok) {
++		printf("PANDORA WLAN: MRX: unavailable tail %u htt %u\n",
++		    sy_ce2_tail_va ? 1u : 0u, sy_htc_htt_ok);
++		sy_log_sync();
++		return;
++	}
++	sy_d3_version();
++	memset((void *)sy_ce2_tail_va, 0, SY_MRX_POOL + SY_MRX_POST * SY_MRX_STRIDE);
++	for (i = 0; i < SY_MRX_POOL + SY_MRX_POST * SY_MRX_STRIDE; i += 0x1000u)
++		sy_mrx_flush(i);
++	base = (volatile uint32_t *)sy_ce2_tail_va;
++	for (i = 0; i < SY_MRX_POST; i++)
++		sy_mrx_put(i, i);
++	sy_mrx_rd = 0;
++	sy_mrx_wr = SY_MRX_POST;
++	sy_mrx_flush(0);
++	base[SY_MRX_HP / 4u] = sy_mrx_wr * 2u;
++	sy_mrx_flush(SY_MRX_HP);
++	at = sy_d2_build_pdev_param(sy_d2_tx, 0xf6u, 5u);
++	if (sy_d2_send(SY_D2_PDEV_SET_PARAM_CMD, at))
++		return;
++	memset(w, 0, sizeof(w));
++	w[0] = 0x020f000bu;
++	w[1] = SY_MRX_IOVA;
++	w[3] = (2u * SY_MRX_N) | (2u << 16);
++	w[4] = SY_MRX_IOVA + SY_MRX_HP;
++	w[6] = SY_MRX_IOVA + SY_MRX_TP;
++	if (sy_htc_send(sy_htc_htt_eid, w, sizeof(w))) {
++		printf("PANDORA WLAN: MRX: HTT setup failed\n");
++		sy_log_sync();
++		return;
++	}
++	sy_mrx_on = 1;
++	printf("PANDORA WLAN: MRX: ring at iova %#x posted %u\n", SY_MRX_IOVA, SY_MRX_POST);
++	sy_log_sync();
++	sy_d2_settle(40u);
++}
++
 +/* Stage 22 entry.  Runs after D1 (sy_wmi_ready) and never blocks the kernel:
 + * every wait is bounded and every failure only prints. */
 +static void
@@ -43398,6 +43554,7 @@
 +		sy_log_sync();
 +		return;
 +	}
++	sy_mrx_start();
 +	hw_mode = SY_D2_HW_MODE_DBS;
 +	(void)PE_parse_boot_argn("songyuan_hwmode", &hw_mode, sizeof(hw_mode));
 +	at = sy_d2_build_hw_mode(sy_d2_tx, hw_mode);
@@ -43406,7 +43563,7 @@
 +	sy_d2_hw_mode_done = 1;
 +	sy_d2_settle(200u);
 +	/* ath12k sends the HTT version right after hw mode (core.c:526-534). */
-+	if (sy_step >= 23 && sy_htc_htt_ok)
++	if (sy_step >= 23 && sy_htc_htt_ok && !sy_mrx_on)
 +		sy_d3_version();
 +
 +	at = sy_d2_build_pdev_param(sy_d2_tx, SY_D2_PDEV_PARAM_TX_CHAIN_MASK, mask);
@@ -43477,6 +43634,8 @@
 +	printf("PANDORA WLAN: D2: scan %s, reason %u, %u BSS seen\n",
 +	    sy_d2_scan_completed ? "completed" : "no completion", sy_d2_scan_reason,
 +	    sy_d2_results);
++	printf("PANDORA WLAN: MRX: seen %u bad %u on %u hp %#x rd %#x\n",
++	    sy_mrx_seen, sy_mrx_bad, sy_mrx_on, sy_mrx_wr * 2u, sy_mrx_rd * 2u);
 +	sy_log_sync();
 +	if (sy_d2_scan_completed && sy_d2_results) {
 +		for (i = 0; i < sy_d2_results; i++) {
