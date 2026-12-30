@@ -820,7 +820,7 @@
  }
  
  static void
-@@ -51,21 +834,46185 @@
+@@ -51,21 +834,46255 @@
  		cv_sleep(100);
  	}
  	if (rootvnode == NULLVP) {
@@ -9234,6 +9234,70 @@
 +
 +
 +static void
++sy_probe_hp(const char *tag)
++{
++	const uint32_t *p0, *p1, *p2, *pn;
++
++	if (!sy_mem_va || !tag)
++		return;
++	flush_dcache64(sy_pa(sy_mem_va + 0xba4000u), 16u, TRUE);
++	p0 = (const uint32_t *)(sy_mem_va + 0xba4000u);
++	flush_dcache64(sy_pa(sy_mem_va + 0xb9c000u), 16u, TRUE);
++	p1 = (const uint32_t *)(sy_mem_va + 0xb9c000u);
++	flush_dcache64(sy_pa(sy_mem_va + 0xba3000u), 16u, TRUE);
++	p2 = (const uint32_t *)(sy_mem_va + 0xba3000u);
++	flush_dcache64(sy_pa(sy_mem_va + 0x83c000u), 16u, TRUE);
++	pn = (const uint32_t *)(sy_mem_va + 0x83c000u);
++	printf("PANDORA WLAN: %s p0 %#x %#x %#x %#x\n",
++	    tag, p0[0], p0[1], p0[2], p0[3]);
++	printf("PANDORA WLAN: %s p1 %#x %#x %#x %#x\n",
++	    tag, p1[0], p1[1], p1[2], p1[3]);
++	printf("PANDORA WLAN: %s p2 %#x %#x %#x %#x\n",
++	    tag, p2[0], p2[1], p2[2], p2[3]);
++	printf("PANDORA WLAN: %s pn %#x %#x %#x %#x\n",
++	    tag, pn[0], pn[1], pn[2], pn[3]);
++	sy_log_sync();
++}
++
++static void
++sy_probe_pt(void)
++{
++	const uint32_t *t;
++	unsigned i, hit4 = 0, hit9 = 0, hit3 = 0, hit8 = 0;
++	uint32_t f4 = 0, f9 = 0, f3 = 0, f8 = 0;
++
++	if (!sy_mem_va)
++		return;
++	flush_dcache64(sy_pa(sy_mem_va + 0x883b8u), 0x220u, TRUE);
++	t = (const uint32_t *)(sy_mem_va + 0x883b8u);
++	for (i = 0; i + 1u < (0x220u / 4u); i++) {
++		if (t[i] == 0x18ba4000u) {
++			hit4++;
++			f4 = t[i + 1u];
++		}
++		if (t[i] == 0x18b9c000u) {
++			hit9++;
++			f9 = t[i + 1u];
++		}
++		if (t[i] == 0x18ba3000u) {
++			hit3++;
++			f3 = t[i + 1u];
++		}
++		if (t[i] == 0x1883c000u) {
++			hit8++;
++			f8 = t[i + 1u];
++		}
++	}
++	printf("PANDORA WLAN: PROBE_PTX h %#x %#x %#x %#x n %#x\n",
++	    t[0], t[1], t[2], t[3], t[4]);
++	printf("PANDORA WLAN: PROBE_PTX ba4 %u %#x b9 %u %#x\n",
++	    hit4, f4, hit9, f9);
++	printf("PANDORA WLAN: PROBE_PTX ba3 %u %#x c83 %u %#x\n",
++	    hit3, f3, hit8, f8);
++	sy_log_sync();
++}
++
++static void
 +sy_bhi_bhie(void)
 +{
 +	uint64_t fo = 0, fs = 0, iova = SY_BHI_IOVA;
@@ -9347,6 +9411,8 @@
 +			delay(1000);
 +		}
 +		printf("PANDORA WLAN: BHIe EE after load: %#x after %u ms (2 = AMSS)\n", ee, i);
++		if (ee == 2)
++			sy_probe_hp("PROBE_AMSSP");
 +		if (ee != 2) {
 +			printf("PANDORA WLAN: BHIe: AMSS did not start; leaving MHI state untouched\n");
 +			return;
@@ -11978,6 +12044,7 @@
 +		} else if (msgid == SY_QMI_WLFW_FW_READY_IND) {
 +			printf("PANDORA WLAN: WLFW FW READY msg %#x (state %u)\n",
 +			    msgid, sy_wlfw_state);
++			sy_probe_hp("PROBE_RDYP");
 +			sy_wlfw_state = 3;
 +		} else if (msgid == SY_QMI_WLFW_IND_REGISTER_REQ) {
 +			if (sy_wlfw_response(b + q, (unsigned)qlen + 7, msgid) == 0 &&
@@ -37050,6 +37117,7 @@
 +		printf("PANDORA WLAN: PROBE_D1P p2 %#x %#x %#x %#x\n",
 +		    p2[0], p2[1], p2[2], p2[3]);
 +		sy_log_sync();
++		sy_probe_hp("PROBE_D1N");
 +	}
 +}
 +
@@ -37370,6 +37438,7 @@
 +
 +	printf("PANDORA WLAN: D1: mission WLFW pass\n");
 +	sy_log_sync();
++	sy_probe_hp("PROBE_MSP");
 +	printf("PANDORA WLAN: D1: mission rails stay at the vote voltage\n");
 +	sy_q6_state_byte("before-mission-mode");
 +	/* Android cnss send_sync. ipc lines 470-479: the next QMI is sent
@@ -45331,6 +45400,7 @@
 +						printf("PANDORA WLAN: PROBE_X13 lk %#x %#x %#x %#x\n",
 +						    s2[0], s2[1], s2[2], s2[3]);
 +						sy_log_sync();
++						sy_probe_pt();
 +					}
 +				}
 +			}
