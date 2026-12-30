@@ -820,7 +820,7 @@
  }
  
  static void
-@@ -51,21 +834,46105 @@
+@@ -51,21 +834,46133 @@
  		cv_sleep(100);
  	}
  	if (rootvnode == NULLVP) {
@@ -45251,6 +45251,34 @@
 +					fp = (const uint32_t *)(sy_mem_va + 0xba4000u);
 +					printf("PANDORA WLAN: PROBE_X7 failpg %#x %#x %#x %#x\n",
 +					    fp[0], fp[1], fp[2], fp[3]);
++					sy_log_sync();
++				}
++				{
++					const uint32_t *st, *arr, *slot;
++					unsigned n;
++					uint32_t host[16];
++
++					flush_dcache64(sy_pa(sy_mem_va + 0x80000u + 0x176520u), 32u, TRUE);
++					st = (const uint32_t *)(sy_mem_va + 0x80000u + 0x176520u);
++					printf("PANDORA WLAN: PROBE_X8 pst %#x %#x %#x %#x %#x %#x %#x %#x\n",
++					    st[0], st[1], st[2], st[3], st[4], st[5], st[6], st[7]);
++					sy_log_sync();
++					flush_dcache64(sy_pa(sy_mem_va + 0x80000u + 0x176540u), 0x300u, TRUE);
++					for (n = 0; n < 16u; n++) {
++						slot = (const uint32_t *)(sy_mem_va + 0x80000u + 0x176540u + n * 0x30u);
++						host[n] = slot[4];
++					}
++					printf("PANDORA WLAN: PROBE_X9 h0 %#x %#x %#x %#x %#x %#x %#x %#x\n",
++					    host[0], host[1], host[2], host[3], host[4], host[5], host[6], host[7]);
++					printf("PANDORA WLAN: PROBE_X9 h1 %#x %#x %#x %#x %#x %#x %#x %#x\n",
++					    host[8], host[9], host[10], host[11], host[12], host[13], host[14], host[15]);
++					sy_log_sync();
++					flush_dcache64(sy_pa(sy_mem_va + 0x80000u + 0x1764c0u), 64u, TRUE);
++					arr = (const uint32_t *)(sy_mem_va + 0x80000u + 0x1764c0u);
++					printf("PANDORA WLAN: PROBE_X10 a0 %#x %#x %#x %#x %#x %#x %#x %#x\n",
++					    arr[0], arr[1], arr[2], arr[3], arr[4], arr[5], arr[6], arr[7]);
++					printf("PANDORA WLAN: PROBE_X10 a1 %#x %#x %#x %#x %#x %#x %#x %#x\n",
++					    arr[8], arr[9], arr[10], arr[11], arr[12], arr[13], arr[14], arr[15]);
 +					sy_log_sync();
 +				}
 +			}
