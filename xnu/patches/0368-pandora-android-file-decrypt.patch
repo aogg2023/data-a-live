@@ -1,0 +1,202 @@
+diff --git a/bsd/dev/sweet_ufs.c b/bsd/dev/sweet_ufs.c
+--- a/bsd/dev/sweet_ufs.c
++++ b/bsd/dev/sweet_ufs.c
+@@ -172,12 +172,19 @@
+ static bool ice_ready;
+ static uint8_t ice_meta[100];
+ static bool ice_meta_ok;
++static uint8_t ice_ce[100];
++static bool ice_ce_ok;
+ static uint32_t ice_dun_l, ice_dun_h;
++static uint8_t ice_slot;
+ static bool ice_use_crypto;
++static uint64_t ice_ce_lba;
++static uint64_t ice_ce_dun;
++static bool ice_ce_armed;
+ static bool pandora_plain_lba(uint64_t lba);
+ static bool pandora_fw_plain(uint64_t rel);
+ static void pandora_ice_start(void);
+ static void pandora_ice_probe_f2fs(void);
++static void pandora_ice_probe_jpeg(void);
+ static void pandora_data_register(void);
+ extern void pandora_scm_config_ice_key(uint32_t slot, uint64_t key_pa, uint32_t key_len,
+     uint64_t extra_pa, uint64_t *a0, uint64_t *a1);
+@@ -503,7 +510,7 @@
+ 	/* Live ufshcd_queuecommand: DW0 byte0=cci, DW0 bit23=enable_crypto,
+ 	 * DW1=dunl, DW3=dunu. DUN is userdata 4 KiB block index. */
+ 	if (ice_use_crypto) {
+-		utrd->dw0 |= (1u << 23);
++		utrd->dw0 |= (1u << 23) | ice_slot;
+ 		utrd->dw1 = ice_dun_l;
+ 		utrd->dw3 = ice_dun_h;
+ 	}
+@@ -637,9 +644,16 @@
+ 	}
+ #if defined(PANDORA)
+ 	ice_use_crypto = false;
++	ice_slot = 0;
+ 	if (ice_ready && fx_part_blocks && lba >= fx_part_first &&
+ 	    lba < fx_part_first + fx_part_blocks && !pandora_plain_lba(lba)) {
+-		uint64_t dun = lba - fx_part_first;
++		uint64_t rel = lba - fx_part_first;
++		uint64_t dun = rel;
++		ice_slot = 0;
++		if (ice_ce_armed && ice_ce_ok && rel == ice_ce_lba) {
++			dun = ice_ce_dun;
++			ice_slot = 1;
++		}
+ 		ice_dun_l = (uint32_t)dun;
+ 		ice_dun_h = (uint32_t)(dun >> 32);
+ 		ice_use_crypto = true;
+@@ -1785,6 +1799,16 @@
+ 	memcpy(ice_meta, blob, 100);
+ 	ice_meta_ok = true;
+ 	printf("PANDORA ICE: metadata ephemeral key loaded, 100 bytes\n");
++	blob = NULL;
++	size = 0;
++	if (SecureDTGetProperty(chosen, "pandora-ice-ce", (void const **)&blob, &size) == kSuccess &&
++	    size == 100) {
++		memcpy(ice_ce, blob, 100);
++		ice_ce_ok = true;
++		printf("PANDORA ICE: CE ephemeral key loaded, 100 bytes\n");
++	} else {
++		printf("PANDORA ICE: no 100-byte pandora-ice-ce in /chosen\n");
++	}
+ }
+ static int
+ pandora_ice_enable(void)
+@@ -1865,6 +1889,36 @@
+ 	ice_wr(0x4040, 0x80000300u | 8u);
+ 	return 0;
+ }
++static int
++pandora_ice_program_ce(void)
++{
++	uint64_t a0 = 0, a1 = 0;
++	uint8_t *key = (uint8_t *)(su.dma + DMA_ICEKEY);
++	uint64_t *extra = (uint64_t *)(su.dma + DMA_SCMEXTRA);
++	uint32_t cfg = 0x4040u + (1u << 7);
++	if (!ice_ce_ok) {
++		return ENOENT;
++	}
++	ice_wr(cfg, 0);
++	bzero(key, 128);
++	memcpy(key, ice_ce, 100);
++	bzero(extra, 64);
++	extra[0] = 0;
++	extra[1] = 0;
++	extra[2] = 0;
++	clean_dcache64((addr64_t)(su.dma_pa + DMA_ICEKEY), 128, TRUE);
++	clean_dcache64((addr64_t)(su.dma_pa + DMA_SCMEXTRA), 64, TRUE);
++	pandora_scm_config_ice_key(1, su.dma_pa + DMA_ICEKEY, 100,
++	    su.dma_pa + DMA_SCMEXTRA, &a0, &a1);
++	bzero(ice_ce, sizeof(ice_ce));
++	bzero(key, 128);
++	printf("PANDORA ICE: config_set slot1 a0=0x%llx a1=0x%llx\n", a0, a1);
++	if (a0 != 0) {
++		return EIO;
++	}
++	ice_wr(cfg, 0x80000300u | 8u);
++	return 0;
++}
+ static void
+ pandora_ice_start(void)
+ {
+@@ -1875,6 +1929,9 @@
+ 	}
+ 	if (pandora_ice_program_meta()) {
+ 		return;
++	}
++	if (pandora_ice_program_ce()) {
++		printf("PANDORA ICE: CE slot1 not programmed\n");
+ 	}
+ 	hce = ufs_rd(REG_HCE);
+ 	ufs_wr(REG_HCE, hce | 2u);      /* CRYPTO_GENERAL_ENABLE, live hba_enable writes 3 */
+@@ -2030,6 +2087,79 @@
+ 	    error, b[1024], b[1025], b[1026], b[1027]);
+ 	lck_mtx_unlock(&sweet_ufs_lock);
+ }
++static uint32_t
++pandora_le32(const uint8_t *b, unsigned off)
++{
++	return (uint32_t)b[off] | ((uint32_t)b[off + 1] << 8) |
++	    ((uint32_t)b[off + 2] << 16) | ((uint32_t)b[off + 3] << 24);
++}
++static void
++pandora_ice_probe_jpeg(void)
++{
++	const uint8_t *b;
++	uint8_t ssa_blk[4096];
++	uint32_t ssa, main_blk, segs_ssa, scan_n, i, data0 = 0, node_blk = 0;
++	int error;
++	if (!ice_ready || !ice_ce_ok || !fx_part_blocks) {
++		printf("PANDORA ICE: skip jpeg probe ice_ready=%d ce=%d\n", ice_ready, ice_ce_ok);
++		return;
++	}
++	lck_mtx_lock(&sweet_ufs_lock);
++	error = ufs_read_blocks(fx_part_first, 1);
++	b = (const uint8_t *)(su.dma + DMA_BOUNCE);
++	if (error || pandora_le32(b, 1024) != 0xf2f52010u) {
++		printf("PANDORA ICE: jpeg probe no f2fs magic\n");
++		lck_mtx_unlock(&sweet_ufs_lock);
++		return;
++	}
++	ssa = pandora_le32(b, 1024 + 88);
++	main_blk = pandora_le32(b, 1024 + 92);
++	segs_ssa = pandora_le32(b, 1024 + 64);
++	scan_n = segs_ssa * 512u;
++	if (scan_n > 1024u) {
++		scan_n = 1024u;
++	}
++	for (i = 0; i < scan_n; i++) {
++		unsigned off;
++		error = ufs_read_blocks(fx_part_first + ssa + i, 1);
++		if (error) {
++			continue;
++		}
++		memcpy(ssa_blk, (const void *)(su.dma + DMA_BOUNCE), 4096);
++		for (off = 0; off < 512u * 7u; off += 7u) {
++			if (pandora_le32(ssa_blk, off) != 918676u) {
++				continue;
++			}
++			node_blk = main_blk + i * 512u + (off / 7u);
++			error = ufs_read_blocks(fx_part_first + node_blk, 1);
++			if (error) {
++				continue;
++			}
++			b = (const uint8_t *)(su.dma + DMA_BOUNCE);
++			if (pandora_le32(b, 4072) == 918676u && pandora_le32(b, 4076) == 918676u) {
++				data0 = pandora_le32(b, 396);
++				break;
++			}
++		}
++		if (data0) {
++			break;
++		}
++	}
++	if (!data0) {
++		printf("PANDORA ICE: jpeg nid 918676 not found in SSA\n");
++		lck_mtx_unlock(&sweet_ufs_lock);
++		return;
++	}
++	ice_ce_lba = data0;
++	ice_ce_dun = 918676ull << 32;
++	ice_ce_armed = true;
++	error = ufs_read_blocks(fx_part_first + data0, 1);
++	b = (const uint8_t *)(su.dma + DMA_BOUNCE);
++	printf("PANDORA ICE: jpeg data lba %u node %u read %d magic %02x%02x%02x%02x\n",
++	    data0, node_blk, error, b[0], b[1], b[2], b[3]);
++	ice_ce_armed = false;
++	lck_mtx_unlock(&sweet_ufs_lock);
++}
+ #endif /* PANDORA */
+ static int
+ sweet_ufs_init(void)
+@@ -2181,6 +2311,7 @@
+ 	pandora_cachevol_start();
+ 	pandora_ice_start();
+ 	pandora_ice_probe_f2fs();
++	pandora_ice_probe_jpeg();
+ 	pandora_data_register();
+ #endif
+ 	printf("SWEET UFS: \"%s\" on LUN %u: first block 0x%llx, %llu MiB, %s, DMA at 0x%llx\n",
