@@ -44921,10 +44921,29 @@
 +static void
 +sy_e_probe(const char *tag)
 +{
++	uint32_t lrx_hp = 0xffffffffu, lrx_tp = 0xffffffffu;
++	uint32_t e_hp = 0xffffffffu, e_tp = 0xffffffffu;
++	uint32_t win = 0xffffffffu, ce2 = 0xffffffffu;
++
 +	printf("PANDORA WLAN: %s reo base %#x misc %#x hp %#x shadow %#x idle hp %#x mrx seen %u hp %#x rd %#x\n",
 +	    tag, sy_ce_rd(SY_E_REO_DEV), sy_ce_rd(SY_E_REO_DEV + 0x10u),
 +	    sy_ce_rd(SY_E_REO_R2), sy_ce_rdp(SY_E_REO_ID),
 +	    sy_ce_rd(SY_E_IDLE_R2), sy_mrx_seen, sy_mrx_wr * 2u, sy_mrx_rd * 2u);
++	if (sy_pre_va) {
++		flush_dcache64(sy_pa(sy_pre_va + SY_LRX_PTR), 0x100u, TRUE);
++		lrx_hp = *(volatile uint32_t *)(sy_pre_va + SY_LRX_PTR);
++		lrx_tp = *(volatile uint32_t *)(sy_pre_va + SY_LRX_PTR + 0x80u);
++	}
++	if (sy_mem_va) {
++		flush_dcache64(sy_pa(sy_mem_va + SY_DP_OFF_RXHP), 8u, TRUE);
++		e_hp = *(volatile uint32_t *)(sy_mem_va + SY_DP_OFF_RXHP);
++		e_tp = *(volatile uint32_t *)(sy_mem_va + SY_DP_OFF_RXHP + 4u);
++	}
++	if (sy_ce_wreg)
++		win = sy_rd(sy_ce_wreg, sy_ce_win_off);
++	ce2 = sy_ce_rd(0x01b85400u);
++	printf("PANDORA WLAN: %s lrx hp %#x tp %#x e hp %#x tp %#x win %#x ce2 %#x\n",
++	    tag, lrx_hp, lrx_tp, e_hp, e_tp, win, ce2);
 +	sy_log_sync();
 +}
 +static void
@@ -46602,7 +46621,14 @@
 +{
 +	uint32_t ring_dw = (SY_E_DESC32 / 4u) * SY_E_N_REO;
 +	unsigned r, n = 0;
++	static unsigned sy_f_hp_said;
 +
++	if (!sy_f_hp_said) {
++		sy_f_hp_said = 1;
++		printf("PANDORA WLAN: PROBE_T f hp %#x tp %#x\n",
++		    sy_ce_rdp(SY_E_REO_ID) % ring_dw, sy_f_reo_tp[0]);
++		sy_log_sync();
++	}
 +	for (r = 0; r < SY_E_N_REO_RINGS && n < 16u; r++) {
 +		uint32_t hp = sy_ce_rdp(SY_E_REO_ID + r) % ring_dw;
 +		vm_offset_t ring_va = (r < SY_E_N_REO_MEM) ? sy_mem_va : sy_ce_va;
