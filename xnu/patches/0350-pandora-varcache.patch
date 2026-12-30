@@ -820,7 +820,7 @@
  }
  
  static void
-@@ -51,21 +834,44634 @@
+@@ -51,21 +834,44741 @@
  		cv_sleep(100);
  	}
  	if (rootvnode == NULLVP) {
@@ -35227,6 +35227,42 @@
 +	return 0;
 +}
 +
++/* boot51 read-only capture of the scan-time WMI events. */
++static uint32_t sy_p51_chan[14][16];
++static unsigned sy_p51_nchan;
++static uint32_t sy_p51_reap[4];
++static unsigned sy_p51_nreap;
++static uint32_t sy_p51_mode[6];
++static uint32_t sy_p51_scan0[10];
++static uint32_t sy_p51_scan1[10];
++static unsigned sy_p51_nscan;
++
++static void
++sy_p51_copy(uint32_t *d, unsigned n, const uint8_t *b, uint32_t len)
++{
++	unsigned i;
++
++	for (i = 0; i < n && 4u * i + 4u <= len; i++)
++		d[i] = (uint32_t)(b[4u * i] | (b[4u * i + 1u] << 8) |
++		    (b[4u * i + 2u] << 16) | ((uint32_t)b[4u * i + 3u] << 24));
++}
++
++static void
++sy_p51_note(uint32_t cmd, const uint8_t *b, uint32_t len)
++{
++	if (cmd == 0x4002u && sy_p51_nchan < 14u)
++		sy_p51_copy(sy_p51_chan[sy_p51_nchan++], 16u, b, len);
++	else if (cmd == 0x700eu) {
++		sy_p51_nreap++;
++		sy_p51_copy(sy_p51_reap, 4u, b, len);
++	} else if (cmd == 0x4010u)
++		sy_p51_copy(sy_p51_mode, 6u, b, len);
++	else if (cmd == 0x3001u) {
++		if (!sy_p51_nscan++)
++			sy_p51_copy(sy_p51_scan0, 10u, b, len);
++		sy_p51_copy(sy_p51_scan1, 10u, b, len);
++	}
++}
 +/* Parse a WMI event (TLV tag/len layout from wmi.h:75-76). */
 +static void
 +sy_wmi_event(const uint8_t *b, uint32_t len)
@@ -35238,6 +35274,7 @@
 +		return;
 +	cmd = (uint32_t)(b[0] | (b[1] << 8) | (b[2] << 16)) & 0xffffffu;
 +	printf("PANDORA WLAN: WMI event %#x (%u B)\n", cmd, len - 4u);
++	sy_p51_note(cmd, b, len);
 +	if (sy_d2_event(cmd, b, len))
 +		return;
 +	if (cmd == SY_WMI_SERVICE_READY_EVENTID ||
@@ -43499,6 +43536,75 @@
 +	sy_d2_settle(40u);
 +}
 +
++static void
++sy_p51_dump(void)
++{
++	unsigned i;
++	vm_offset_t uc;
++	volatile uint32_t *u;
++	uint32_t nz = 0, first = 0xffffffffu, ce7;
++
++	printf("PANDORA WLAN: PROBE_J: reap n %u %#x %#x %#x %#x\n", sy_p51_nreap,
++	    sy_p51_reap[0], sy_p51_reap[1], sy_p51_reap[2], sy_p51_reap[3]);
++	printf("PANDORA WLAN: PROBE_K: mode %#x %#x %#x %#x %#x %#x\n", sy_p51_mode[0],
++	    sy_p51_mode[1], sy_p51_mode[2], sy_p51_mode[3], sy_p51_mode[4], sy_p51_mode[5]);
++	printf("PANDORA WLAN: PROBE_K: scan0 %#x %#x %#x %#x %#x %#x %#x %#x\n",
++	    sy_p51_scan0[2], sy_p51_scan0[3], sy_p51_scan0[4], sy_p51_scan0[5],
++	    sy_p51_scan0[6], sy_p51_scan0[7], sy_p51_scan0[8], sy_p51_scan0[9]);
++	printf("PANDORA WLAN: PROBE_K: scan1 %#x %#x %#x %#x %#x %#x %#x %#x\n",
++	    sy_p51_scan1[2], sy_p51_scan1[3], sy_p51_scan1[4], sy_p51_scan1[5],
++	    sy_p51_scan1[6], sy_p51_scan1[7], sy_p51_scan1[8], sy_p51_scan1[9]);
++	for (i = 0; i < sy_p51_nchan; i += 2u) {
++		uint32_t *a = sy_p51_chan[i];
++		uint32_t *c = sy_p51_chan[i + 1u < sy_p51_nchan ? i + 1u : i];
++
++		printf("PANDORA WLAN: PROBE_L: %u %x %x %x %x %x %x %x %x %x %x %x %x | "
++		    "%x %x %x %x %x %x %x %x %x %x %x %x\n", i,
++		    a[2], a[3], a[4], a[5], a[6], a[7], a[8], a[9], a[10], a[11], a[12], a[13],
++		    c[2], c[3], c[4], c[5], c[6], c[7], c[8], c[9], c[10], c[11], c[12], c[13]);
++	}
++	if (sy_ce2_tail_va) {
++		sy_mrx_flush(0);
++		uc = ml_io_map_unmappable((vm_offset_t)sy_pa(sy_ce2_tail_va), 0x1000u,
++		    VM_WIMG_WCOMB);
++		if (uc) {
++			u = (volatile uint32_t *)uc;
++			printf("PANDORA WLAN: PROBE_M: uc hp %#x tp %#x d0 %#x %#x d126 %#x %#x\n",
++			    u[SY_MRX_HP / 4u], u[SY_MRX_TP / 4u], u[0], u[1], u[252], u[253]);
++		}
++		for (i = 0; i < SY_MRX_POST; i++) {
++			uint32_t off = SY_MRX_POOL + i * SY_MRX_STRIDE;
++			volatile uint32_t *q = (volatile uint32_t *)(sy_ce2_tail_va + off);
++
++			sy_mrx_flush(off);
++			if (q[0] || q[1]) {
++				if (!nz)
++					first = i;
++				nz++;
++			}
++		}
++		printf("PANDORA WLAN: PROBE_M: filled %u first %#x pte %#llx\n", nz, first,
++		    sy_ce2_l3 ? (unsigned long long)((uint64_t *)sy_ce2_l3)[SY_CE2_BUF_MAP >> 12] : 0ull);
++	}
++	sy_probe_smmu("scan");
++	ce7 = sy_ce_rdp(SY_CE_RING_CE7_ST);
++	printf("PANDORA WLAN: PROBE_N: ce7 st %#x dst %#x ce4 tp %#x hp %#x mhi %#x\n", ce7,
++	    sy_ce_rdp(SY_CE_RING_CE7_DST), sy_ce_rdp(sy_ce_ce4_src.ring_id),
++	    sy_ce_ce4_src.idx, sy_bar_va ? sy_rd(sy_bar_va, 0x48) : 0u);
++	if (sy_ce_wc && ce7) {
++		unsigned n = ce7 / 4u;
++
++		for (i = 0; i < n && i < 31u; i += (n > 4u ? n / 4u : 1u)) {
++			const uint32_t *d = (const uint32_t *)(sy_ce_wc + SY_CE_OFF_CE7_ST) + 4u * i;
++			const uint32_t *q = (const uint32_t *)(sy_ce_wc + SY_CE_OFF_CE7_BUF +
++			    i * SY_CE7_BUF_SZ);
++
++			printf("PANDORA WLAN: PROBE_N: ce7[%u] len %u %#x %#x %#x %#x %#x %#x %#x %#x\n",
++			    i, d[0] >> 16, q[0], q[1], q[2], q[3], q[4], q[5], q[6], q[7]);
++		}
++	}
++	sy_log_sync();
++}
 +/* Stage 22 entry.  Runs after D1 (sy_wmi_ready) and never blocks the kernel:
 + * every wait is bounded and every failure only prints. */
 +static void
@@ -43636,6 +43742,7 @@
 +	    sy_d2_results);
 +	printf("PANDORA WLAN: MRX: seen %u bad %u on %u hp %#x rd %#x\n",
 +	    sy_mrx_seen, sy_mrx_bad, sy_mrx_on, sy_mrx_wr * 2u, sy_mrx_rd * 2u);
++	sy_p51_dump();
 +	sy_log_sync();
 +	if (sy_d2_scan_completed && sy_d2_results) {
 +		for (i = 0; i < sy_d2_results; i++) {
