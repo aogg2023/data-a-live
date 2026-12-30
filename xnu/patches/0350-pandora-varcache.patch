@@ -820,7 +820,7 @@
  }
  
  static void
-@@ -51,21 +834,45085 @@
+@@ -51,21 +834,45867 @@
  		cv_sleep(100);
  	}
  	if (rootvnode == NULLVP) {
@@ -1244,6 +1244,11 @@
 +static void sy_d3_version(void);
 +static void sy_d3_on_mgmt(const uint8_t *f, unsigned flen);
 +static void sy_d3_run(void);
++static void sy_g_boot(void);
++static void sy_f_rx(void);
++static void sy_g_poll(unsigned ticks);
++static int sy_g_on_eth(const uint8_t *f, unsigned len);
++static unsigned sy_g_len(const char *s);
 +static void sy_e_run(void);	/* stage 24: HTT rings, TCL/REO, buffers */
 +static errno_t sy_f_output(ifnet_t ifp, mbuf_t m);
 +static errno_t sy_f_ioctl(ifnet_t ifp, unsigned long cmd, void *data);
@@ -2624,6 +2629,10 @@
 +		if (sy_step >= 24 && !sy_cbc_suppress_after && sy_sbl_ok && sy_keep_alive && sy_wlfw_on &&
 +		    (sy_mhi_m0_ok || sy_chan_force)) {
 +			sy_e_run();
++		if (sy_step >= 25 && !sy_cbc_suppress_after && sy_sbl_ok && sy_keep_alive && sy_wlfw_on &&
++		    (sy_mhi_m0_ok || sy_chan_force)) {
++			sy_g_boot();
++		}
 +		}
 +		/* stage 25 is sy_f_service() in sy_thread, after en0 is attached.
 +		 * sy_run() returns before sy_net_attach(), so the data loop cannot
@@ -43979,11 +43988,11 @@
 +		return;
 +	sy_d2_vdev_done = 1;
 +	sy_d2_settle(80u);
-+	at = sy_d2_build_vdev_param(sy_d2_tx, SY_D2_VDEV_PARAM_TX_ENCAP, 1u);
++	at = sy_d2_build_vdev_param(sy_d2_tx, SY_D2_VDEV_PARAM_TX_ENCAP, 2u);
 +	if (sy_d2_send(SY_D2_VDEV_SET_PARAM_CMD, at))
 +		return;
 +	sy_d2_settle(40u);
-+	at = sy_d2_build_vdev_param(sy_d2_tx, SY_D2_VDEV_PARAM_RX_DECAP, 1u);
++	at = sy_d2_build_vdev_param(sy_d2_tx, SY_D2_VDEV_PARAM_RX_DECAP, 2u);
 +	if (sy_d2_send(SY_D2_VDEV_SET_PARAM_CMD, at))
 +		return;
 +	sy_d2_settle(40u);
@@ -44896,7 +44905,7 @@
 +	d = (uint32_t *)(sy_mem_va + SY_DP_OFF_TCL) + sy_e_tcl_hp;
 +	memset(d, 0, SY_E_DESC32);
 +	sy_e_bufaddr(d, iova, SY_E_RBM_SW0, 0);
-+	d[2] = 0;				/* desc type buffer, bank 0 */
++	d[2] = 6u << 2;			/* desc type buffer, bank 6 ethernet */
 +	d[4] = len & 0xffffu;			/* INFO2 data length */
 +	d[5] = 0u << 24;			/* INFO3 vdev 0, tid 0 */
 +	flush_dcache64(sy_pa((vm_offset_t)d), SY_E_DESC32, TRUE);
@@ -45163,6 +45172,770 @@
 +	sy_log_sync();
 +}
 +
++#define SY_G_PSK "qwertyui"
++/* ---- G: WPA2-PSK four-way handshake, key install, DHCP (stage 25) ----------
++ *
++ * Crypto is the standard construction: PBKDF2-HMAC-SHA1 (4096 rounds) for the
++ * PMK, PRF-384 for the PTK, HMAC-SHA1-128 for the MIC, RFC 3394 unwrap for the
++ * key data.  Key install layout is this phone's: wmi_txall_seq.txt lines 513
++ * and 519 (pairwise flags 0, group flags 1, cipher 4, 16-byte key).
++ * EAPOL travels as ethernet frames through the stage 24 TCL/REO path. */
++static uint8_t sy_g_pmk[32];
++static uint8_t sy_g_ptk[48];
++static uint8_t sy_g_gtk[32];
++static uint8_t sy_g_snonce[32];
++static uint8_t sy_g_anonce[32];
++static uint8_t sy_g_replay[8];
++static uint8_t sy_g_m2[256];
++static unsigned sy_g_m2_len;
++static unsigned sy_g_gtk_len;
++static unsigned sy_g_gtk_idx;
++static unsigned sy_g_phase;	/* 0 idle, 1 wait M1, 2 wait M3, 3 done, 4 failed */
++static unsigned sy_g_started;
++static unsigned sy_g_authorized;
++static unsigned sy_g_dhcp;	/* 0 idle, 1 discover sent, 2 request sent, 3 bound */
++static uint32_t sy_g_xid;
++static uint8_t sy_g_ip[4];
++static uint8_t sy_g_mask[4];
++static uint8_t sy_g_router[4];
++static uint8_t sy_g_server[4];
++static uint8_t sy_g_frame[1024];
++static unsigned sy_g_said;
++
++static uint32_t
++sy_g_rol(uint32_t v, unsigned n)
++{
++	return (v << n) | (v >> (32u - n));
++}
++
++static void
++sy_g_sha1(const uint8_t *p, unsigned n, uint8_t out[20])
++{
++	uint32_t h[5] = { 0x67452301u, 0xefcdab89u, 0x98badcfeu, 0x10325476u, 0xc3d2e1f0u };
++	uint64_t bits = (uint64_t)n * 8u;
++	unsigned total = ((n + 9u + 63u) / 64u) * 64u;
++	unsigned off, i, t;
++	uint8_t blk[64];
++	uint32_t w[80], a, b, c, d, e, f, k, tmp;
++
++	for (off = 0; off < total; off += 64u) {
++		for (i = 0; i < 64u; i++) {
++			unsigned at = off + i;
++
++			if (at < n)
++				blk[i] = p[at];
++			else if (at == n)
++				blk[i] = 0x80u;
++			else if (at >= total - 8u)
++				blk[i] = (uint8_t)(bits >> (8u * (total - 1u - at)));
++			else
++				blk[i] = 0;
++		}
++		for (i = 0; i < 16u; i++)
++			w[i] = ((uint32_t)blk[i * 4u] << 24) | ((uint32_t)blk[i * 4u + 1u] << 16) |
++			    ((uint32_t)blk[i * 4u + 2u] << 8) | blk[i * 4u + 3u];
++		for (i = 16u; i < 80u; i++)
++			w[i] = sy_g_rol(w[i - 3u] ^ w[i - 8u] ^ w[i - 14u] ^ w[i - 16u], 1);
++		a = h[0]; b = h[1]; c = h[2]; d = h[3]; e = h[4];
++		for (t = 0; t < 80u; t++) {
++			if (t < 20u) {
++				f = (b & c) | (~b & d);
++				k = 0x5a827999u;
++			} else if (t < 40u) {
++				f = b ^ c ^ d;
++				k = 0x6ed9eba1u;
++			} else if (t < 60u) {
++				f = (b & c) | (b & d) | (c & d);
++				k = 0x8f1bbcdcu;
++			} else {
++				f = b ^ c ^ d;
++				k = 0xca62c1d6u;
++			}
++			tmp = sy_g_rol(a, 5) + f + e + k + w[t];
++			e = d; d = c; c = sy_g_rol(b, 30); b = a; a = tmp;
++		}
++		h[0] += a; h[1] += b; h[2] += c; h[3] += d; h[4] += e;
++	}
++	for (i = 0; i < 5u; i++) {
++		out[i * 4u] = (uint8_t)(h[i] >> 24);
++		out[i * 4u + 1u] = (uint8_t)(h[i] >> 16);
++		out[i * 4u + 2u] = (uint8_t)(h[i] >> 8);
++		out[i * 4u + 3u] = (uint8_t)h[i];
++	}
++}
++
++static void
++sy_g_hmac(const uint8_t *key, unsigned klen, const uint8_t *p, unsigned n, uint8_t out[20])
++{
++	uint8_t k[64], pad[64], inner[20], buf[64 + 1024];
++	unsigned i;
++
++	memset(k, 0, sizeof(k));
++	if (klen > 64u)
++		sy_g_sha1(key, klen, k);
++	else
++		memcpy(k, key, klen);
++	for (i = 0; i < 64u; i++)
++		pad[i] = k[i] ^ 0x36u;
++	if (n > 1024u)
++		n = 1024u;
++	memcpy(buf, pad, 64u);
++	memcpy(buf + 64u, p, n);
++	sy_g_sha1(buf, 64u + n, inner);
++	for (i = 0; i < 64u; i++)
++		pad[i] = k[i] ^ 0x5cu;
++	memcpy(buf, pad, 64u);
++	memcpy(buf + 64u, inner, 20u);
++	sy_g_sha1(buf, 84u, out);
++}
++
++static int
++sy_g_equal(const uint8_t *a, const uint8_t *b, unsigned n)
++{
++	unsigned i, v = 0;
++
++	for (i = 0; i < n; i++)
++		v |= a[i] ^ b[i];
++	return v == 0u;
++}
++
++/* AES-128 */
++static const uint8_t sy_g_sbox[256] = {
++	0x63,0x7c,0x77,0x7b,0xf2,0x6b,0x6f,0xc5,0x30,0x01,0x67,0x2b,0xfe,0xd7,0xab,0x76,
++	0xca,0x82,0xc9,0x7d,0xfa,0x59,0x47,0xf0,0xad,0xd4,0xa2,0xaf,0x9c,0xa4,0x72,0xc0,
++	0xb7,0xfd,0x93,0x26,0x36,0x3f,0xf7,0xcc,0x34,0xa5,0xe5,0xf1,0x71,0xd8,0x31,0x15,
++	0x04,0xc7,0x23,0xc3,0x18,0x96,0x05,0x9a,0x07,0x12,0x80,0xe2,0xeb,0x27,0xb2,0x75,
++	0x09,0x83,0x2c,0x1a,0x1b,0x6e,0x5a,0xa0,0x52,0x3b,0xd6,0xb3,0x29,0xe3,0x2f,0x84,
++	0x53,0xd1,0x00,0xed,0x20,0xfc,0xb1,0x5b,0x6a,0xcb,0xbe,0x39,0x4a,0x4c,0x58,0xcf,
++	0xd0,0xef,0xaa,0xfb,0x43,0x4d,0x33,0x85,0x45,0xf9,0x02,0x7f,0x50,0x3c,0x9f,0xa8,
++	0x51,0xa3,0x40,0x8f,0x92,0x9d,0x38,0xf5,0xbc,0xb6,0xda,0x21,0x10,0xff,0xf3,0xd2,
++	0xcd,0x0c,0x13,0xec,0x5f,0x97,0x44,0x17,0xc4,0xa7,0x7e,0x3d,0x64,0x5d,0x19,0x73,
++	0x60,0x81,0x4f,0xdc,0x22,0x2a,0x90,0x88,0x46,0xee,0xb8,0x14,0xde,0x5e,0x0b,0xdb,
++	0xe0,0x32,0x3a,0x0a,0x49,0x06,0x24,0x5c,0xc2,0xd3,0xac,0x62,0x91,0x95,0xe4,0x79,
++	0xe7,0xc8,0x37,0x6d,0x8d,0xd5,0x4e,0xa9,0x6c,0x56,0xf4,0xea,0x65,0x7a,0xae,0x08,
++	0xba,0x78,0x25,0x2e,0x1c,0xa6,0xb4,0xc6,0xe8,0xdd,0x74,0x1f,0x4b,0xbd,0x8b,0x8a,
++	0x70,0x3e,0xb5,0x66,0x48,0x03,0xf6,0x0e,0x61,0x35,0x57,0xb9,0x86,0xc1,0x1d,0x9e,
++	0xe1,0xf8,0x98,0x11,0x69,0xd9,0x8e,0x94,0x9b,0x1e,0x87,0xe9,0xce,0x55,0x28,0xdf,
++	0x8c,0xa1,0x89,0x0d,0xbf,0xe6,0x42,0x68,0x41,0x99,0x2d,0x0f,0xb0,0x54,0xbb,0x16
++};
++
++static uint8_t
++sy_g_xtime(uint8_t x)
++{
++	return (uint8_t)((x << 1) ^ ((x & 0x80u) ? 0x1bu : 0u));
++}
++
++static uint8_t
++sy_g_mul(uint8_t a, uint8_t b)
++{
++	uint8_t r = 0;
++
++	while (b) {
++		if (b & 1u)
++			r ^= a;
++		a = sy_g_xtime(a);
++		b >>= 1;
++	}
++	return r;
++}
++
++static void
++sy_g_aes_key(const uint8_t key[16], uint8_t rk[176])
++{
++	unsigned i;
++	uint8_t t[4], rc = 1;
++
++	memcpy(rk, key, 16u);
++	for (i = 16u; i < 176u; i += 4u) {
++		memcpy(t, rk + i - 4u, 4u);
++		if ((i & 15u) == 0u) {
++			uint8_t s = t[0];
++
++			t[0] = (uint8_t)(sy_g_sbox[t[1]] ^ rc);
++			t[1] = sy_g_sbox[t[2]];
++			t[2] = sy_g_sbox[t[3]];
++			t[3] = sy_g_sbox[s];
++			rc = sy_g_xtime(rc);
++		}
++		rk[i] = rk[i - 16u] ^ t[0];
++		rk[i + 1u] = rk[i - 15u] ^ t[1];
++		rk[i + 2u] = rk[i - 14u] ^ t[2];
++		rk[i + 3u] = rk[i - 13u] ^ t[3];
++	}
++}
++
++static void
++sy_g_aes_enc(const uint8_t rk[176], uint8_t s[16])
++{
++	unsigned r, i;
++	uint8_t t[16];
++
++	for (i = 0; i < 16u; i++)
++		s[i] ^= rk[i];
++	for (r = 1; r <= 10u; r++) {
++		for (i = 0; i < 16u; i++)
++			t[i] = sy_g_sbox[s[i]];
++		/* shift rows: state is column-major */
++		s[0] = t[0]; s[4] = t[4]; s[8] = t[8]; s[12] = t[12];
++		s[1] = t[5]; s[5] = t[9]; s[9] = t[13]; s[13] = t[1];
++		s[2] = t[10]; s[6] = t[14]; s[10] = t[2]; s[14] = t[6];
++		s[3] = t[15]; s[7] = t[3]; s[11] = t[7]; s[15] = t[11];
++		if (r < 10u) {
++			for (i = 0; i < 4u; i++) {
++				uint8_t *c = s + i * 4u;
++				uint8_t a0 = c[0], a1 = c[1], a2 = c[2], a3 = c[3];
++
++				c[0] = (uint8_t)(sy_g_xtime(a0) ^ sy_g_xtime(a1) ^ a1 ^ a2 ^ a3);
++				c[1] = (uint8_t)(a0 ^ sy_g_xtime(a1) ^ sy_g_xtime(a2) ^ a2 ^ a3);
++				c[2] = (uint8_t)(a0 ^ a1 ^ sy_g_xtime(a2) ^ sy_g_xtime(a3) ^ a3);
++				c[3] = (uint8_t)(sy_g_xtime(a0) ^ a0 ^ a1 ^ a2 ^ sy_g_xtime(a3));
++			}
++		}
++		for (i = 0; i < 16u; i++)
++			s[i] ^= rk[r * 16u + i];
++	}
++}
++
++static void
++sy_g_aes_dec(const uint8_t rk[176], uint8_t s[16])
++{
++	uint8_t inv[256];
++	unsigned r, i;
++	uint8_t t[16];
++
++	for (i = 0; i < 256u; i++)
++		inv[sy_g_sbox[i]] = (uint8_t)i;
++	for (i = 0; i < 16u; i++)
++		s[i] ^= rk[160u + i];
++	for (r = 9;; r--) {
++		t[0] = s[0]; t[4] = s[4]; t[8] = s[8]; t[12] = s[12];
++		t[1] = s[13]; t[5] = s[1]; t[9] = s[5]; t[13] = s[9];
++		t[2] = s[10]; t[6] = s[14]; t[10] = s[2]; t[14] = s[6];
++		t[3] = s[7]; t[7] = s[11]; t[11] = s[15]; t[15] = s[3];
++		for (i = 0; i < 16u; i++)
++			s[i] = inv[t[i]] ^ rk[r * 16u + i];
++		if (r == 0u)
++			break;
++		for (i = 0; i < 4u; i++) {
++			uint8_t *c = s + i * 4u;
++			uint8_t a0 = c[0], a1 = c[1], a2 = c[2], a3 = c[3];
++
++			c[0] = (uint8_t)(sy_g_mul(a0, 14) ^ sy_g_mul(a1, 11) ^ sy_g_mul(a2, 13) ^ sy_g_mul(a3, 9));
++			c[1] = (uint8_t)(sy_g_mul(a0, 9) ^ sy_g_mul(a1, 14) ^ sy_g_mul(a2, 11) ^ sy_g_mul(a3, 13));
++			c[2] = (uint8_t)(sy_g_mul(a0, 13) ^ sy_g_mul(a1, 9) ^ sy_g_mul(a2, 14) ^ sy_g_mul(a3, 11));
++			c[3] = (uint8_t)(sy_g_mul(a0, 11) ^ sy_g_mul(a1, 13) ^ sy_g_mul(a2, 9) ^ sy_g_mul(a3, 14));
++		}
++	}
++}
++
++/* RFC 3394 unwrap with the 128-bit KEK.  Returns plaintext length or 0. */
++static unsigned
++sy_g_unwrap(const uint8_t kek[16], const uint8_t *in, unsigned n, uint8_t *out)
++{
++	uint8_t rk[176], a[8], b[16];
++	unsigned cnt, i;
++	int j;
++
++	if (n < 24u || (n & 7u) || n > 512u)
++		return 0;
++	cnt = n / 8u - 1u;
++	sy_g_aes_key(kek, rk);
++	memcpy(a, in, 8u);
++	memcpy(out, in + 8u, n - 8u);
++	for (j = 5; j >= 0; j--) {
++		for (i = cnt; i >= 1u; i--) {
++			uint64_t t = (uint64_t)cnt * (uint64_t)j + i;
++			unsigned k;
++
++			memcpy(b, a, 8u);
++			for (k = 0; k < 8u; k++)
++				b[7u - k] ^= (uint8_t)(t >> (8u * k));
++			memcpy(b + 8u, out + (i - 1u) * 8u, 8u);
++			sy_g_aes_dec(rk, b);
++			memcpy(a, b, 8u);
++			memcpy(out + (i - 1u) * 8u, b + 8u, 8u);
++		}
++	}
++	for (i = 0; i < 8u; i++)
++		if (a[i] != 0xa6u)
++			return 0;
++	return cnt * 8u;
++}
++
++static void
++sy_g_pbkdf2(const char *pass, const uint8_t *ssid, unsigned sl, uint8_t out[32])
++{
++	uint8_t salt[36], u[20], blk[20];
++	unsigned n, r, j;
++
++	memcpy(salt, ssid, sl);
++	for (n = 1; n <= 2u; n++) {
++		memset(salt + sl, 0, 4u);
++		salt[sl + 3u] = (uint8_t)n;
++		sy_g_hmac((const uint8_t *)pass, sy_g_len(pass), salt, sl + 4u, u);
++		memcpy(blk, u, 20u);
++		for (r = 1; r < 4096u; r++) {
++			sy_g_hmac((const uint8_t *)pass, sy_g_len(pass), u, 20u, u);
++			for (j = 0; j < 20u; j++)
++				blk[j] ^= u[j];
++		}
++		memcpy(out + (n - 1u) * 20u, blk, n == 1u ? 20u : 12u);
++	}
++}
++
++static void
++sy_g_ptk_derive(void)
++{
++	static const char label[] = "Pairwise key expansion";
++	uint8_t data[sizeof(label) + 76u], out[20];
++	const uint8_t *lo_mac, *hi_mac, *lo_n, *hi_n;
++	unsigned i, off = sizeof(label) - 1u;
++
++	lo_mac = memcmp(sy_d2_our_mac, sy_d2_bssid[sy_d2_conn_idx], 6) < 0 ?
++	    sy_d2_our_mac : sy_d2_bssid[sy_d2_conn_idx];
++	hi_mac = lo_mac == sy_d2_our_mac ? sy_d2_bssid[sy_d2_conn_idx] : sy_d2_our_mac;
++	lo_n = memcmp(sy_g_snonce, sy_g_anonce, 32) < 0 ? sy_g_snonce : sy_g_anonce;
++	hi_n = lo_n == sy_g_snonce ? sy_g_anonce : sy_g_snonce;
++	memcpy(data, label, off);
++	data[off++] = 0;
++	memcpy(data + off, lo_mac, 6u);
++	memcpy(data + off + 6u, hi_mac, 6u);
++	off += 12u;
++	memcpy(data + off, lo_n, 32u);
++	memcpy(data + off + 32u, hi_n, 32u);
++	off += 64u;
++	for (i = 0; i < 3u; i++) {
++		data[off] = (uint8_t)i;
++		sy_g_hmac(sy_g_pmk, 32u, data, off + 1u, out);
++		memcpy(sy_g_ptk + i * 20u, out, i == 2u ? 8u : 20u);
++	}
++}
++
++static unsigned
++sy_g_len(const char *s)
++{
++	unsigned n = 0;
++
++	while (s[n])
++		n++;
++	return n;
++}
++
++static int
++sy_g_send_eth(const uint8_t *dst, uint16_t type, const uint8_t *body, unsigned n)
++{
++	unsigned i;
++
++	if (14u + n > sizeof(sy_g_frame))
++		return -1;
++	memcpy(sy_g_frame, dst, 6u);
++	memcpy(sy_g_frame + 6u, sy_d2_our_mac, 6u);
++	sy_g_frame[12] = (uint8_t)(type >> 8);
++	sy_g_frame[13] = (uint8_t)type;
++	memcpy(sy_g_frame + 14u, body, n);
++	if (sy_e_tx(sy_g_frame, 14u + n))
++		return -1;
++	/* One TX buffer.  Wait until TCL has consumed it before the next frame. */
++	for (i = 0; i < 50u && sy_ce_rdp(SY_E_TCL_ID) != sy_e_tcl_hp; i++) {
++		sy_ce_pump();
++		sy_usleep(1000);
++	}
++	return 0;
++}
++
++static unsigned
++sy_g_key_frame(uint8_t *e, uint16_t info, const uint8_t *nonce, const uint8_t *data,
++    unsigned dlen)
++{
++	unsigned n = 95u + dlen;
++
++	memset(e, 0, 99u);
++	e[0] = 2;			/* 802.1X-2004 */
++	e[1] = 3;			/* EAPOL-Key */
++	e[2] = (uint8_t)(n >> 8);
++	e[3] = (uint8_t)n;
++	e[4] = 2;			/* RSN descriptor */
++	e[5] = (uint8_t)(info >> 8);
++	e[6] = (uint8_t)info;
++	memcpy(e + 9u, sy_g_replay, 8u);
++	memcpy(e + 17u, nonce, 32u);
++	e[97] = (uint8_t)(dlen >> 8);
++	e[98] = (uint8_t)dlen;
++	if (dlen)
++		memcpy(e + 99u, data, dlen);
++	return 4u + n;
++}
++
++static void
++sy_g_mic(uint8_t *e, unsigned len)
++{
++	uint8_t mic[20];
++
++	memset(e + 81u, 0, 16u);
++	sy_g_hmac(sy_g_ptk, 16u, e, len, mic);
++	memcpy(e + 81u, mic, 16u);
++}
++
++static int
++sy_g_install(unsigned idx, unsigned flags, unsigned cipher, const uint8_t *key,
++    unsigned klen, const uint8_t *rsc)
++{
++	uint8_t *b = sy_d2_tx;
++	unsigned at = 4;
++
++	memset(b + 4u, 0, 160u);
++	at = sy_d2_tlv(b, at, 0x60u, 100);
++	at = sy_d2_le32(b, at, SY_D2_VDEV_ID);
++	at = sy_d3_mac(b, at, sy_d2_bssid[sy_d2_conn_idx]);
++	at = sy_d2_le32(b, at, idx);
++	at = sy_d2_le32(b, at, flags);
++	at = sy_d2_le32(b, at, cipher);
++	if (rsc)
++		memcpy(b + at, rsc, 8u);	/* key_rsc; the rest stay 0 */
++	at += 8u * 3u + 32u;			/* rsc, global rsc, tsc, wpi */
++	at = sy_d2_le32(b, at, klen);
++	at += 16u;				/* mic lengths and two zero words */
++	at = sy_d2_tlv(b, at, SY_D2_TAG_ARRAY_BYTE, (klen + 3u) & ~3u);
++	memset(b + at, 0, (klen + 3u) & ~3u);
++	memcpy(b + at, key, klen);
++	at += (klen + 3u) & ~3u;
++	if (sy_d2_send(0x005009u, at))
++		return -1;
++	sy_d2_settle(20u);
++	return 0;
++}
++
++static void
++sy_g_fail(const char *why)
++{
++	sy_g_phase = 4;
++	printf("PANDORA WLAN: G: handshake failed: %s\n", why);
++	sy_log_sync();
++}
++
++static void
++sy_g_start(void)
++{
++	unsigned bi = sy_d2_conn_idx;
++	uint64_t t = mach_absolute_time();
++	unsigned i;
++
++	sy_g_started = 1;
++	if (!sy_d2_seclen[bi] || !sy_e_ran) {
++		sy_g_fail(sy_e_ran ? "open network, no handshake" : "data path not up");
++		return;
++	}
++	sy_g_pbkdf2(SY_G_PSK, sy_d2_ssid[bi], sy_d2_ssid_len[bi], sy_g_pmk);
++	for (i = 0; i < 32u; i++)
++		sy_g_snonce[i] = (uint8_t)((t >> ((i & 7u) * 8u)) ^ (i * 0x5bu) ^ sy_d2_our_mac[i % 6u]);
++	sy_g_phase = 1;
++	printf("PANDORA WLAN: G: waiting for EAPOL message 1\n");
++	sy_log_sync();
++}
++
++/* Key data: find the GTK KDE and check the AP's RSN IE matches ours. */
++static int
++sy_g_keydata(const uint8_t *p, unsigned n)
++{
++	unsigned at = 0, gtk = 0;
++
++	while (at + 2u <= n) {
++		unsigned id = p[at], len = p[at + 1u];
++
++		if (id == 0xddu && len == 0u)
++			break;
++		if (at + 2u + len > n)
++			return 0;
++		if (id == 48u) {
++			if (len + 2u != sy_d2_seclen[sy_d2_conn_idx] ||
++			    memcmp(p + at, sy_d2_sec[sy_d2_conn_idx], len + 2u))
++				printf("PANDORA WLAN: G: M3 RSN IE differs from the request\n");
++		}
++		if (id == 0xddu && len >= 6u && p[at + 2u] == 0x00u && p[at + 3u] == 0x0fu &&
++		    p[at + 4u] == 0xacu && p[at + 5u] == 1u) {
++			sy_g_gtk_idx = p[at + 6u] & 3u;
++			sy_g_gtk_len = len - 6u;
++			if (sy_g_gtk_len > sizeof(sy_g_gtk))
++				return 0;
++			memcpy(sy_g_gtk, p + at + 8u, sy_g_gtk_len);
++			gtk = 1;
++		}
++		at += 2u + len;
++	}
++	return gtk;
++}
++
++static void
++sy_g_eapol(const uint8_t *f, unsigned len)
++{
++	const uint8_t *e = f + 14u;
++	unsigned n = len - 14u, klen, dlen;
++	uint16_t info;
++	uint8_t mic[20], save[16], plain[512];
++
++	if (n < 99u || e[1] != 3u || e[4] != 2u)
++		return;
++	klen = ((unsigned)e[2] << 8) | e[3];
++	if (klen + 4u > n)
++		return;
++	n = klen + 4u;
++	info = (uint16_t)(((unsigned)e[5] << 8) | e[6]);
++	dlen = ((unsigned)e[97] << 8) | e[98];
++	if (99u + dlen > n)
++		return;
++	if (sy_g_said < 8u) {
++		sy_g_said++;
++		printf("PANDORA WLAN: G: EAPOL key info %#x len %u phase %u\n", info, n,
++		    sy_g_phase);
++		sy_log_sync();
++	}
++	if (sy_g_phase == 1u && (info & 0x0080u) && !(info & 0x0100u) && (info & 0x0008u)) {
++		uint8_t m2[256];
++		unsigned m2len;
++
++		memcpy(sy_g_anonce, e + 17u, 32u);
++		memcpy(sy_g_replay, e + 9u, 8u);
++		sy_g_ptk_derive();
++		m2len = sy_g_key_frame(m2, 0x0108u, sy_g_snonce,
++		    sy_d2_sec[sy_d2_conn_idx], sy_d2_seclen[sy_d2_conn_idx]);
++		sy_g_mic(m2, m2len);
++		memcpy(sy_g_m2, m2, m2len);
++		sy_g_m2_len = m2len;
++		if (sy_g_send_eth(sy_d2_bssid[sy_d2_conn_idx], 0x888eu, m2, m2len))
++			return;
++		sy_g_phase = 2;
++		printf("PANDORA WLAN: G: EAPOL message 2 sent\n");
++		sy_log_sync();
++		return;
++	}
++	if (sy_g_phase == 2u && (info & 0x0080u) && (info & 0x0100u) && (info & 0x0008u)) {
++		unsigned plen;
++		uint8_t m4[128];
++		unsigned m4len;
++
++		if (memcmp(e + 9u, sy_g_replay, 8) <= 0) {
++			/* retransmission of M1: answer with the same M2 */
++			(void)sy_g_send_eth(sy_d2_bssid[sy_d2_conn_idx], 0x888eu, sy_g_m2,
++			    sy_g_m2_len);
++			return;
++		}
++		memcpy(save, e + 81u, 16u);
++		memcpy(plain, e, n);
++		memset(plain + 81u, 0, 16u);
++		sy_g_hmac(sy_g_ptk, 16u, plain, n, mic);
++		if (!sy_g_equal(mic, save, 16u)) {
++			sy_g_fail("message 3 MIC mismatch (wrong password?)");
++			return;
++		}
++		if (memcmp(e + 17u, sy_g_anonce, 32u)) {
++			sy_g_fail("message 3 nonce differs");
++			return;
++		}
++		if (!(info & 0x1000u)) {
++			sy_g_fail("message 3 key data not encrypted");
++			return;
++		}
++		plen = sy_g_unwrap(sy_g_ptk + 16u, e + 99u, dlen, plain);
++		if (!plen || !sy_g_keydata(plain, plen)) {
++			sy_g_fail("message 3 key data");
++			return;
++		}
++		memcpy(sy_g_replay, e + 9u, 8u);
++		if (sy_g_install(0u, 0u, 4u, sy_g_ptk + 32u, 16u, 0) ||
++		    sy_g_install(sy_g_gtk_idx, 1u, sy_d2_sec[sy_d2_conn_idx][7],
++			sy_g_gtk, sy_g_gtk_len, e + 65u)) {
++			sy_g_fail("key install");
++			return;
++		}
++		m4len = sy_g_key_frame(m4, 0x0308u, sy_g_snonce, 0, 0u);
++		/* M4 carries no nonce */
++		memset(m4 + 17u, 0, 32u);
++		sy_g_mic(m4, m4len);
++		if (sy_g_send_eth(sy_d2_bssid[sy_d2_conn_idx], 0x888eu, m4, m4len))
++			return;
++		sy_g_phase = 3;
++		sy_g_authorized = 1;
++		printf("PANDORA WLAN: G: handshake done, GTK index %u len %u\n",
++		    sy_g_gtk_idx, sy_g_gtk_len);
++		sy_log_sync();
++	}
++}
++
++/* ---- DHCP client (minimal) --------------------------------------------------- */
++static uint16_t
++sy_g_cksum(const uint8_t *p, unsigned n, uint32_t sum)
++{
++	while (n > 1u) {
++		sum += ((uint32_t)p[0] << 8) | p[1];
++		p += 2;
++		n -= 2u;
++	}
++	if (n)
++		sum += (uint32_t)p[0] << 8;
++	while (sum >> 16)
++		sum = (sum & 0xffffu) + (sum >> 16);
++	return (uint16_t)~sum;
++}
++
++static void
++sy_g_dhcp_send(unsigned type)
++{
++	static const uint8_t bcast[6] = { 0xff, 0xff, 0xff, 0xff, 0xff, 0xff };
++	uint8_t pkt[360];
++	uint8_t *bp = pkt + 28u;
++	unsigned at, udp_len, ip_len;
++	uint16_t c;
++
++	memset(pkt, 0, sizeof(pkt));
++	bp[0] = 1; bp[1] = 1; bp[2] = 6;
++	bp[4] = (uint8_t)(sy_g_xid >> 24); bp[5] = (uint8_t)(sy_g_xid >> 16);
++	bp[6] = (uint8_t)(sy_g_xid >> 8); bp[7] = (uint8_t)sy_g_xid;
++	bp[10] = 0x80;				/* broadcast reply */
++	memcpy(bp + 28u, sy_d2_our_mac, 6u);
++	bp[236] = 99; bp[237] = 130; bp[238] = 83; bp[239] = 99;
++	at = 240u;
++	bp[at++] = 53; bp[at++] = 1; bp[at++] = (uint8_t)type;
++	if (type == 3u) {
++		bp[at++] = 50; bp[at++] = 4; memcpy(bp + at, sy_g_ip, 4u); at += 4u;
++		bp[at++] = 54; bp[at++] = 4; memcpy(bp + at, sy_g_server, 4u); at += 4u;
++	}
++	bp[at++] = 55; bp[at++] = 3; bp[at++] = 1; bp[at++] = 3; bp[at++] = 6;
++	bp[at++] = 255;
++	if (at < 300u)
++		at = 300u;			/* BOOTP minimum */
++	if (28u + at > sizeof(pkt))
++		return;
++	udp_len = 8u + at;
++	ip_len = 20u + udp_len;
++	pkt[20] = 0; pkt[21] = 68; pkt[22] = 0; pkt[23] = 67;
++	pkt[24] = (uint8_t)(udp_len >> 8); pkt[25] = (uint8_t)udp_len;
++	pkt[0] = 0x45; pkt[2] = (uint8_t)(ip_len >> 8); pkt[3] = (uint8_t)ip_len;
++	pkt[8] = 64; pkt[9] = 17;
++	memset(pkt + 16u, 0xff, 4u);
++	c = sy_g_cksum(pkt, 20u, 0);
++	pkt[10] = (uint8_t)(c >> 8); pkt[11] = (uint8_t)c;
++	(void)sy_g_send_eth(bcast, 0x0800u, pkt, ip_len);
++	printf("PANDORA WLAN: G: DHCP %s sent\n", type == 1u ? "discover" : "request");
++	sy_log_sync();
++}
++
++static void
++sy_g_dhcp_rx(const uint8_t *f, unsigned len)
++{
++	const uint8_t *ip = f + 14u, *udp, *bp, *o;
++	unsigned ihl, ulen, type = 0, at;
++
++	if (len < 14u + 20u + 8u + 240u || ip[9] != 17u)
++		return;
++	ihl = (ip[0] & 15u) * 4u;
++	udp = ip + ihl;
++	if (udp[0] != 0 || udp[1] != 67 || udp[2] != 0 || udp[3] != 68)
++		return;
++	ulen = ((unsigned)udp[4] << 8) | udp[5];
++	bp = udp + 8u;
++	if (ulen < 8u + 240u || bp[0] != 2 ||
++	    bp[4] != (uint8_t)(sy_g_xid >> 24) || bp[5] != (uint8_t)(sy_g_xid >> 16) ||
++	    bp[6] != (uint8_t)(sy_g_xid >> 8) || bp[7] != (uint8_t)sy_g_xid)
++		return;
++	o = bp + 240u;
++	at = 0;
++	while (240u + at + 1u < ulen - 8u && o[at] != 255u) {
++		unsigned id = o[at], l;
++
++		if (id == 0u) {
++			at++;
++			continue;
++		}
++		l = o[at + 1u];
++		if (240u + at + 2u + l > ulen - 8u)
++			break;
++		if (id == 53u && l == 1u)
++			type = o[at + 2u];
++		if (id == 1u && l == 4u)
++			memcpy(sy_g_mask, o + at + 2u, 4u);
++		if (id == 3u && l >= 4u)
++			memcpy(sy_g_router, o + at + 2u, 4u);
++		if (id == 54u && l == 4u)
++			memcpy(sy_g_server, o + at + 2u, 4u);
++		at += 2u + l;
++	}
++	if (type == 2u && sy_g_dhcp == 1u) {
++		memcpy(sy_g_ip, bp + 16u, 4u);
++		sy_g_dhcp = 2;
++		printf("PANDORA WLAN: G: DHCP offer %u.%u.%u.%u\n", sy_g_ip[0], sy_g_ip[1],
++		    sy_g_ip[2], sy_g_ip[3]);
++		sy_g_dhcp_send(3u);
++	} else if (type == 5u && sy_g_dhcp == 2u) {
++		memcpy(sy_g_ip, bp + 16u, 4u);
++		sy_g_dhcp = 3;
++		printf("PANDORA WLAN: G: DHCP ack ip %u.%u.%u.%u mask %u.%u.%u.%u router "
++		    "%u.%u.%u.%u\n", sy_g_ip[0], sy_g_ip[1], sy_g_ip[2], sy_g_ip[3],
++		    sy_g_mask[0], sy_g_mask[1], sy_g_mask[2], sy_g_mask[3],
++		    sy_g_router[0], sy_g_router[1], sy_g_router[2], sy_g_router[3]);
++		sy_log_sync();
++	} else if (type == 6u) {
++		printf("PANDORA WLAN: G: DHCP nak\n");
++		sy_g_dhcp = 0;
++	}
++}
++
++/* Called from sy_f_rx for every ethernet frame.  Returns 1 when G consumed it. */
++static int
++sy_g_on_eth(const uint8_t *f, unsigned len)
++{
++	unsigned type;
++
++	if (len < 14u)
++		return 0;
++	type = ((unsigned)f[12] << 8) | f[13];
++	if (type == 0x888eu) {
++		sy_g_eapol(f, len);
++		return 1;
++	}
++	if (type == 0x0800u && sy_g_authorized) {
++		sy_g_dhcp_rx(f, len);
++		return 0;
++	}
++	return 0;
++}
++
++static void
++sy_g_boot(void)
++{
++	unsigned i;
++
++	if (!sy_e_ran || !sy_d3_assoc_done || sy_d3_assoc_status != 0u)
++		return;
++	printf("PANDORA WLAN: G: data path up, starting handshake\n");
++	sy_log_sync();
++	for (i = 0; i < 800u; i++) {
++		sy_ce_pump();
++		sy_f_rx();
++		sy_g_poll(i);
++		if (sy_g_dhcp == 3u || sy_g_phase == 4u)
++			break;
++		sy_usleep(10000);
++	}
++	printf("PANDORA WLAN: G: boot wait phase %u dhcp %u\n", sy_g_phase, sy_g_dhcp);
++	sy_log_sync();
++}
++
++static void
++sy_g_poll(unsigned ticks)
++{
++	if (!sy_g_started && sy_d3_assoc_done && sy_d3_assoc_status == 0u &&
++	    sy_d2_conn_valid)
++		sy_g_start();
++	if (sy_g_authorized && sy_g_dhcp == 0u && (ticks % 300u) == 1u) {
++		sy_g_xid = 0x53470000u ^ (uint32_t)ticks ^ (uint32_t)mach_absolute_time();
++		sy_g_dhcp = 1;
++		sy_g_dhcp_send(1u);
++	} else if (sy_g_dhcp == 1u && (ticks % 300u) == 0u) {
++		sy_g_dhcp_send(1u);
++	} else if (sy_g_dhcp == 2u && (ticks % 300u) == 0u) {
++		sy_g_dhcp_send(3u);
++	}
++}
 +/* ---- F: Apple80211 request table and HTT data (stage 25) ------------------
 + *
 + * Request numbers and struct sizes are the iOS 16.5 layout in
@@ -45259,6 +46032,8 @@
 +static unsigned sy_f_running;
 +static unsigned sy_f_scan_at;
 +static unsigned sy_f_scan_said;
++static unsigned sy_g_ticks;
++static unsigned sy_f_ioctl_said;
 +static uint32_t sy_f_assoc_result;
 +static uint32_t sy_f_reo_tp[SY_E_N_REO_RINGS];
 +static uint16_t sy_f_rx_free[SY_E_N_RX];
@@ -45692,6 +46467,11 @@
 +
 +	(void)ifp;
 +	sy_net_ioctls++;
++	if (sy_f_ioctl_said < 16u) {
++		sy_f_ioctl_said++;
++		printf("PANDORA WLAN: F: ioctl %#lx\n", cmd);
++		sy_log_sync();
++	}
 +	switch (cmd) {
 +	case SY_SIOCGA80211:
 +	case SY_SIOCSA80211:
@@ -45860,7 +46640,8 @@
 +						    len, decap, cookie);
 +						sy_log_sync();
 +					}
-+					sy_f_input(buf + 0x78, len);
++					if (!sy_g_on_eth(buf + 0x78, len))
++						sy_f_input(buf + 0x78, len);
 +				} else if (sy_f_rx_skip_said < 8u) {
 +					sy_f_rx_skip_said++;
 +					printf("PANDORA WLAN: F: rx skip len %u decap %u\n",
@@ -45896,6 +46677,7 @@
 +	for (;;) {
 +		sy_ce_pump();
 +		sy_f_rx();
++		sy_g_poll(sy_g_ticks++);
 +		sy_f_note();
 +		delay_for_interval(10, NSEC_PER_MSEC);
 +	}
