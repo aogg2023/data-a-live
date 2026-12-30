@@ -820,7 +820,7 @@
  }
  
  static void
-@@ -51,21 +834,45969 @@
+@@ -51,21 +834,46010 @@
  		cv_sleep(100);
  	}
  	if (rootvnode == NULLVP) {
@@ -45161,8 +45161,35 @@
 +	for (i = 0; i < 100u; i++) {
 +		sy_ce_pump();
 +		sy_usleep(10000);
-+		if (i == 49u)
++		if (i == 49u) {
 +			sy_e_probe("PROBE_X");
++			if (sy_bar_va && sy_bhi_off && sy_bhie_off && sy_mem_va) {
++				const uint32_t *hd;
++
++				flush_dcache64(sy_pa(sy_mem_va + 0x80000u), 16u, TRUE);
++				hd = (const uint32_t *)(sy_mem_va + 0x80000u);
++				printf("PANDORA WLAN: PROBE_X2 mhi %#x ee %#x rxvec %#x "
++				    "h0 %#x h1 %#x h2 %#x h3 %#x\n",
++				    sy_rd(sy_bar_va, 0x48), sy_rd(sy_bar_va, sy_bhi_off + 0x28),
++				    sy_rd(sy_bar_va, sy_bhie_off + 0x78),
++				    hd[0], hd[1], hd[2], hd[3]);
++				sy_log_sync();
++			}
++			if (sy_mem_va && sy_ce_va) {
++				const uint32_t *r2, *r7;
++
++				flush_dcache64(sy_pa(sy_mem_va + SY_DP_OFF_REO +
++				    SY_E_N_REO * SY_E_DESC32), SY_E_DESC32, TRUE);
++				r2 = (const uint32_t *)(sy_mem_va + SY_DP_OFF_REO +
++				    SY_E_N_REO * SY_E_DESC32);
++				flush_dcache64(sy_pa(sy_ce_va + SY_E_OFF_REO6), SY_E_DESC32, TRUE);
++				r7 = (const uint32_t *)(sy_ce_va + SY_E_OFF_REO6);
++				printf("PANDORA WLAN: PROBE_X3 r2 d0 %#x d1 %#x cookie %u "
++				    "r7 d0 %#x d1 %#x cookie %u\n",
++				    r2[0], r2[1], r2[1] >> 12, r7[0], r7[1], r7[1] >> 12);
++				sy_log_sync();
++			}
++		}
 +	}
 +	sy_e_probe("PROBE_R");
 +	{
@@ -46677,6 +46704,20 @@
 +			    nd[8], nd[9], nd[9] >> 12,
 +			    nd[16], nd[17], nd[17] >> 12);
 +			sy_log_sync();
++			if (sy_ce_va) {
++				const uint32_t *r2, *r7;
++
++				flush_dcache64(sy_pa(sy_mem_va + SY_DP_OFF_REO +
++				    SY_E_N_REO * SY_E_DESC32), SY_E_DESC32, TRUE);
++				r2 = (const uint32_t *)(sy_mem_va + SY_DP_OFF_REO +
++				    SY_E_N_REO * SY_E_DESC32);
++				flush_dcache64(sy_pa(sy_ce_va + SY_E_OFF_REO6), SY_E_DESC32, TRUE);
++				r7 = (const uint32_t *)(sy_ce_va + SY_E_OFF_REO6);
++				printf("PANDORA WLAN: PROBE_U3 r2 d0 %#x d1 %#x cookie %u "
++				    "r7 d0 %#x d1 %#x cookie %u\n",
++				    r2[0], r2[1], r2[1] >> 12, r7[0], r7[1], r7[1] >> 12);
++				sy_log_sync();
++			}
 +		}
 +		if (sy_pre_va) {
 +			flush_dcache64(sy_pa(sy_pre_va + 0x20c000u), SY_E_DESC32, TRUE);
