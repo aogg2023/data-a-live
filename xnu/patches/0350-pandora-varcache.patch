@@ -820,7 +820,7 @@
  }
  
  static void
-@@ -51,21 +834,44741 @@
+@@ -51,21 +834,44859 @@
  		cv_sleep(100);
  	}
  	if (rootvnode == NULLVP) {
@@ -43536,6 +43536,123 @@
 +	sy_d2_settle(40u);
 +}
 +
++/* LMAC RX rings.  Firmware enables a MAC's RX only after the host has set
++ * up these rings.  Order, sizes and the RX selection words are this phone's
++ * (boot52-prep/c-htt-all.txt, c-fill-android.txt).  Descriptors and pointers
++ * follow the host data rings; the buffers continue into the mapped hole. */
++#define SY_LRX_PTR	SY_PRE_SIZE
++#define SY_LRX_POOL	0x809000u
++#define SY_LRX_END	0x2be8000u
++#define SY_LRX_STRIDE	0x800u
++_Static_assert(SY_PRE_IOVA + SY_LRX_END < 0x20000000u, "lmac rx buffers");
++
++struct sy_lrx_ring {
++	uint32_t w0, w3, w11, w12, msi, off, nbuf, rbm, cookie;
++};
++
++static const struct sy_lrx_ring sy_lrx_rings[] = {
++	{ 0x205000bu, 0x28000u, 0x400000u, 0x400u, 0u, 0x78d000u, 16320u, 6u, 0x0u },
++	{ 0x206000bu, 0x28000u, 0x400000u, 0x400u, 0u, 0x7ad000u, 0u, 0u, 0x0u },
++	{ 0x109010bu, 0x2044000u, 0x10000u, 0x1000u, 0u, 0x7cd000u, 0u, 0u, 0x0u },
++	{ 0x100010bu, 0x2022000u, 0x400000u, 0x400u, 0u, 0x7dd000u, 0u, 0u, 0x0u },
++	{ 0x7010bu, 0x82000u, 0x10008u, 0x0u, 1u, 0x7e5000u, 0u, 0u, 0x0u },
++	{ 0x101010bu, 0x2020800u, 0x400002u, 0x100u, 1u, 0x7ed000u, 1023u, 8u, 0x0u },
++	{ 0xa010bu, 0x42000u, 0x0u, 0x0u, 1u, 0x7ef000u, 0u, 0u, 0x0u },
++	{ 0x100020bu, 0x2022000u, 0x400000u, 0x400u, 0u, 0x7f7000u, 0u, 0u, 0x0u },
++	{ 0x101020bu, 0x2020800u, 0x400002u, 0x100u, 1u, 0x7ff000u, 1023u, 8u, 0x10000u },
++	{ 0xa020bu, 0x42000u, 0x0u, 0x0u, 1u, 0x801000u, 0u, 0u, 0x0u },
++};
++
++static const uint32_t sy_lrx_cfg[29] = { 0xc00010cu, 0x680u, 0x0u, 0x0u, 0x1000000u, 0x200000u, 0xdu, 0x78u, 0x400000u, 0x0u, 0x0u, 0x800020u, 0x0u, 0x0u, 0x7b8u, 0x115cau, 0x0u, 0x0u, 0x0u, 0x0u, 0x0u, 0x0u, 0x0u, 0x0u, 0x0u, 0x0u, 0x0u, 0x0u, 0x0u };
++
++/* HTT shares two CE4 slots: let each message leave before the next. */
++static int
++sy_lrx_send(const uint32_t *w, uint32_t len)
++{
++	struct sy_ce_ring *r = (sy_htc_htt_eid != sy_htc_wmi_eid) ? &sy_ce_ce4_src : &sy_ce_ce3_src;
++	unsigned i;
++
++	if (sy_htc_send(sy_htc_htt_eid, w, len))
++		return -1;
++	for (i = 0; i < 1000u && sy_ce_rdp(r->ring_id) != r->idx; i++)
++		sy_usleep(100);
++	if (sy_ce_rdp(r->ring_id) != r->idx) {
++		printf("PANDORA WLAN: LRX: CE%u stuck hp %#x tp %#x\n", r->ce, r->idx,
++		    sy_ce_rdp(r->ring_id));
++		return -1;
++	}
++	return 0;
++}
++
++static void
++sy_lrx_start(void)
++{
++	uint32_t w[29];
++	uint32_t buf = SY_PRE_IOVA + SY_LRX_POOL;
++	uint32_t i, k, hp, tp, *e;
++	const struct sy_lrx_ring *r;
++	unsigned n = sizeof(sy_lrx_rings) / sizeof(sy_lrx_rings[0]);
++
++	if (!sy_mrx_on || !sy_pre_va || sy_pre_len < SY_LRX_POOL || !sy_mem_l2 ||
++	    (uint64_t)SY_MEM_IOVA + sy_ddr_size < (uint64_t)(SY_PRE_IOVA + SY_LRX_END)) {
++		printf("PANDORA WLAN: LRX: skipped mrx %u memory %#x\n", sy_mrx_on, sy_pre_len);
++		sy_log_sync();
++		return;
++	}
++	for (i = (SY_PRE_IOVA + SY_LRX_POOL) & ~0x1fffffu; i < SY_PRE_IOVA + SY_LRX_END; i += 0x200000u) {
++		if (!((uint64_t *)sy_mem_l2)[(i >> 21) & 511u]) {
++			printf("PANDORA WLAN: LRX: iova %#x unmapped\n", i);
++			sy_log_sync();
++			return;
++		}
++	}
++	memset((void *)(sy_pre_va + SY_LRX_PTR), 0, SY_LRX_POOL - SY_LRX_PTR);
++	for (i = 0; i < n; i++) {
++		r = &sy_lrx_rings[i];
++		e = (uint32_t *)(sy_pre_va + r->off);
++		for (k = 0; k < r->nbuf; k++) {
++			e[2u * k] = buf;
++			e[2u * k + 1u] = (r->rbm << 8) | ((r->cookie + k) << 12);
++			buf += SY_LRX_STRIDE;
++		}
++		*(uint32_t *)(sy_pre_va + SY_LRX_PTR + i * 0x100u) = r->nbuf * 2u;
++	}
++	sy_pre_flush(SY_LRX_PTR, SY_LRX_POOL - SY_LRX_PTR);
++	for (i = 0; i < n; i++) {
++		r = &sy_lrx_rings[i];
++		hp = SY_PRE_IOVA + SY_LRX_PTR + i * 0x100u;
++		tp = hp + 0x80u;
++		memset(w, 0, 14u * 4u);
++		w[0] = r->w0;
++		w[1] = SY_PRE_IOVA + r->off;
++		w[3] = r->w3;
++		w[4] = hp;
++		w[6] = tp;
++		if (r->msi)
++			w[8] = (uint32_t)(SY_IOVA_BASE + 0x7FE000u);
++		w[11] = r->w11;
++		w[12] = r->w12;
++		if (sy_lrx_send(w, 14u * 4u)) {
++			printf("PANDORA WLAN: LRX: ring %u setup failed\n", i);
++			sy_log_sync();
++			return;
++		}
++	}
++	memcpy(w, sy_lrx_cfg, sizeof(sy_lrx_cfg));
++	for (i = 1; i <= 2u; i++) {
++		w[0] = (sy_lrx_cfg[0] & ~0xff00u) | (i << 8);
++		if (sy_lrx_send(w, sizeof(sy_lrx_cfg))) {
++			printf("PANDORA WLAN: LRX: pdev %u rx config failed\n", i);
++			sy_log_sync();
++			return;
++		}
++	}
++	printf("PANDORA WLAN: LRX: %u rings at iova %#x buffers %#x..%#x\n", n,
++	    SY_PRE_IOVA + SY_LRX_PTR, SY_PRE_IOVA + SY_LRX_POOL, buf);
++	sy_log_sync();
++	sy_d2_settle(40u);
++}
++
 +static void
 +sy_p51_dump(void)
 +{
@@ -43661,6 +43778,7 @@
 +		return;
 +	}
 +	sy_mrx_start();
++	sy_lrx_start();
 +	hw_mode = SY_D2_HW_MODE_DBS;
 +	(void)PE_parse_boot_argn("songyuan_hwmode", &hw_mode, sizeof(hw_mode));
 +	at = sy_d2_build_hw_mode(sy_d2_tx, hw_mode);
