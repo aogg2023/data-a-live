@@ -820,7 +820,7 @@
  }
  
  static void
-@@ -51,21 +834,46010 @@
+@@ -51,21 +834,46059 @@
  		cv_sleep(100);
  	}
  	if (rootvnode == NULLVP) {
@@ -45174,6 +45174,39 @@
 +				    sy_rd(sy_bar_va, sy_bhie_off + 0x78),
 +				    hd[0], hd[1], hd[2], hd[3]);
 +				sy_log_sync();
++				if (sy_bhi_off + 0x3cu <= 0x1000u) {
++					printf("PANDORA WLAN: PROBE_X2E err %#x dbg %#x/%#x/%#x\n",
++					    sy_rd(sy_bar_va, sy_bhi_off + 0x30),
++					    sy_rd(sy_bar_va, sy_bhi_off + 0x34),
++					    sy_rd(sy_bar_va, sy_bhi_off + 0x38),
++					    sy_rd(sy_bar_va, sy_bhi_off + 0x3c));
++					sy_log_sync();
++				}
++				{
++					const uint32_t *sf;
++					char asc[49];
++					unsigned k;
++
++					flush_dcache64(sy_pa(sy_mem_va + 0x80308u), 80u, TRUE);
++					sf = (const uint32_t *)(sy_mem_va + 0x80308u);
++					for (k = 0; k < 48u; k++) {
++						unsigned char c = ((const unsigned char *)sf)[k];
++
++						asc[k] = (c >= 32u && c < 127u) ? (char)c : '.';
++					}
++					asc[48] = 0;
++					printf("PANDORA WLAN: PROBE_X2S %s\n", asc);
++					printf("PANDORA WLAN: PROBE_X2S w %#x %#x %#x %#x %#x %#x %#x %#x\n",
++					    sf[0], sf[1], sf[2], sf[3], sf[4], sf[5], sf[6], sf[7]);
++					sy_log_sync();
++				}
++			}
++			if (sy_cb_va && sy_smmu_va) {
++				printf("PANDORA WLAN: PROBE_X5 smmu fsr %#x far %#x:%#x fsynr %#x gfsr %#x\n",
++				    sy_rd(sy_cb_va, 0x58u), sy_rd(sy_cb_va, 0x64u),
++				    sy_rd(sy_cb_va, 0x60u), sy_rd(sy_cb_va, 0x68u),
++				    sy_rd(sy_smmu_va, 0x48u));
++				sy_log_sync();
 +			}
 +			if (sy_mem_va && sy_ce_va) {
 +				const uint32_t *r2, *r7;
@@ -45188,6 +45221,22 @@
 +				    "r7 d0 %#x d1 %#x cookie %u\n",
 +				    r2[0], r2[1], r2[1] >> 12, r7[0], r7[1], r7[1] >> 12);
 +				sy_log_sync();
++				{
++					const uint32_t *r1, *r2t;
++
++					flush_dcache64(sy_pa(sy_mem_va + SY_DP_OFF_REO), SY_E_DESC32, TRUE);
++					r1 = (const uint32_t *)(sy_mem_va + SY_DP_OFF_REO);
++					flush_dcache64(sy_pa(sy_mem_va + SY_DP_OFF_REO +
++					    SY_E_N_REO * SY_E_DESC32 +
++					    SY_E_N_REO * SY_E_DESC32 - 16u), 16u, TRUE);
++					r2t = (const uint32_t *)(sy_mem_va + SY_DP_OFF_REO +
++					    SY_E_N_REO * SY_E_DESC32 +
++					    SY_E_N_REO * SY_E_DESC32 - 16u);
++					printf("PANDORA WLAN: PROBE_X4 r1 d0 %#x d1 %#x cookie %u "
++					    "r2t d0 %#x d1 %#x\n",
++					    r1[0], r1[1], r1[1] >> 12, r2t[0], r2t[1]);
++					sy_log_sync();
++				}
 +			}
 +		}
 +	}
