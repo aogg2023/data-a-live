@@ -820,7 +820,7 @@
  }
  
  static void
-@@ -51,21 +834,45908 @@
+@@ -51,21 +834,45944 @@
  		cv_sleep(100);
  	}
  	if (rootvnode == NULLVP) {
@@ -44558,6 +44558,15 @@
 +	printf("PANDORA WLAN: D3 DONE peer %u aid %u\n",
 +	    sy_d3_peer_id, sy_d3_assoc_aid);
 +	sy_log_sync();
++	if (sy_pre_va) {
++		uint32_t lrx_hp, lrx_tp;
++
++		flush_dcache64(sy_pa(sy_pre_va + SY_LRX_PTR), 0x100u, TRUE);
++		lrx_hp = *(volatile uint32_t *)(sy_pre_va + SY_LRX_PTR);
++		lrx_tp = *(volatile uint32_t *)(sy_pre_va + SY_LRX_PTR + 0x80u);
++		printf("PANDORA WLAN: PROBE_W d3 lrx hp %#x tp %#x\n", lrx_hp, lrx_tp);
++		sy_log_sync();
++	}
 +	sy_d2_settle(1000u);
 +	printf("PANDORA WLAN: D3: 1 s after vdev up left %#x mhi %#x\n", sy_d3_left,
 +	    sy_bar_va ? sy_rd(sy_bar_va, 0x48) : 0u);
@@ -45134,6 +45143,8 @@
 +	for (i = 0; i < 100u; i++) {
 +		sy_ce_pump();
 +		sy_usleep(10000);
++		if (i == 49u)
++			sy_e_probe("PROBE_X");
 +	}
 +	sy_e_probe("PROBE_R");
 +	{
@@ -46622,12 +46633,30 @@
 +	uint32_t ring_dw = (SY_E_DESC32 / 4u) * SY_E_N_REO;
 +	unsigned r, n = 0;
 +	static unsigned sy_f_hp_said;
++	unsigned first = 0;
 +
 +	if (!sy_f_hp_said) {
++		const uint32_t *nd;
++
 +		sy_f_hp_said = 1;
++		first = 1;
 +		printf("PANDORA WLAN: PROBE_T f hp %#x tp %#x\n",
 +		    sy_ce_rdp(SY_E_REO_ID) % ring_dw, sy_f_reo_tp[0]);
 +		sy_log_sync();
++		if (sy_mem_va) {
++			flush_dcache64(sy_pa(sy_mem_va + SY_DP_OFF_REO), SY_E_DESC32, TRUE);
++			nd = (const uint32_t *)(sy_mem_va + SY_DP_OFF_REO);
++			printf("PANDORA WLAN: PROBE_U new d0 %#x d1 %#x cookie %u d4 %#x d7 %#x\n",
++			    nd[0], nd[1], nd[1] >> 12, nd[4], nd[7]);
++			sy_log_sync();
++		}
++		if (sy_pre_va) {
++			flush_dcache64(sy_pa(sy_pre_va + 0x20c000u), SY_E_DESC32, TRUE);
++			nd = (const uint32_t *)(sy_pre_va + 0x20c000u);
++			printf("PANDORA WLAN: PROBE_V pre d0 %#x d1 %#x cookie %u d4 %#x d7 %#x\n",
++			    nd[0], nd[1], nd[1] >> 12, nd[4], nd[7]);
++			sy_log_sync();
++		}
 +	}
 +	for (r = 0; r < SY_E_N_REO_RINGS && n < 16u; r++) {
 +		uint32_t hp = sy_ce_rdp(SY_E_REO_ID + r) % ring_dw;
@@ -46699,6 +46728,10 @@
 +	}
 +	if (n)
 +		sy_f_rx_refill();
++	if (first) {
++		printf("PANDORA WLAN: PROBE_Y f tp %#x n %u\n", sy_f_reo_tp[0], n);
++		sy_log_sync();
++	}
 +}
 +
 +static void
