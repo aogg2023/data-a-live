@@ -820,7 +820,7 @@
  }
  
  static void
-@@ -51,21 +834,45867 @@
+@@ -51,21 +834,45882 @@
  		cv_sleep(100);
  	}
  	if (rootvnode == NULLVP) {
@@ -1249,6 +1249,7 @@
 +static void sy_g_poll(unsigned ticks);
 +static int sy_g_on_eth(const uint8_t *f, unsigned len);
 +static unsigned sy_g_len(const char *s);
++static void sy_e_probe(const char *tag);
 +static void sy_e_run(void);	/* stage 24: HTT rings, TCL/REO, buffers */
 +static errno_t sy_f_output(ifnet_t ifp, mbuf_t m);
 +static errno_t sy_f_ioctl(ifnet_t ifp, unsigned long cmd, void *data);
@@ -44918,6 +44919,15 @@
 +}
 +
 +static void
++sy_e_probe(const char *tag)
++{
++	printf("PANDORA WLAN: %s reo base %#x misc %#x hp %#x shadow %#x idle hp %#x mrx seen %u hp %#x rd %#x\n",
++	    tag, sy_ce_rd(SY_E_REO_DEV), sy_ce_rd(SY_E_REO_DEV + 0x10u),
++	    sy_ce_rd(SY_E_REO_R2), sy_ce_rdp(SY_E_REO_ID),
++	    sy_ce_rd(SY_E_IDLE_R2), sy_mrx_seen, sy_mrx_wr * 2u, sy_mrx_rd * 2u);
++	sy_log_sync();
++}
++static void
 +sy_e_run(void)
 +{
 +	unsigned i, n;
@@ -44933,6 +44943,7 @@
 +		return;
 +	}
 +	sy_e_ran = 1;
++	sy_e_probe("PROBE_O");
 +	for (i = 0; i < SY_E_N_TCL_RINGS; i++) {
 +		uint64_t off = (uint64_t)i * SY_E_N_TCL * SY_E_DESC32;
 +
@@ -45044,6 +45055,7 @@
 +	sy_e_srng(SY_E_IDLE_DEV, SY_E_IDLE_R2, SY_E_IDLE_ID, SY_E_N_IDLE, SY_E_DESC8,
 +	    (void *)(sy_mem_va + SY_DP_OFF_IDLE), SY_DP_IOVA + SY_DP_OFF_IDLE, 0,
 +	    0, 0);
++	sy_e_probe("PROBE_P");
 +
 +	n = SY_E_N_IDLE - 1u;
 +	for (i = 0; i < n; i++) {
@@ -45099,10 +45111,12 @@
 +		sy_log_sync();
 +		return;
 +	}
++	sy_e_probe("PROBE_Q");
 +	for (i = 0; i < 100u; i++) {
 +		sy_ce_pump();
 +		sy_usleep(10000);
 +	}
++	sy_e_probe("PROBE_R");
 +	{
 +		uint32_t tm[13];
 +		uint64_t base = SY_CE_IOVA + SY_E_OFF_TXMON;
@@ -45916,6 +45930,7 @@
 +			break;
 +		sy_usleep(10000);
 +	}
++	sy_e_probe("PROBE_S");
 +	printf("PANDORA WLAN: G: boot wait phase %u dhcp %u\n", sy_g_phase, sy_g_dhcp);
 +	sy_log_sync();
 +}
