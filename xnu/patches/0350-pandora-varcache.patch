@@ -820,7 +820,7 @@
  }
  
  static void
-@@ -51,21 +834,45941 @@
+@@ -51,21 +834,45969 @@
  		cv_sleep(100);
  	}
  	if (rootvnode == NULLVP) {
@@ -45084,6 +45084,15 @@
 +	    (void *)(sy_mem_va + SY_DP_OFF_IDLE), SY_DP_IOVA + SY_DP_OFF_IDLE, 0,
 +	    0, 0);
 +	sy_e_probe("PROBE_P");
++	if (sy_mem_va) {
++		const uint32_t *nd;
++
++		flush_dcache64(sy_pa(sy_mem_va + SY_DP_OFF_REO), SY_E_DESC32, TRUE);
++		nd = (const uint32_t *)(sy_mem_va + SY_DP_OFF_REO);
++		printf("PANDORA WLAN: PROBE_P2 new d0 %#x d1 %#x cookie %u d4 %#x d7 %#x\n",
++		    nd[0], nd[1], nd[1] >> 12, nd[4], nd[7]);
++		sy_log_sync();
++	}
 +
 +	n = SY_E_N_IDLE - 1u;
 +	for (i = 0; i < n; i++) {
@@ -45140,6 +45149,15 @@
 +		return;
 +	}
 +	sy_e_probe("PROBE_Q");
++	if (sy_mem_va) {
++		const uint32_t *nd;
++
++		flush_dcache64(sy_pa(sy_mem_va + SY_DP_OFF_REO), SY_E_DESC32, TRUE);
++		nd = (const uint32_t *)(sy_mem_va + SY_DP_OFF_REO);
++		printf("PANDORA WLAN: PROBE_Q2 new d0 %#x d1 %#x cookie %u d4 %#x d7 %#x\n",
++		    nd[0], nd[1], nd[1] >> 12, nd[4], nd[7]);
++		sy_log_sync();
++	}
 +	for (i = 0; i < 100u; i++) {
 +		sy_ce_pump();
 +		sy_usleep(10000);
@@ -46643,11 +46661,21 @@
 +		printf("PANDORA WLAN: PROBE_T f hp %#x tp %#x\n",
 +		    sy_ce_rdp(SY_E_REO_ID) % ring_dw, sy_f_reo_tp[0]);
 +		sy_log_sync();
++		printf("PANDORA WLAN: PROBE_T2 f reg %#x\n", sy_ce_rd(SY_E_REO_R2));
++		sy_log_sync();
 +		if (sy_mem_va) {
 +			flush_dcache64(sy_pa(sy_mem_va + SY_DP_OFF_REO), SY_E_DESC32, TRUE);
 +			nd = (const uint32_t *)(sy_mem_va + SY_DP_OFF_REO);
 +			printf("PANDORA WLAN: PROBE_U new d0 %#x d1 %#x cookie %u d4 %#x d7 %#x\n",
 +			    nd[0], nd[1], nd[1] >> 12, nd[4], nd[7]);
++			sy_log_sync();
++			flush_dcache64(sy_pa(sy_mem_va + SY_DP_OFF_REO), 3u * SY_E_DESC32, TRUE);
++			nd = (const uint32_t *)(sy_mem_va + SY_DP_OFF_REO);
++			printf("PANDORA WLAN: PROBE_U2 s0 d2 %#x d3 %#x d5 %#x d6 %#x "
++			    "s1 d0 %#x d1 %#x cookie %u s2 d0 %#x d1 %#x cookie %u\n",
++			    nd[2], nd[3], nd[5], nd[6],
++			    nd[8], nd[9], nd[9] >> 12,
++			    nd[16], nd[17], nd[17] >> 12);
 +			sy_log_sync();
 +		}
 +		if (sy_pre_va) {
