@@ -47020,6 +47020,65 @@
 +	return (uint16_t)~sum;
 +}
 +
++/* A-batch: five read-only probes after DHCP. No writes. */
++static uint32_t
++sy_probe_pmcsr(void)
++{
++	uint32_t status, cap, hdr, off, v, pmcsr = 0xffffffffu;
++	unsigned i, sh;
++
++	if (!conf)
++		return pmcsr;
++	status = (sy_rd(conf, SY_EP_CONF + 0x04) >> 16) & 0xffffu;
++	if (!(status & 0x10u))
++		return pmcsr;
++	cap = sy_rd(conf, SY_EP_CONF + 0x34) & 0xffu;
++	for (i = 0; i < 32u && cap >= 0x40u && cap < 0xffu; i++) {
++		hdr = sy_rd(conf, SY_EP_CONF + (cap & ~3u));
++		sh = (cap & 3u) * 8u;
++		if (((hdr >> sh) & 0xffu) == 0x01u) {
++			off = cap + 4u;
++			v = sy_rd(conf, SY_EP_CONF + (off & ~3u));
++			sh = (off & 3u) * 8u;
++			return (v >> sh) & 0xffffu;
++		}
++		cap = (hdr >> (sh + 8u)) & 0xffu;
++	}
++	return pmcsr;
++}
++
++static void
++sy_probe_bar(void)
++{
++	uint32_t cmd = 0xffffffffu, id = 0xffffffffu, bar0 = 0xffffffffu;
++	uint32_t shadow = 0xffffffffu, r2 = 0xffffffffu, win = 0xffffffffu;
++	uint32_t mhi = 0xffffffffu, ee = 0xffffffffu;
++
++	if (conf) {
++		id = sy_rd(conf, SY_EP_CONF + 0x00);
++		cmd = sy_rd(conf, SY_EP_CONF + 0x04);
++		bar0 = sy_rd(conf, SY_EP_CONF + 0x10);
++	}
++	printf("PANDORA WLAN: PROBE_CFG cmd %#x id %#x bar0 %#x\n", cmd, id, bar0);
++	printf("PANDORA WLAN: PROBE_PMCSR pmcsr %#x\n", sy_probe_pmcsr());
++	printf("PANDORA WLAN: PROBE_LTSSM ltssm %#x\n",
++	    parf ? sy_rd(parf, PARF_LTSSM) : 0xffffffffu);
++	if (sy_bar_va)
++		shadow = sy_ce_rd(SY_CE_SHADOW_SLOT(12));
++	r2 = sy_ce_rd(SY_E_TCL_R2);
++	if (sy_ce_wreg)
++		win = sy_rd(sy_ce_wreg, sy_ce_win_off);
++	printf("PANDORA WLAN: PROBE_WIN shadow %#x r2 %#x win %#x\n", shadow, r2, win);
++	if (sy_bar_va) {
++		mhi = sy_rd(sy_bar_va, 0x48);
++		if (sy_bhi_off)
++			ee = sy_rd(sy_bar_va, sy_bhi_off + 0x28);
++	}
++	printf("PANDORA WLAN: PROBE_CE2 ce2 %#x mhi %#x ee %#x\n",
++	    sy_ce_rdp(SY_CE_RING_CE2_DST), mhi, ee);
++	sy_log_sync();
++}
++
 +static void
 +sy_g_dhcp_send(unsigned type)
 +{
@@ -47060,6 +47119,7 @@
 +	(void)sy_g_send_eth(bcast, 0x0800u, pkt, ip_len);
 +	printf("PANDORA WLAN: G: DHCP %s sent\n", type == 1u ? "discover" : "request");
 +	sy_log_sync();
++	sy_probe_bar();
 +}
 +
 +static void
