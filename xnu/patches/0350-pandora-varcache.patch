@@ -819,7 +819,7 @@
  }
  
  static void
-@@ -51,21 +834,49509 @@
+@@ -51,21 +834,49533 @@
  		cv_sleep(100);
  	}
  	if (rootvnode == NULLVP) {
@@ -47373,11 +47373,14 @@
 +	sy_probe_bar();
 +}
 +
++static unsigned sy_g_dhcp_probe_n;
++
 +static void
 +sy_g_dhcp_rx(const uint8_t *f, unsigned len)
 +{
 +	const uint8_t *ip = f + 14u, *udp, *bp, *o;
-+	unsigned ihl, ulen, type = 0, at;
++	unsigned ihl, ulen, type = 0, at, xid_match;
++	uint8_t mask[4], router[4], server[4], dns[4];
 +
 +	if (len < 14u + 20u + 8u + 240u || ip[9] != 17u)
 +		return;
@@ -47387,10 +47390,16 @@
 +		return;
 +	ulen = ((unsigned)udp[4] << 8) | udp[5];
 +	bp = udp + 8u;
-+	if (ulen < 8u + 240u || bp[0] != 2 ||
-+	    bp[4] != (uint8_t)(sy_g_xid >> 24) || bp[5] != (uint8_t)(sy_g_xid >> 16) ||
-+	    bp[6] != (uint8_t)(sy_g_xid >> 8) || bp[7] != (uint8_t)sy_g_xid)
++	if (ulen < 8u + 240u || bp[0] != 2)
 +		return;
++	xid_match = (bp[4] == (uint8_t)(sy_g_xid >> 24) &&
++	    bp[5] == (uint8_t)(sy_g_xid >> 16) &&
++	    bp[6] == (uint8_t)(sy_g_xid >> 8) &&
++	    bp[7] == (uint8_t)sy_g_xid) ? 1u : 0u;
++	memset(mask, 0, sizeof(mask));
++	memset(router, 0, sizeof(router));
++	memset(server, 0, sizeof(server));
++	memset(dns, 0, sizeof(dns));
 +	o = bp + 240u;
 +	at = 0;
 +	while (240u + at + 1u < ulen - 8u && o[at] != 255u) {
@@ -47406,15 +47415,30 @@
 +		if (id == 53u && l == 1u)
 +			type = o[at + 2u];
 +		if (id == 1u && l == 4u)
-+			memcpy(sy_g_mask, o + at + 2u, 4u);
++			memcpy(mask, o + at + 2u, 4u);
 +		if (id == 3u && l >= 4u)
-+			memcpy(sy_g_router, o + at + 2u, 4u);
++			memcpy(router, o + at + 2u, 4u);
 +		if (id == 54u && l == 4u)
-+			memcpy(sy_g_server, o + at + 2u, 4u);
++			memcpy(server, o + at + 2u, 4u);
 +		if (id == 6u && l >= 4u)
-+			memcpy(sy_g_dns, o + at + 2u, 4u);
++			memcpy(dns, o + at + 2u, 4u);
 +		at += 2u + l;
 +	}
++	if ((type == 2u || type == 5u) && sy_g_dhcp_probe_n < 8u) {
++		sy_g_dhcp_probe_n++;
++		printf("PANDORA WLAN: PROBE_DHCP: type %u ip %u.%u.%u.%u router "
++		    "%u.%u.%u.%u xid %u yi %u.%u.%u.%u\n", type,
++		    bp[16], bp[17], bp[18], bp[19],
++		    router[0], router[1], router[2], router[3], xid_match,
++		    bp[16], bp[17], bp[18], bp[19]);
++		sy_log_sync();
++	}
++	if (!xid_match)
++		return;
++	memcpy(sy_g_mask, mask, 4u);
++	memcpy(sy_g_router, router, 4u);
++	memcpy(sy_g_server, server, 4u);
++	memcpy(sy_g_dns, dns, 4u);
 +	if (type == 2u && sy_g_dhcp == 1u) {
 +		memcpy(sy_g_ip, bp + 16u, 4u);
 +		sy_g_dhcp = 2;

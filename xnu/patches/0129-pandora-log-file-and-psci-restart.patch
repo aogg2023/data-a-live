@@ -89,7 +89,7 @@ index 4601575..7b8946d 100644
 +	}
 +	unsigned n = size / (3 * sizeof(uint64_t));
 +	uint64_t want = *blocks, pos = 0;
-+	if (want < 1 + (4u << 20) / UFS_BLOCK) {      /* header + 4 MiB ring (SWEET_LOG_SIZE) */
++	if (want < 1 + SWEET_LOG_SIZE / UFS_BLOCK) {      /* header + SWEET_LOG_SIZE ring */
 +		printf("PANDORA LOG: log file too small (%llu blocks)\n", want);
 +		return;
 +	}
@@ -159,7 +159,7 @@ index 4601575..7b8946d 100644
 + * 1. Persistent console log in its own pinned file in userdata (ADT /chosen
 + *    "pandora-log-extents" {file, partition, count} 4 KiB blocks + "pandora-log-blocks",
 + *    made by tools/mkadt_pandora.py --log-extents from tools/pinfile's JSON). File block 0
-+ *    is a header, blocks 1..1024 hold sweet_log_ring (4 MiB):
++ *    is a header, blocks 1.. hold sweet_log_ring (SWEET_LOG_SIZE):
 + *      "PANDORLG" | u32 version 1 | u32 ring size | u64 total bytes | u64 flush seq
 + *    ring offset of byte n = n % ring size (tools/pandora_log.py decodes it). Written
 + *    every pandora_logsecs seconds (default 3) and once more from the restart hook, so a

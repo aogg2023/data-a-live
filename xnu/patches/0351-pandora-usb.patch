@@ -10228,11 +10228,11 @@ new file mode 100644
 +	su_probe_one_path(tag, "/private/var/mobile/Media/Downloads/songyuan-usb-log.txt");
 +}
 +
-+/* 141 B: write the 4 MiB kernel ring to an AFC-readable Downloads file.
++/* 141 B: write the kernel ring to an AFC-readable Downloads file.
 + * Do not change PHY, packets, UCSI, or the mux receiver list. */
 +#define SU_USBLOG_DIR	"/private/var/mobile/Media/Downloads"
 +#define SU_USBLOG_FILE	"/private/var/mobile/Media/Downloads/songyuan-usb-log.txt"
-+#define SU_USBLOG_SIZE	(4u << 20)
++#define SU_USBLOG_SIZE	(16u << 20)
 +
 +static int su_usblog_chan;
 +static unsigned su_usblog_started;

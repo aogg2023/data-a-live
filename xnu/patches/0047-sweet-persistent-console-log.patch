@@ -28,8 +28,8 @@
 + * Persistent console log ("sweetlog"). Filming the phone screen is the only
 + * other way to see the console, so every character that reaches the
 + * console (kernel printf and /dev/console writes of daemons, both through
-+ * _cnputs) is also kept in a 4 MiB ring, and once the partition is known
-+ * and writable a thread copies new ring blocks to the LAST 4 MiB + 4 KiB of
++ * _cnputs) is also kept in a 16 MiB minus 4 KiB ring, and once the partition is known
++ * and writable a thread copies new ring blocks to the LAST 16 MiB of
 + * the partition about once a second (far behind the HFS image at its
 + * start). Device block 0 of that area is a header:
 + *   "SWEETLOG" | u32 version 1 | u32 ring size | u64 total bytes written
@@ -37,7 +37,7 @@
 + * ring offset of byte n = n % ring size. Read it from a recovery with
 + * tools/sweet-log-pull.sh. Disabled with boot-arg sweetlog=0.
 + */
-+#define SWEET_LOG_SIZE          (4u << 20)
++#define SWEET_LOG_SIZE          ((16u << 20) - 4096u)
 +#define SWEET_LOG_BLOCKS        (1 + SWEET_LOG_SIZE / UFS_BLOCK)
 +
 +static char sweet_log_ring[SWEET_LOG_SIZE];
