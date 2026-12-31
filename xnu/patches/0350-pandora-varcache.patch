@@ -819,7 +819,7 @@
  }
  
  static void
-@@ -51,21 +834,49463 @@
+@@ -51,21 +834,49509 @@
  		cv_sleep(100);
  	}
  	if (rootvnode == NULLVP) {
@@ -2644,6 +2644,15 @@
 +		if (sy_step >= 21 && sy_sbl_ok && sy_keep_alive && sy_wlfw_on &&
 +		    (sy_mhi_m0_ok || sy_chan_force)) {
 +			sy_ce_run();	/* D1: CE + HTC + WMI */
++			/* Attach en0 as soon as WMI is up so Settings can
++			 * read POWER before auto-join finishes. */
++			{
++				int net_on = 0;
++
++				if (PE_parse_boot_argn("songyuan_net", &net_on,
++				    sizeof(net_on)) && net_on)
++					(void)sy_net_attach();
++			}
 +		}
 +
 +		/* stage 22: D2 - WMI after READY: hw mode, pdev params, vdev, scan,
@@ -44414,6 +44423,7 @@
 +static uint32_t sy_d3_left;
 +static uint32_t sy_d3_key_mgmt_offload;
 +static unsigned sy_d3_ran;
++static unsigned sy_d3_up;
 +
 +#define SY_D3_HTT_SVC		0x0300u
 +#define SY_D3_PEER_MAP		0x3u
@@ -44930,6 +44940,7 @@
 +	at = sy_d3_build_vdev_up(sy_d2_tx, bi, sy_d3_assoc_aid);
 +	if (sy_d2_send(SY_D3_VDEV_UP_CMD, at))
 +		return;
++	sy_d3_up = 1;
 +	printf("PANDORA WLAN: D3 DONE peer %u aid %u\n",
 +	    sy_d3_peer_id, sy_d3_assoc_aid);
 +	sy_log_sync();
@@ -45024,6 +45035,7 @@
 +	sy_d3_peer_mapped = 0;
 +	sy_d3_assoc_done = 0;
 +	sy_d3_auth_ok = 0;
++	sy_d3_up = 0;
 +	sy_d2_vdev_start_done = 0;
 +	sy_d2_conn_valid = 0;
 +	printf("PANDORA WLAN: D3: left BSS\n");
@@ -45227,6 +45239,7 @@
 +	sy_d2_peer_assoc_done = 0;
 +	sy_d3_peer_mapped = 0;
 +	sy_d3_left = 0;
++	sy_d3_up = 0;
 +	at = sy_d2_build_peer_create(sy_d2_tx, sy_d2_bssid[bi]);
 +	if (sy_d2_send(SY_D2_PEER_CREATE_CMD, at))
 +		return -1;
@@ -45285,8 +45298,22 @@
 +	at = sy_d3_build_peer_assoc(sy_d2_tx, bi, sy_d3_assoc_aid, wmm ? 1u : 0u);
 +	if (sy_d2_send(SY_D3_PEER_ASSOC_CMD, at))
 +		return -1;
-+	if (sy_d3_wait(&sy_d2_peer_assoc_done, 2000u))
-+		return -1;
++	if (sy_d3_wait(&sy_d2_peer_assoc_done, 2000u)) {
++		printf("PANDORA WLAN: D3: peer assoc no confirm, retry\n");
++		sy_log_sync();
++		sy_d2_peer_assoc_done = 0;
++		at = sy_d3_build_peer_assoc(sy_d2_tx, bi, sy_d3_assoc_aid,
++		    wmm ? 1u : 0u);
++		if (sy_d2_send(SY_D3_PEER_ASSOC_CMD, at))
++			return -1;
++		if (sy_d3_wait(&sy_d2_peer_assoc_done, 2000u)) {
++			printf("PANDORA WLAN: D3: peer assoc no confirm\n");
++			sy_log_sync();
++			return -1;
++		}
++	}
++	printf("PANDORA WLAN: D3: peer assoc confirmed qos %u\n", wmm ? 1u : 0u);
++	sy_log_sync();
 +	at = sy_d3_build_wmm(sy_d2_tx, wmm);
 +	if (sy_d2_send(0x00500du, at))
 +		return -1;
@@ -45294,6 +45321,7 @@
 +	at = sy_d3_build_vdev_up(sy_d2_tx, bi, sy_d3_assoc_aid);
 +	if (sy_d2_send(SY_D3_VDEV_UP_CMD, at))
 +		return -1;
++	sy_d3_up = 1;
 +	printf("PANDORA WLAN: D3: join DONE aid %u\n", sy_d3_assoc_aid);
 +	sy_log_sync();
 +	return 0;
@@ -45391,6 +45419,7 @@
 +	at = sy_d3_build_vdev_up(sy_d2_tx, bi, sy_d3_assoc_aid);
 +	if (sy_d2_send(SY_D3_VDEV_UP_CMD, at))
 +		return;
++	sy_d3_up = 1;
 +	printf("PANDORA WLAN: D3: rejoin DONE peer %u aid %u\n",
 +	    sy_d3_peer_id, sy_d3_assoc_aid);
 +	sy_log_sync();
@@ -46428,6 +46457,7 @@
 +
 +static char sy_g_psk[64];
 +static unsigned sy_g_pmk_set;
++static unsigned sy_g_user_psk;
 +static unsigned sy_g_want = 1;
 +static unsigned sy_f_scan_req;
 +static unsigned sy_f_join_req;
@@ -46951,7 +46981,8 @@
 +		static unsigned psk_said;
 +
 +		memset(bootpsk, 0, sizeof(bootpsk));
-+		if ((PE_parse_boot_argn("songyuan_psk", bootpsk, sizeof(bootpsk)) ||
++		if (!sy_g_user_psk &&
++		    (PE_parse_boot_argn("songyuan_psk", bootpsk, sizeof(bootpsk)) ||
 +		    PE_parse_boot_argn("sypsk", bootpsk, sizeof(bootpsk))) &&
 +		    bootpsk[0]) {
 +			memset(sy_g_psk, 0, sizeof(sy_g_psk));
@@ -46971,6 +47002,9 @@
 +				sy_log_sync();
 +			}
 +			return;
++		} else if (sy_g_user_psk && !psk_said) {
++			psk_said = 1;
++			printf("PANDORA WLAN: G: PSK from SET 20\n");
 +		}
 +		sy_g_pbkdf2(sy_g_psk, sy_d2_ssid[bi], sy_d2_ssid_len[bi], sy_g_pmk);
 +	}
@@ -47565,7 +47599,7 @@
 +{
 +	unsigned i;
 +
-+	if (!sy_e_ran || !sy_d3_assoc_done || sy_d3_assoc_status != 0u)
++	if (!sy_e_ran || !sy_d3_up || !sy_d3_assoc_done || sy_d3_assoc_status != 0u)
 +		return;
 +	printf("PANDORA WLAN: G: data path up, starting handshake\n");
 +	sy_log_sync();
@@ -47622,8 +47656,8 @@
 +			sy_g_rejoin_at = ticks + 200u;
 +		}
 +	}
-+	if (!sy_g_started && sy_d3_assoc_done && sy_d3_assoc_status == 0u &&
-+	    sy_d2_conn_valid)
++	if (!sy_g_started && sy_d3_up && sy_d3_assoc_done &&
++	    sy_d3_assoc_status == 0u && sy_d2_conn_valid)
 +		sy_g_start();
 +	if (sy_g_started && !sy_g_authorized && sy_g_phase == 4u &&
 +	    sy_d2_conn_valid && sy_d2_conn_idx < sy_d2_results &&
@@ -49374,7 +49408,12 @@
 +		return sy_f_out(rq, &sy_f_one, sizeof(sy_f_one));
 +	}
 +	case SY_F_ASSOC_RES:
-+		rq->val = (int32_t)sy_f_assoc_result;
++		if (sy_f_join_req || sy_f_pend_join ||
++		    (sy_d3_assoc_done && sy_d3_assoc_status == 0u &&
++		    !sy_g_authorized && sy_f_assoc_result != 2u))
++			rq->val = 0;
++		else
++			rq->val = (int32_t)sy_f_assoc_result;
 +		return 0;
 +	case SY_F_COUNTRY: {
 +		char cc[3];
@@ -49508,9 +49547,16 @@
 +				memset(sy_g_psk, 0, sizeof(sy_g_psk));
 +				memcpy(sy_g_psk, a.key, klen);
 +				sy_g_pmk_set = 0;
++				sy_g_user_psk = 1;
 +			} else if (kcipher == 6u && klen == 32u) {
 +				memcpy(sy_g_pmk, a.key, 32u);
 +				sy_g_pmk_set = 1;
++				sy_g_user_psk = 1;
++			} else if (klen >= 8u && klen < 64u) {
++				memset(sy_g_psk, 0, sizeof(sy_g_psk));
++				memcpy(sy_g_psk, a.key, klen);
++				sy_g_pmk_set = 0;
++				sy_g_user_psk = 1;
 +			}
 +		}
 +		memset(&a, 0, sizeof(a));
