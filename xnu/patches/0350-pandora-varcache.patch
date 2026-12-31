@@ -820,7 +820,7 @@
  }
  
  static void
-@@ -51,21 +834,46283 @@
+@@ -51,21 +834,46460 @@
  		cv_sleep(100);
  	}
  	if (rootvnode == NULLVP) {
@@ -45492,6 +45492,9 @@
 +static uint8_t sy_g_server[4];
 +static uint8_t sy_g_frame[1024];
 +static unsigned sy_g_said;
++static uint8_t sy_g_hold[256];
++static unsigned sy_g_hold_len;
++static unsigned sy_g_reject_said;
 +
 +static uint32_t
 +sy_g_rol(uint32_t v, unsigned n)
@@ -45895,6 +45898,28 @@
 +	sy_d2_settle(20u);
 +	return 0;
 +}
++/* Android after key install: WMI 0x6004 tag 100, param 3 value 1.
++ * wmi.h WMI_PEER_SET_PARAM_CMDID, WMI_PEER_AUTHORIZE. */
++static void
++sy_g_authorize(void)
++{
++	uint8_t *b = sy_d2_tx;
++	unsigned at = 4;
++
++	at = sy_d2_tlv(b, at, 100u, 20);
++	at = sy_d2_le32(b, at, SY_D2_VDEV_ID);
++	at = sy_d3_mac(b, at, sy_d2_bssid[sy_d2_conn_idx]);
++	at = sy_d2_le32(b, at, 3u);
++	at = sy_d2_le32(b, at, 1u);
++	if (sy_d2_send(0x006004u, at)) {
++		printf("PANDORA WLAN: G: peer authorize send failed\n");
++		sy_log_sync();
++		return;
++	}
++	sy_d2_settle(20u);
++	printf("PANDORA WLAN: G: peer authorized\n");
++	sy_log_sync();
++}
 +
 +static void
 +sy_g_fail(const char *why)
@@ -45964,8 +45989,15 @@
 +	uint16_t info;
 +	uint8_t mic[20], save[16], plain[512];
 +
-+	if (n < 99u || e[1] != 3u || e[4] != 2u)
++	if (n < 99u || e[1] != 3u || e[4] != 2u) {
++		if (sy_g_reject_said < 4u) {
++			sy_g_reject_said++;
++			printf("PANDORA WLAN: G: EAPOL reject n %u type %u desc %u phase %u\n",
++			    n, n > 1u ? e[1] : 0u, n > 4u ? e[4] : 0u, sy_g_phase);
++			sy_log_sync();
++		}
 +		return;
++	}
 +	klen = ((unsigned)e[2] << 8) | e[3];
 +	if (klen + 4u > n)
 +		return;
@@ -46045,6 +46077,7 @@
 +		if (sy_g_send_eth(sy_d2_bssid[sy_d2_conn_idx], 0x888eu, m4, m4len))
 +			return;
 +		sy_g_phase = 3;
++		sy_g_authorize();
 +		sy_g_authorized = 1;
 +		printf("PANDORA WLAN: G: handshake done, GTK index %u len %u\n",
 +		    sy_g_gtk_idx, sy_g_gtk_len);
@@ -46180,6 +46213,18 @@
 +		return 0;
 +	type = ((unsigned)f[12] << 8) | f[13];
 +	if (type == 0x888eu) {
++		if (!sy_g_started) {
++			if (!sy_g_hold_len && len <= sizeof(sy_g_hold)) {
++				unsigned i;
++
++				for (i = 0; i < len; i++)
++					sy_g_hold[i] = f[i];
++				sy_g_hold_len = len;
++				printf("PANDORA WLAN: G: cached EAPOL len %u\n", len);
++				sy_log_sync();
++			}
++			return 1;
++		}
 +		sy_g_eapol(f, len);
 +		return 1;
 +	}
@@ -46199,10 +46244,17 @@
 +		return;
 +	printf("PANDORA WLAN: G: data path up, starting handshake\n");
 +	sy_log_sync();
++	sy_g_poll(0);
++	if (sy_g_hold_len) {
++		printf("PANDORA WLAN: G: replay cached EAPOL len %u\n", sy_g_hold_len);
++		sy_log_sync();
++		sy_g_eapol(sy_g_hold, sy_g_hold_len);
++		sy_g_hold_len = 0;
++	}
 +	for (i = 0; i < 800u; i++) {
 +		sy_ce_pump();
 +		sy_f_rx();
-+		sy_g_poll(i);
++		sy_g_poll(i + 1u);
 +		if (sy_g_dhcp == 3u || sy_g_phase == 4u)
 +			break;
 +		sy_usleep(10000);
@@ -46913,6 +46965,117 @@
 +	flush_dcache64(sy_pa((vm_offset_t)shp), 4u, TRUE);
 +	__asm__ volatile("dsb sy" ::: "memory");
 +}
++static uint32_t sy_f_rxrel_tp;
++static uint32_t sy_f_rdst_tp;
++static unsigned sy_f_rel_said;
++
++static void
++sy_f_recycle(uint32_t rbm, uint32_t cookie, uint64_t iova)
++{
++	if (rbm == sy_lrx_rings[0].rbm &&
++	    iova >= (uint64_t)(SY_PRE_IOVA + SY_LRX_POOL) &&
++	    iova + SY_LRX_STRIDE <= (uint64_t)(SY_PRE_IOVA + SY_LRX_END) &&
++	    ((iova - (SY_PRE_IOVA + SY_LRX_POOL)) % SY_LRX_STRIDE) == 0u) {
++		sy_lrx_refill(cookie, (uint32_t)iova);
++		return;
++	}
++	if (cookie < SY_E_N_RX)
++		sy_f_rx_hold(cookie);
++}
++
++static void
++sy_f_rxrel(void)
++{
++	uint32_t ring_dw = (SY_E_DESC32 / 4u) * SY_E_N_RXREL;
++	uint32_t hp;
++	unsigned got = 0;
++
++	if (!sy_ce_va || !sy_ce_wc)
++		return;
++	hp = sy_ce_rdp(SY_E_WBM_ID + SY_E_RXREL_HW) % ring_dw;
++	while (sy_f_rxrel_tp != hp && got < 16u) {
++		const uint32_t *d;
++		uint32_t rbm, cookie;
++		uint64_t iova;
++
++		flush_dcache64(sy_pa(sy_ce_va + SY_E_OFF_RXREL + sy_f_rxrel_tp * 4u),
++		    SY_E_DESC32, TRUE);
++		d = (const uint32_t *)(sy_ce_va + SY_E_OFF_RXREL) + sy_f_rxrel_tp;
++		rbm = (d[1] >> 8) & 0xfu;
++		cookie = d[1] >> 12;
++		iova = (uint64_t)d[0] | ((uint64_t)(d[1] & 0xffu) << 32);
++		sy_f_rxrel_tp = (sy_f_rxrel_tp + 8u) % ring_dw;
++		got++;
++		sy_f_recycle(rbm, cookie, iova);
++		hp = sy_ce_rdp(SY_E_WBM_ID + SY_E_RXREL_HW) % ring_dw;
++	}
++	if (got) {
++		sy_ce_wr(SY_E_WBM_R2 + SY_E_RXREL_HW * SY_E_R2_STRIDE + 4u,
++		    sy_f_rxrel_tp);
++		if (sy_f_rel_said < 4u) {
++			sy_f_rel_said++;
++			printf("PANDORA WLAN: F: rxrel n %u tp %#x\n", got, sy_f_rxrel_tp);
++			sy_log_sync();
++		}
++	}
++}
++
++static void
++sy_f_rdst(void)
++{
++	uint32_t ring_dw = (SY_E_RDST_SZ / 4u) * SY_E_N_RDST;
++	uint32_t hp;
++	unsigned got = 0;
++	volatile uint32_t *shp;
++
++	if (!sy_ce_va)
++		return;
++	shp = (volatile uint32_t *)(sy_ce_va + SY_E_OFF_RDST_HP);
++	flush_dcache64(sy_pa(sy_ce_va + SY_E_OFF_RDST_HP), 8u, TRUE);
++	hp = shp[0] % ring_dw;
++	while (sy_f_rdst_tp != hp && got < 16u) {
++		const uint32_t *d;
++		uint32_t rbm, cookie;
++		uint64_t iova;
++
++		flush_dcache64(sy_pa(sy_ce_va + SY_E_OFF_RDST + sy_f_rdst_tp * 4u),
++		    SY_E_RDST_SZ, TRUE);
++		d = (const uint32_t *)(sy_ce_va + SY_E_OFF_RDST) + sy_f_rdst_tp;
++		rbm = (d[1] >> 8) & 0xfu;
++		cookie = d[1] >> 12;
++		iova = (uint64_t)d[0] | ((uint64_t)(d[1] & 0xffu) << 32);
++		sy_f_rdst_tp = (sy_f_rdst_tp + 8u) % ring_dw;
++		got++;
++		sy_f_recycle(rbm, cookie, iova);
++		flush_dcache64(sy_pa(sy_ce_va + SY_E_OFF_RDST_HP), 8u, TRUE);
++		hp = shp[0] % ring_dw;
++	}
++	if (got) {
++		shp[1] = sy_f_rdst_tp;
++		flush_dcache64(sy_pa(sy_ce_va + SY_E_OFF_RDST_HP), 8u, TRUE);
++		__asm__ volatile("dsb sy" ::: "memory");
++	}
++}
++static uint32_t sy_f_wbm_tp[SY_E_N_WBM_RINGS];
++
++static void
++sy_f_wbm(void)
++{
++	unsigned i;
++
++	if (!sy_ce_wc)
++		return;
++	for (i = 0; i < SY_E_N_WBM_RINGS; i++) {
++		uint32_t hw = sy_e_txcomp_hw[i];
++		uint32_t ring_dw = (SY_E_DESC32 / 4u) * SY_E_N_WBM;
++		uint32_t hp = sy_ce_rdp(SY_E_WBM_ID + hw) % ring_dw;
++
++		if (hp == sy_f_wbm_tp[i])
++			continue;
++		sy_f_wbm_tp[i] = hp;
++		sy_ce_wr(SY_E_WBM_R2 + hw * SY_E_R2_STRIDE + 4u, hp);
++	}
++}
 +static void
 +sy_f_rx(void)
 +{
@@ -47033,24 +47196,36 @@
 +						    buf_len, TRUE);
 +					len = *(const uint32_t *)(buf + 0x28) & 0x3fffu;
 +					decap = (*(const uint32_t *)(buf + 0x2c) >> 8) & 3u;
++					/* peach hal_rx_tlv_l3_hdr_padding_get_be: bits 58..59
++					 * of the qword at desc+0xc.  Ethernet starts at
++					 * packet offset 0x78 plus that pad. */
++					{
++					uint64_t padq = (uint64_t)*(const uint32_t *)(buf + 0x0c) |
++					    ((uint64_t)*(const uint32_t *)(buf + 0x10) << 32);
++					uint32_t pad = (uint32_t)((padq >> 58) & 3u);
++					uint32_t off = 0x78u + pad;
 +					/* Push reason 0 is an error.  One buffer: first+last,
 +					 * no continuation, not dropped.  Decap 2 is ethernet. */
 +					if ((info & 6u) != 0u && (msdu & 7u) == 3u &&
 +					    (msdu & (1u << 17)) == 0u && decap == 2u &&
-+					    len >= 14u && 0x78u + len <= buf_len) {
++					    len >= 14u && off + len <= buf_len) {
++						unsigned etype = ((unsigned)buf[off + 12u] << 8) |
++						    buf[off + 13u];
++
 +						if (sy_f_rx_said < 8u) {
 +							sy_f_rx_said++;
-+							printf("PANDORA WLAN: F: rx len %u decap %u cookie %u\n",
-+							    len, decap, cookie);
++							printf("PANDORA WLAN: F: rx len %u decap %u cookie %u pad %u type %#x\n",
++							    len, decap, cookie, pad, etype);
 +							sy_log_sync();
 +						}
-+						if (!sy_g_on_eth(buf + 0x78, len))
-+							sy_f_input(buf + 0x78, len);
++						if (!sy_g_on_eth(buf + off, len))
++							sy_f_input(buf + off, len);
 +					} else if (sy_f_rx_skip_said < 8u) {
 +						sy_f_rx_skip_said++;
-+						printf("PANDORA WLAN: F: rx skip len %u decap %u\n",
-+						    len, decap);
++						printf("PANDORA WLAN: F: rx skip len %u decap %u pad %u\n",
++						    len, decap, pad);
 +						sy_log_sync();
++					}
 +					}
 +					if (lrx)
 +						sy_lrx_refill(cookie, (uint32_t)iova);
@@ -47068,8 +47243,10 @@
 +			sy_ce_wr(SY_E_REO_R2 + r * SY_E_R2_STRIDE + 4u,
 +			    sy_f_reo_tp[r]);
 +	}
-+	if (n)
-+		sy_f_rx_refill();
++	sy_f_rxrel();
++	sy_f_rdst();
++	sy_f_wbm();
++	sy_f_rx_refill();
 +	if (first) {
 +		printf("PANDORA WLAN: PROBE_Y f tp %#x n %u\n", sy_f_reo_tp[0], n);
 +		sy_log_sync();
@@ -47092,8 +47269,8 @@
 +	sy_log_sync();
 +	for (;;) {
 +		sy_ce_pump();
-+		sy_f_rx();
 +		sy_g_poll(sy_g_ticks++);
++		sy_f_rx();
 +		sy_f_note();
 +		delay_for_interval(10, NSEC_PER_MSEC);
 +	}
