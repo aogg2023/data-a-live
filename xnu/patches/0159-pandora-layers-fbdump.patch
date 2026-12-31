@@ -8,11 +8,11 @@ index 757f23a..9f3c44c 100644
  
 +/*
 + * Frame dumps (pandora_fbdump, iokit/Kernel/arm/SweetFramebuffer.cpp) go to the log file
-+ * after its header and 4 MiB ring. State: 0 free, 1 being filled by AppleCLCD::present,
++ * after RDDM at block 2048. State: 0 free, 1 being filled by AppleCLCD::present,
 + * 2 waiting for the log thread to write it.
 + */
-+#define PFD_FIRST_BLOCK (1 + SWEET_LOG_SIZE / UFS_BLOCK)
-+#define PFD_SIZE        (SWEET_LOG_SIZE - UFS_BLOCK)
++#define PFD_FIRST_BLOCK 3584u /* after RDDM: 2048 + 0x600000/4096 */
++#define PFD_SIZE        (512u * UFS_BLOCK)
 +static uint8_t pfd_buf[PFD_SIZE];
 +static _Atomic uint32_t pfd_state;
 +static uint32_t pfd_len;
