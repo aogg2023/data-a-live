@@ -819,7 +819,7 @@
  }
  
  static void
-@@ -51,21 +834,47097 @@
+@@ -51,21 +834,47601 @@
  		cv_sleep(100);
  	}
  	if (rootvnode == NULLVP) {
@@ -1255,7 +1255,12 @@
 +static void sy_g_on_deauth(void);
 +static void sy_g_bind(void);
 +static void sy_g_unbind(void);
++static uint8_t sy_g_pmk[32];
 +static void sy_d3_rejoin(void);
++static void sy_d3_leave(void);
++static int sy_d3_join(unsigned bi);
++static int sy_d2_rescan(void);
++static void sy_radio_mac_copy(uint8_t mac[6]);
 +static unsigned sy_g_len(const char *s);
 +static void sy_e_probe(const char *tag);
 +static void sy_hs_hex(const char *tag, const uint8_t *p, unsigned n);
@@ -2670,7 +2675,24 @@
 +			}
 +		}
 +	}
-+	sy_wr(conf, SY_EP_CONF + 0x04, pci_cmd);	/* restore the endpoint's command register */
++	{
++		uint32_t live = sy_rd(conf, SY_EP_CONF + 0x04);
++
++		printf("PANDORA WLAN: PCI cmd saved %#x live %#x step %d\n",
++		    pci_cmd, live, sy_step);
++		if (sy_step >= 15) {
++			/* Mission firmware needs memory decode and bus master.
++			 * The saved value is from the start of this call, before BHI
++			 * raised the endpoint command to 0x406. */
++			sy_wr(conf, SY_EP_CONF + 0x04,
++			    (live & ~0xffffUL) | ((live | 0x406UL) & 0xffffUL));
++			printf("PANDORA WLAN: PCI cmd kept %#x\n",
++			    sy_rd(conf, SY_EP_CONF + 0x04));
++		} else {
++			sy_wr(conf, SY_EP_CONF + 0x04, pci_cmd);
++		}
++		sy_log_sync();
++	}
 +	}
 +	return true;
 +}
@@ -33824,7 +33846,7 @@
 +static int
 +sy_net_attach(void)
 +{
-+	static const uint8_t mac[6] = { 0x02, 0x00, 0x00, 0x00, 0x01, 0x00 };
++	uint8_t mac[6] = { 0x02, 0x00, 0x00, 0x00, 0x01, 0x00 };
 +	static const uint8_t bcast[6] = { 0xff, 0xff, 0xff, 0xff, 0xff, 0xff };
 +	struct ifnet_init_eparams p;
 +	errno_t e;
@@ -33868,6 +33890,7 @@
 +		sy_ifp = NULL;
 +		return -1;
 +	}
++	sy_radio_mac_copy(mac);
 +	ifnet_set_lladdr(sy_ifp, mac, 6);
 +	(void)bpf_attach(sy_ifp, DLT_EN10MB, 14, NULL, NULL);
 +	ifnet_set_flags(sy_ifp, IFF_UP, IFF_UP);
@@ -37840,7 +37863,8 @@
 +#define SY_D2_SCAN_NOTIFY	31u	/* STARTED|COMPLETED|BSS|FOREIGN|DEQUEUED */
 +#define SY_D2_CHAN_FIRST	2412u	/* channel 1 */
 +#define SY_D2_CHAN_STEP	5u
-+#define SY_D2_CHAN_COUNT	13u	/* 1..13 */
++#define SY_D2_CHAN_COUNT	26u	/* Android 0x3003 len 0x2ec, wmi_txall.txt:85 */
++#define SY_D2_CHAN_MODE_11A	0u
 +#define SY_D2_VDEV_ID		0u
 +#define SY_D2_PDEV_ID		0u
 +#define SY_D2_REG_INFO1		0x001a0000u	/* android_dmesg.txt:2640, ch 6 */
@@ -37897,6 +37921,12 @@
 +static unsigned sy_d2_le32(uint8_t *b, unsigned at, uint32_t v);
 +static unsigned sy_d2_tlv(uint8_t *b, unsigned at, uint32_t tag, uint32_t len);
 +static unsigned sy_d2_chan(uint8_t *b, unsigned at, uint32_t freq, uint32_t info);
++static unsigned sy_d2_chan_ex(uint8_t *b, unsigned at, uint32_t mhz, uint32_t band,
++    uint32_t center, uint32_t info, uint32_t r1, uint32_t r2);
++static uint32_t sy_d2_chan_mhz(unsigned i);
++static uint32_t sy_d2_chan_scan_info(unsigned i);
++static uint32_t sy_d2_chan_scan_r1(unsigned i);
++static uint32_t sy_d2_chan_scan_r2(unsigned i);
 +static int sy_d2_send(uint32_t cmd, unsigned end);
 +static int sy_d2_wait_credit(unsigned need, unsigned ms);
 +static void sy_d2_settle(unsigned ms);
@@ -37937,16 +37967,68 @@
 +
 +/* 28-byte WMI channel record (wmi.h:3441-3449, filled as wmi.c:2493-2545). */
 +static unsigned
-+sy_d2_chan(uint8_t *b, unsigned at, uint32_t freq, uint32_t info)
++sy_d2_chan_mhz(unsigned i)
++{
++	static const uint32_t mhz[SY_D2_CHAN_COUNT] = {
++		2412, 2417, 2422, 2427, 2432, 2437, 2442, 2447, 2452, 2457,
++		2462, 2467, 2472, 5180, 5200, 5220, 5240, 5260, 5280, 5300,
++		5320, 5745, 5765, 5785, 5805, 5825
++	};
++
++	return i < SY_D2_CHAN_COUNT ? mhz[i] : 0;
++}
++
++static uint32_t
++sy_d2_chan_scan_info(unsigned i)
++{
++	if (i < 13u)
++		return 0x221801u;	/* Android 2.4 scan rows, wmi_txall.txt:85 */
++	if (i >= 17u && i <= 20u)
++		return 0x2a1c80u;	/* Android DFS rows, wmi_txall.txt:76 */
++	return 0x221800u;
++}
++
++static uint32_t
++sy_d2_chan_scan_r1(unsigned i)
++{
++	if (i < 13u)
++		return SY_D2_REG_INFO1;
++	if (i < 21u)
++		return 0x180000u;
++	return 0x210000u;
++}
++
++static uint32_t
++sy_d2_chan_scan_r2(unsigned i)
++{
++	if (i < 13u)
++		return 0x11a00u;	/* Android 2.4 scan r2, wmi_txall.txt:85 */
++	if (i < 21u)
++		return 0x31800u;
++	if (i == 25u)
++		return 0x2100u;
++	return 0x22100u;
++}
++
++static unsigned
++sy_d2_chan_ex(uint8_t *b, unsigned at, uint32_t mhz, uint32_t band,
++    uint32_t center, uint32_t info, uint32_t r1, uint32_t r2)
 +{
 +	at = sy_d2_tlv(b, at, SY_D2_TAG_CHANNEL, 24);
-+	at = sy_d2_le32(b, at, freq);
-+	at = sy_d2_le32(b, at, freq);
-+	at = sy_d2_le32(b, at, 0);
++	at = sy_d2_le32(b, at, mhz);
++	at = sy_d2_le32(b, at, band);
++	at = sy_d2_le32(b, at, center);
 +	at = sy_d2_le32(b, at, info);
-+	at = sy_d2_le32(b, at, SY_D2_REG_INFO1);
-+	at = sy_d2_le32(b, at, SY_D2_REG_INFO2);
++	at = sy_d2_le32(b, at, r1);
++	at = sy_d2_le32(b, at, r2);
 +	return at;
++}
++
++static unsigned
++sy_d2_chan(uint8_t *b, unsigned at, uint32_t freq, uint32_t info)
++{
++	return sy_d2_chan_ex(b, at, freq, freq, 0, info,
++	    SY_D2_REG_INFO1, SY_D2_REG_INFO2);
 +}
 +
 +/* WMI_INIT spent the one credit. No ATH12K_HTC_RECORD_CREDITS ever arrives. */
@@ -38040,12 +38122,13 @@
 +
 +	at = sy_d2_tlv(b, at, SY_D2_TAG_SCAN_CHAN_LIST, 12);
 +	at = sy_d2_le32(b, at, n);
-+	at = sy_d2_le32(b, at, 0);		/* flags */
++	at = sy_d2_le32(b, at, 2);		/* Android 0x3003 flags, wmi_txall.txt:85 */
 +	at = sy_d2_le32(b, at, SY_D2_PDEV_ID);
-+	at = sy_d2_tlv(b, at, SY_D2_TAG_ARRAY_STRUCT, (28u * n) - 4u);
++	at = sy_d2_tlv(b, at, SY_D2_TAG_ARRAY_STRUCT, 28u * n);
 +	for (i = 0; i < n; i++)
-+		at = sy_d2_chan(b, at, SY_D2_CHAN_FIRST + i * SY_D2_CHAN_STEP,
-+		    SY_D2_CHAN_MODE_11G | SY_D2_CHAN_FLAG_ALLOW_HE);
++		at = sy_d2_chan_ex(b, at, sy_d2_chan_mhz(i), sy_d2_chan_mhz(i), 0,
++		    sy_d2_chan_scan_info(i), sy_d2_chan_scan_r1(i),
++		    sy_d2_chan_scan_r2(i));
 +	return at;
 +}
 +
@@ -38139,7 +38222,7 @@
 +	at = sy_d2_le32(b, at, 0);		/* scan start offset */
 +	at = sy_d2_tlv(b, at, SY_D2_TAG_ARRAY_UINT32, n * 4u);
 +	for (i = 0; i < n; i++)
-+		at = sy_d2_le32(b, at, SY_D2_CHAN_FIRST + i * SY_D2_CHAN_STEP);
++		at = sy_d2_le32(b, at, sy_d2_chan_mhz(i));
 +	at = sy_d2_tlv(b, at, SY_D2_TAG_ARRAY_FIXED, 0);	/* no SSID */
 +	at = sy_d2_tlv(b, at, SY_D2_TAG_ARRAY_FIXED, 8);	/* one BSSID */
 +	for (i = 0; i < 6u; i++)
@@ -38211,6 +38294,11 @@
 +	unsigned i;
 +	uint32_t mode = (freq < 2500u) ? SY_D2_MODE_11AX_HE20_2G : SY_D2_MODE_11AX_HE20;
 +	uint32_t info = mode;
++	uint32_t band = freq;
++	uint32_t center = 0;
++	uint32_t r1 = SY_D2_REG_INFO1;
++	uint32_t r2 = SY_D2_REG_INFO2;
++	unsigned ci;
 +	uint32_t chains = (sy_wmi_rf_chains >= 1u && sy_wmi_rf_chains <= 4u) ?
 +	    sy_wmi_rf_chains : 2u;
 +
@@ -38236,7 +38324,23 @@
 +	at = sy_d2_le32(b, at, 0);		/* mbssid tx vdev */
 +	at = sy_d2_le32(b, at, 0);		/* eht ops */
 +	at = sy_d2_le32(b, at, 0xffffffffu);	/* punct bitmap */
-+	at = sy_d2_chan(b, at, freq, info);
++	if (freq == 5220u) {
++		/* Android 5 GHz vdev start, wmi_txall.txt:551 */
++		band = 5210u;
++		center = 5250u;
++		info = 0x14u;
++		r1 = 0x180000u;
++		r2 = 0x1800u;
++	} else if (freq >= 2500u) {
++		for (ci = 0; ci < SY_D2_CHAN_COUNT; ci++) {
++			if (sy_d2_chan_mhz(ci) == freq) {
++				r1 = sy_d2_chan_scan_r1(ci);
++				r2 = sy_d2_chan_scan_r2(ci);
++				break;
++			}
++		}
++	}
++	at = sy_d2_chan_ex(b, at, freq, band, center, info, r1, r2);
 +	at = sy_d2_tlv(b, at, SY_D2_TAG_ARRAY_STRUCT, 0);
 +	return at;
 +}
@@ -38318,7 +38422,7 @@
 +static int
 +sy_d2_eligible(unsigned bi)
 +{
-+	if (sy_d2_freq[bi] >= 2500u || !sy_d2_ssid_len[bi] || !sy_d2_ssid[bi][0] ||
++	if (!sy_d2_ssid_len[bi] || !sy_d2_ssid[bi][0] ||
 +	    !sy_d2_nrates[bi] || (sy_d2_cap[bi] & 3u) != 1u)
 +		return 0;
 +	sy_d2_seclen[bi] = 0;
@@ -44079,7 +44183,7 @@
 +	at = sy_d2_build_start_scan(sy_d2_tx);
 +	if (sy_d2_send(SY_D2_START_SCAN_CMD, at))
 +		return;
-+	for (spent = 0; spent < 15000u && !sy_d2_scan_completed; spent += 10u) {
++	for (spent = 0; spent < 20000u && !sy_d2_scan_completed; spent += 10u) {
 +		sy_ce_pump();
 +		sy_usleep(10000);
 +	}
@@ -44522,7 +44626,8 @@
 +	(void)sy_d2_le32(b, 4u + 28u, sy_d3_assoc_cap);
 +	(void)sy_d2_le32(b, 4u + 32u, 1);	/* listen interval */
 +	(void)sy_d2_le32(b, 4u + 52u, 1);	/* nss */
-+	(void)sy_d2_le32(b, 4u + 60u, SY_D2_CHAN_MODE_11G);
++	(void)sy_d2_le32(b, 4u + 60u, sy_d2_freq[bi] < 2500u ?
++	    SY_D2_CHAN_MODE_11G : SY_D2_CHAN_MODE_11A);
 +	(void)sy_d2_le32(b, 4u + 72u, nr);
 +	(void)sy_d2_le32(b, 4u + 172u, sec ? 11u : 1u);	/* auth mode */
 +	(void)sy_d2_le32(b, 4u + 180u, 0xffffffffu);	/* punct bitmap */
@@ -44647,6 +44752,238 @@
 +	printf("PANDORA WLAN: D3: 1 s after vdev up left %#x mhi %#x\n", sy_d3_left,
 +	    sy_bar_va ? sy_rd(sy_bar_va, 0x48) : 0u);
 +	sy_log_sync();
++}
++
++static void
++sy_radio_mac_copy(uint8_t mac[6])
++{
++	unsigned i, any = 0;
++
++	for (i = 0; i < 6u; i++)
++		if (sy_d2_our_mac[i])
++			any = 1;
++	if (any) {
++		for (i = 0; i < 6u; i++)
++			mac[i] = sy_d2_our_mac[i];
++		return;
++	}
++	for (i = 0; i < 6u; i++)
++		if (sy_wmi_mac[i])
++			any = 1;
++	if (any) {
++		for (i = 0; i < 6u; i++)
++			mac[i] = sy_wmi_mac[i];
++		return;
++	}
++	mac[0] = 0x02;
++	mac[1] = 0x00;
++	mac[2] = 0x00;
++	mac[3] = 0x00;
++	mac[4] = 0x01;
++	mac[5] = 0x00;
++}
++
++static unsigned
++sy_d3_build_vdev_id(uint8_t *b, uint32_t tag)
++{
++	unsigned at = 4;
++
++	at = sy_d2_tlv(b, at, tag, 4);
++	at = sy_d2_le32(b, at, SY_D2_VDEV_ID);
++	return at;
++}
++
++static unsigned
++sy_d3_build_peer_delete(uint8_t *b, const uint8_t *mac)
++{
++	unsigned at = 4;
++	unsigned i;
++
++	at = sy_d2_tlv(b, at, 98u, 12);
++	at = sy_d2_le32(b, at, SY_D2_VDEV_ID);
++	for (i = 0; i < 6u; i++)
++		b[at++] = mac[i];
++	b[at++] = 0;
++	b[at++] = 0;
++	return at;
++}
++
++static void
++sy_d3_leave(void)
++{
++	unsigned at;
++	unsigned bi = sy_d2_conn_idx;
++
++	if (!sy_htc_htt_ok)
++		return;
++	at = sy_d3_build_vdev_id(sy_d2_tx, 93u);
++	(void)sy_d2_send(0x005006u, at);
++	sy_d2_settle(40u);
++	if (sy_d2_conn_valid && bi < sy_d2_results) {
++		at = sy_d3_build_peer_delete(sy_d2_tx, sy_d2_bssid[bi]);
++		(void)sy_d2_send(0x006002u, at);
++		sy_d2_settle(40u);
++	}
++	at = sy_d3_build_vdev_id(sy_d2_tx, 94u);
++	(void)sy_d2_send(0x005007u, at);
++	sy_d2_settle(40u);
++	sy_d3_peer_mapped = 0;
++	sy_d3_assoc_done = 0;
++	sy_d3_auth_ok = 0;
++	sy_d2_vdev_start_done = 0;
++	sy_d2_conn_valid = 0;
++	printf("PANDORA WLAN: D3: left BSS\n");
++	sy_log_sync();
++}
++
++static int
++sy_d2_rescan(void)
++{
++	unsigned at;
++	unsigned spent;
++	unsigned keep = 0;
++	uint8_t bssid[6], ssid[33];
++	unsigned sl = 0;
++	uint32_t freq = 0;
++	int rssi = 0;
++
++	if (!sy_htc_htt_ok || !sy_d2_ran)
++		return -1;
++	if (sy_d2_conn_valid && sy_d2_conn_idx < sy_d2_results) {
++		keep = 1;
++		memcpy(bssid, sy_d2_bssid[sy_d2_conn_idx], 6);
++		sl = sy_d2_ssid_len[sy_d2_conn_idx];
++		memcpy(ssid, sy_d2_ssid[sy_d2_conn_idx], sl + 1u);
++		freq = sy_d2_freq[sy_d2_conn_idx];
++		rssi = sy_d2_rssi[sy_d2_conn_idx];
++	}
++	sy_d2_results = 0;
++	sy_d2_scan_started = 0;
++	sy_d2_scan_completed = 0;
++	at = sy_d2_build_start_scan(sy_d2_tx);
++	if (sy_d2_send(SY_D2_START_SCAN_CMD, at))
++		return -1;
++	for (spent = 0; spent < 20000u && !sy_d2_scan_completed; spent += 10u) {
++		sy_ce_pump();
++		sy_usleep(10000);
++	}
++	if (keep) {
++		unsigned i;
++
++		for (i = 0; i < sy_d2_results; i++)
++			if (!memcmp(sy_d2_bssid[i], bssid, 6))
++				break;
++		if (i == sy_d2_results && sy_d2_results < SY_D2_MAX_RESULTS) {
++			memcpy(sy_d2_bssid[i], bssid, 6);
++			memcpy(sy_d2_ssid[i], ssid, sl + 1u);
++			sy_d2_ssid_len[i] = sl;
++			sy_d2_freq[i] = freq;
++			sy_d2_rssi[i] = rssi;
++			sy_d2_results++;
++		}
++		if (i < sy_d2_results)
++			sy_d2_conn_idx = i;
++	}
++	printf("PANDORA WLAN: D2: rescan %s, %u BSS\n",
++	    sy_d2_scan_completed ? "completed" : "no completion", sy_d2_results);
++	sy_log_sync();
++	return sy_d2_scan_completed ? 0 : -1;
++}
++
++static int
++sy_d3_join(unsigned bi)
++{
++	unsigned at;
++	unsigned flen;
++	unsigned tries;
++	uint32_t freq;
++	uint32_t spent;
++	const uint8_t *wmm;
++
++	if (bi >= sy_d2_results || !sy_d2_eligible(bi) || !sy_e_ran)
++		return -1;
++	if (sy_d2_conn_valid)
++		sy_d3_leave();
++	freq = sy_d2_freq[bi];
++	sy_d2_conn_idx = bi;
++	sy_d2_conn_valid = 1;
++	sy_d3_auth_ok = 0;
++	sy_d3_assoc_done = 0;
++	sy_d3_assoc_status = 0;
++	sy_d3_assoc_aid = 0;
++	sy_d2_peer_assoc_done = 0;
++	sy_d3_peer_mapped = 0;
++	sy_d3_left = 0;
++	at = sy_d2_build_peer_create(sy_d2_tx, sy_d2_bssid[bi]);
++	if (sy_d2_send(SY_D2_PEER_CREATE_CMD, at))
++		return -1;
++	sy_d2_settle(100u);
++	sy_d2_vdev_start_done = 0;
++	at = sy_d2_build_vdev_start(sy_d2_tx, freq);
++	if (sy_d2_send(SY_D2_VDEV_START_CMD, at))
++		return -1;
++	for (spent = 0; spent < 5000u && !sy_d2_vdev_start_done; spent += 10u) {
++		sy_ce_pump();
++		sy_usleep(10000);
++	}
++	if (!sy_d2_vdev_start_done || sy_d2_vdev_start_status != 0u)
++		return -1;
++	printf("PANDORA WLAN: D3: join %u '%.*s' freq %u\n",
++	    bi + 1u, (int)sy_d2_ssid_len[bi], (const char *)sy_d2_ssid[bi], freq);
++	sy_log_sync();
++	flen = 30u;
++	memset(sy_d2_frame, 0, 64u);
++	sy_d2_frame[0] = 0xb0u;
++	memcpy(sy_d2_frame + 4u, sy_d2_bssid[bi], 6);
++	memcpy(sy_d2_frame + 10u, sy_d2_our_mac, 6);
++	memcpy(sy_d2_frame + 16u, sy_d2_bssid[bi], 6);
++	sy_d2_frame[26] = 1;
++	memcpy((void *)(sy_ce_va + SY_D2_OFF_FRAME), sy_d2_frame, flen);
++	flush_dcache64(sy_pa(sy_ce_va + SY_D2_OFF_FRAME), (unsigned)SY_D2_FRAME_MAX, TRUE);
++	sy_d2_mgmt_tx_done = 0;
++	sy_d2_desc_id++;
++	at = sy_d2_build_mgmt_tx(sy_d2_tx, flen, flen);
++	if (sy_d2_send(SY_D2_MGMT_TX_SEND_CMD, at))
++		return -1;
++	(void)sy_d3_wait(&sy_d2_mgmt_tx_done, 1000u);
++	if (sy_d3_wait(&sy_d3_auth_ok, 2000u))
++		return -1;
++	if (!sy_d3_peer_mapped && sy_d3_wait(&sy_d3_peer_mapped, 3000u))
++		return -1;
++	if (sy_d3_reo(bi, 16u, 1u) || sy_d3_reo(bi, 0u, 1u))
++		return -1;
++	flen = sy_d3_build_assoc(sy_d2_frame, bi);
++	memcpy((void *)(sy_ce_va + SY_D2_OFF_FRAME), sy_d2_frame, flen);
++	flush_dcache64(sy_pa(sy_ce_va + SY_D2_OFF_FRAME), SY_D2_FRAME_MAX, TRUE);
++	for (tries = 0; tries < 2u && !sy_d3_assoc_done && !sy_d3_left; tries++) {
++		sy_d2_mgmt_tx_done = 0;
++		sy_d2_desc_id++;
++		at = sy_d2_build_mgmt_tx(sy_d2_tx, flen, flen);
++		if (sy_d2_send(SY_D2_MGMT_TX_SEND_CMD, at))
++			return -1;
++		(void)sy_d3_wait(&sy_d2_mgmt_tx_done, 1000u);
++		(void)sy_d3_wait(&sy_d3_assoc_done, 1500u);
++	}
++	if (!sy_d3_assoc_done || sy_d3_assoc_status != 0u || !sy_d3_assoc_aid)
++		return -1;
++	wmm = sy_d2_wmm[bi] ? sy_d3_rsp_wmm() : 0;
++	if (wmm && sy_d3_reo(bi, 1u, 7u))
++		return -1;
++	at = sy_d3_build_peer_assoc(sy_d2_tx, bi, sy_d3_assoc_aid, wmm ? 1u : 0u);
++	if (sy_d2_send(SY_D3_PEER_ASSOC_CMD, at))
++		return -1;
++	if (sy_d3_wait(&sy_d2_peer_assoc_done, 2000u))
++		return -1;
++	at = sy_d3_build_wmm(sy_d2_tx, wmm);
++	if (sy_d2_send(0x00500du, at))
++		return -1;
++	sy_d2_settle(20u);
++	at = sy_d3_build_vdev_up(sy_d2_tx, bi, sy_d3_assoc_aid);
++	if (sy_d2_send(SY_D3_VDEV_UP_CMD, at))
++		return -1;
++	printf("PANDORA WLAN: D3: join DONE aid %u\n", sy_d3_assoc_aid);
++	sy_log_sync();
++	return 0;
 +}
 +
 +static void
@@ -45777,6 +46114,13 @@
 +}
 +
 +#define SY_G_PSK "qwertyui"
++static char sy_g_psk[64] = SY_G_PSK;
++static unsigned sy_g_pmk_set;
++static unsigned sy_g_want = 1;
++static unsigned sy_f_scan_req;
++static unsigned sy_f_join_req;
++static unsigned sy_f_join_idx;
++static unsigned sy_f_leave_req;
 +/* ---- G: WPA2-PSK four-way handshake, key install, DHCP (stage 25) ----------
 + *
 + * Crypto is the standard construction: PBKDF2-HMAC-SHA1 (4096 rounds) for the
@@ -45784,7 +46128,6 @@
 + * key data.  Key install layout is this phone's: wmi_txall_seq.txt lines 513
 + * and 519 (pairwise flags 0, group flags 1, cipher 4, 16-byte key).
 + * EAPOL travels as ethernet frames through the stage 24 TCL/REO path. */
-+static uint8_t sy_g_pmk[32];
 +static uint8_t sy_g_ptk[48];
 +static uint8_t sy_g_gtk[32];
 +static uint8_t sy_g_snonce[32];
@@ -46171,7 +46514,7 @@
 +	unsigned n = 95u + dlen;
 +
 +	memset(e, 0, 99u);
-+	e[0] = 2;			/* 802.1X-2004 */
++	e[0] = 1;			/* Android STA M2/M4 uses EAPOL version 1 */
 +	e[1] = 3;			/* EAPOL-Key */
 +	e[2] = (uint8_t)(n >> 8);
 +	e[3] = (uint8_t)n;
@@ -46282,7 +46625,9 @@
 +		sy_g_fail(sy_e_ran ? "open network, no handshake" : "data path not up");
 +		return;
 +	}
-+	sy_g_pbkdf2(SY_G_PSK, sy_d2_ssid[bi], sy_d2_ssid_len[bi], sy_g_pmk);
++	if (!sy_g_pmk_set)
++		sy_g_pbkdf2(sy_g_psk, sy_d2_ssid[bi], sy_d2_ssid_len[bi], sy_g_pmk);
++	sy_g_pmk_set = 0;
 +	for (i = 0; i < 32u; i++)
 +		sy_g_snonce[i] = (uint8_t)((t >> ((i & 7u) * 8u)) ^ (i * 0x5bu) ^ sy_d2_our_mac[i % 6u]);
 +	sy_g_phase = 1;
@@ -46765,9 +47110,11 @@
 +	sy_g_dhcp = 0;
 +	sy_g_hold_len = 0;
 +	sy_g_unbind();
-+	sy_g_rejoin = 1;
-+	sy_g_rejoin_at = 0;
-+	printf("PANDORA WLAN: G: deauth reset, rejoin scheduled\n");
++	if (sy_g_want) {
++		sy_g_rejoin = 1;
++		sy_g_rejoin_at = 0;
++	}
++	printf("PANDORA WLAN: G: deauth reset, rejoin %u\n", sy_g_want);
 +	sy_log_sync();
 +}
 +
@@ -46919,6 +47266,14 @@
 +#define SY_F_ASSOC		20
 +#define SY_F_ASSOC_RES		21
 +#define SY_F_DISASSOC		22
++#define SY_F_POWERSAVE		5
++#define SY_F_CHANNELS		27
++#define SY_F_DRIVER		43
++#define SY_F_HARDWARE		44
++#define SY_F_COUNTRY		51
++#define SY_F_CURRENT		103
++#define SY_F_CHANINFO		207
++#define SY_F_HWCHANNELS		254
 +#define SY_F_EV_POWER		1u
 +#define SY_F_EV_LINK		4u
 +#define SY_F_EV_ASSOC		9u
@@ -47098,10 +47453,12 @@
 +	r->channel.version = 1;
 +	if (mhz >= 2400u && mhz < 4000u) {
 +		r->channel.channel = mhz == 2484u ? 14u : (mhz - 2407u) / 5u;
-+		r->channel.flags = 0x2u | 0x8u;
++		r->channel.flags = 0x2u | 0x8u | 0x80u;
 +	} else if (mhz >= 4900u) {
 +		r->channel.channel = (mhz - 5000u) / 5u;
-+		r->channel.flags = 0x2u | 0x10u;
++		r->channel.flags = 0x2u | 0x10u | 0x80u;
++		if (mhz >= 5260u && mhz <= 5320u)
++			r->channel.flags |= 0x100u;
 +	}
 +	r->rssi = (int16_t)sy_d2_rssi[idx];
 +	r->capability = sy_d2_cap[idx];
@@ -47189,17 +47546,19 @@
 +		return sy_f_out(rq, w, sizeof(w));
 +	}
 +	case SY_F_STATE:
-+		return sy_f_value(rq, (uint32_t)sy_f_phase());
++		rq->val = sy_f_phase();
++		return 0;
 +	case SY_F_OPMODE:
-+		return sy_f_value(rq, 1);
++		rq->val = 1;
++		return 0;
 +	case SY_F_AUTH: {
 +		uint32_t w[4];
 +
 +		if (j < 0)
 +			return ENXIO;
 +		w[0] = 1;
-+		w[1] = sy_d3_key_mgmt_offload ? 2u : 1u;
-+		w[2] = 0;
++		w[1] = 1;
++		w[2] = sy_d2_seclen[j] ? 8u : 1u;
 +		w[3] = 0;
 +		return sy_f_out(rq, w, sizeof(w));
 +	}
@@ -47281,6 +47640,76 @@
 +		if (j < 0)
 +			return ENXIO;
 +		return sy_f_value(rq, sy_f_mbps((unsigned)j));
++	case SY_F_POWERSAVE:
++		return sy_f_value(rq, 0);
++	case SY_F_DRIVER:
++	case SY_F_HARDWARE: {
++		char name[256];
++
++		memset(name, 0, sizeof(name));
++		memcpy(name, "pandora wcn7880", 15);
++		return sy_f_out(rq, name, sizeof(name));
++	}
++	case SY_F_CHANNELS:
++	case SY_F_HWCHANNELS: {
++		static struct {
++			uint32_t version, count;
++			struct sy_f_channel channels[401];
++			uint32_t unused;
++		} list;
++		unsigned i;
++
++		memset(&list, 0, sizeof(list));
++		list.version = 1;
++		list.count = SY_D2_CHAN_COUNT;
++		for (i = 0; i < SY_D2_CHAN_COUNT; i++) {
++			uint32_t mhz = sy_d2_chan_mhz(i);
++
++			list.channels[i].version = 1;
++			if (mhz == 2484u)
++				list.channels[i].channel = 14;
++			else if (mhz < 4000u)
++				list.channels[i].channel = (mhz - 2407u) / 5u;
++			else
++				list.channels[i].channel = (mhz - 5000u) / 5u;
++			list.channels[i].flags = 0x2u | 0x80u |
++			    (mhz < 4000u ? 0x8u : 0x10u) |
++			    ((sy_d2_chan_scan_info(i) == 0x2a1c80u) ? 0x100u : 0);
++		}
++		return sy_f_out(rq, &list, sizeof(list));
++	}
++	case SY_F_CHANINFO: {
++		static uint8_t info[10016];
++		unsigned i;
++
++		memset(info, 0, sizeof(info));
++		info[0x0c] = (uint8_t)SY_D2_CHAN_COUNT;
++		info[0x0d] = (uint8_t)(SY_D2_CHAN_COUNT >> 8);
++		for (i = 0; i < SY_D2_CHAN_COUNT; i++) {
++			uint32_t mhz = sy_d2_chan_mhz(i);
++			uint32_t ch;
++			uint32_t flags;
++
++			if (mhz < 4000u)
++				ch = (mhz - 2407u) / 5u;
++			else
++				ch = (mhz - 5000u) / 5u;
++			flags = 0x2u | 0x80u | (mhz < 4000u ? 0x8u : 0x10u);
++			if (sy_d2_chan_scan_info(i) == 0x2a1c80u) {
++				flags |= 0x100u;
++				info[0x32e + 800u + 400u + i] = 1;
++			}
++			info[0x32e + i] = (uint8_t)ch;
++			info[0x12d0 + i * 4u] = (uint8_t)flags;
++			info[0x12d0 + i * 4u + 1u] = (uint8_t)(flags >> 8);
++		}
++		return sy_f_out(rq, info, sizeof(info));
++	}
++	case SY_F_CURRENT:
++		if (j < 0)
++			return ENXIO;
++		sy_f_fill(&sy_f_one, (unsigned)j);
++		return sy_f_out(rq, &sy_f_one, sizeof(sy_f_one));
 +	case SY_F_RESULT:
 +		if (sy_f_scan_at >= sy_d2_results) {
 +			sy_f_scan_at = 0;
@@ -47297,7 +47726,8 @@
 +		sy_f_scan_at++;
 +		return sy_f_out(rq, &sy_f_one, sizeof(sy_f_one));
 +	case SY_F_ASSOC_RES:
-+		return sy_f_value(rq, sy_f_assoc_result);
++		rq->val = (int32_t)sy_f_assoc_result;
++		return 0;
 +	default:
 +		return EOPNOTSUPP;
 +	}
@@ -47325,13 +47755,12 @@
 +		return 0;
 +	}
 +	case SY_F_SCAN:
-+		/* D2 already scanned.  Do not send a second WMI scan. */
 +		if (rq->len < 20u)
 +			return EINVAL;
-+		if (!sy_d2_scan_completed && sy_d2_results == 0u)
++		if (!sy_e_ran)
 +			return EBUSY;
++		sy_f_scan_req = 1;
 +		sy_f_scan_at = 0;
-+		sy_f_event(SY_F_EV_SCAN, NULL, 0);
 +		return 0;
 +	case SY_F_ASSOC: {
 +		struct sy_f_assoc a;
@@ -47350,30 +47779,39 @@
 +			return EINVAL;
 +		}
 +		idx = sy_f_match(a.ssid, a.ssid_length, a.bssid);
-+		memset(&a, 0, sizeof(a));
 +		if (klen != 0) {
-+			printf("PANDORA WLAN: F: associate key %u bytes cipher %u, handshake stays in kernel\n",
++			printf("PANDORA WLAN: F: associate key %u bytes cipher %u\n",
 +			    klen, kcipher);
++			if (kcipher == 10u && klen >= 8u && klen < 64u) {
++				memset(sy_g_psk, 0, sizeof(sy_g_psk));
++				memcpy(sy_g_psk, a.key, klen);
++				sy_g_pmk_set = 0;
++			} else if (kcipher == 6u && klen == 32u) {
++				memcpy(sy_g_pmk, a.key, 32u);
++				sy_g_pmk_set = 1;
++			}
 +		}
-+		if (idx >= 0 && (unsigned)idx == sy_d2_conn_idx &&
-+		    sy_d2_conn_valid && sy_d3_assoc_done &&
-+		    sy_d3_assoc_status == 0u) {
-+			sy_f_assoc_result = 1;
-+		} else if (idx >= 0 && (unsigned)idx == sy_d2_conn_idx &&
-+		    sy_d2_conn_valid && !sy_d3_assoc_done) {
-+			sy_f_assoc_result = 0;
++		memset(&a, 0, sizeof(a));
++		if (idx >= 0 && sy_d2_eligible((unsigned)idx)) {
++			if ((unsigned)idx == sy_d2_conn_idx && sy_d2_conn_valid &&
++			    sy_d3_assoc_done && sy_d3_assoc_status == 0u &&
++			    sy_g_authorized) {
++				sy_f_assoc_result = 1;
++			} else {
++				sy_f_join_idx = (unsigned)idx;
++				sy_f_join_req = 1;
++				sy_f_assoc_result = 0;
++			}
 +		} else {
 +			sy_f_assoc_result = 2;
-+			printf("PANDORA WLAN: F: associate does not match the joined BSS\n");
++			printf("PANDORA WLAN: F: associate BSS not in the scan\n");
 +		}
 +		sy_log_sync();
 +		return 0;
 +	}
 +	case SY_F_DISASSOC:
-+		/* No measured WMI vdev-down command in this tree. */
-+		sy_d2_conn_valid = 0;
++		sy_f_leave_req = 1;
 +		sy_f_assoc_result = 0;
-+		sy_f_note();
 +		printf("PANDORA WLAN: F: disassociate\n");
 +		sy_log_sync();
 +		return 0;
@@ -47420,8 +47858,10 @@
 +
 +	(void)ifp;
 +	sy_net_ioctls++;
-+	if (sy_f_ioctl_said < 16u) {
-+		sy_f_ioctl_said++;
++	if (sy_f_ioctl_said < 16u || cmd == SY_SIOCGA80211 ||
++	    cmd == SY_SIOCSA80211) {
++		if (sy_f_ioctl_said < 16u)
++			sy_f_ioctl_said++;
 +		printf("PANDORA WLAN: F: ioctl %#lx\n", cmd);
 +		sy_log_sync();
 +	}
@@ -47429,6 +47869,36 @@
 +	case SY_SIOCGA80211:
 +	case SY_SIOCSA80211:
 +		break;
++	case SIOCGIFMEDIA32: {
++		struct ifmediareq32 *m = (struct ifmediareq32 *)data;
++		int media = 0x80;	/* IFM_IEEE80211 | IFM_AUTO */
++
++		if (!m)
++			return EINVAL;
++		m->ifm_current = m->ifm_active = media;
++		m->ifm_mask = 0;
++		m->ifm_status = 0x1 | (sy_f_running ? 0x2 : 0);
++		if (m->ifmu_ulist && m->ifm_count > 0 &&
++		    copyout(&media, (user_addr_t)m->ifmu_ulist, sizeof(media)))
++			return EFAULT;
++		m->ifm_count = 1;
++		return 0;
++	}
++	case SIOCGIFMEDIA64: {
++		struct ifmediareq64 *m = (struct ifmediareq64 *)data;
++		int media = 0x80;	/* IFM_IEEE80211 | IFM_AUTO */
++
++		if (!m)
++			return EINVAL;
++		m->ifm_current = m->ifm_active = media;
++		m->ifm_mask = 0;
++		m->ifm_status = 0x1 | (sy_f_running ? 0x2 : 0);
++		if (m->ifmu_ulist && m->ifm_count > 0 &&
++		    copyout(&media, (user_addr_t)m->ifmu_ulist, sizeof(media)))
++			return EFAULT;
++		m->ifm_count = 1;
++		return 0;
++	}
 +	case SIOCSIFADDR:
 +	case SIOCSIFFLAGS:
 +	case SIOCSIFMTU:
@@ -47891,6 +48361,40 @@
 +	printf("PANDORA WLAN: F: service\n");
 +	sy_log_sync();
 +	for (;;) {
++		if (sy_f_leave_req) {
++			sy_f_leave_req = 0;
++			sy_g_want = 0;
++			sy_g_rejoin = 0;
++			sy_g_started = 0;
++			sy_g_authorized = 0;
++			sy_g_phase = 0;
++			sy_g_dhcp = 0;
++			sy_g_unbind();
++			sy_d3_leave();
++		}
++		if (sy_f_scan_req) {
++			sy_f_scan_req = 0;
++			(void)sy_d2_rescan();
++			sy_f_scan_at = 0;
++			sy_f_event(SY_F_EV_SCAN, NULL, 0);
++		}
++		if (sy_f_join_req) {
++			unsigned bi = sy_f_join_idx;
++
++			sy_f_join_req = 0;
++			sy_g_want = 1;
++			sy_g_started = 0;
++			sy_g_authorized = 0;
++			sy_g_phase = 0;
++			sy_g_dhcp = 0;
++			sy_g_unbind();
++			if (sy_d3_join(bi) == 0)
++				sy_f_assoc_result = 0;
++			else
++				sy_f_assoc_result = 2;
++		}
++		if (sy_g_authorized && sy_d2_conn_valid)
++			sy_f_assoc_result = 1;
 +		sy_ce_pump();
 +		sy_g_poll(sy_g_ticks++);
 +		sy_f_rx();
