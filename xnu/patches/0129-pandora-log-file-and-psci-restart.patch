@@ -89,7 +89,7 @@ index 4601575..7b8946d 100644
 +	}
 +	unsigned n = size / (3 * sizeof(uint64_t));
 +	uint64_t want = *blocks, pos = 0;
-+	if (want < 1 + SWEET_LOG_SIZE / UFS_BLOCK) {      /* header + SWEET_LOG_SIZE ring */
++	if (want < 1 + ((8u << 20) - 4096u) / UFS_BLOCK) {      /* header + 8 MiB minus 4 KiB ring */
 +		printf("PANDORA LOG: log file too small (%llu blocks)\n", want);
 +		return;
 +	}
