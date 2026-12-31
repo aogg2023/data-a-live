@@ -819,7 +819,7 @@
  }
  
  static void
-@@ -51,21 +834,48986 @@
+@@ -51,21 +834,48993 @@
  		cv_sleep(100);
  	}
  	if (rootvnode == NULLVP) {
@@ -10601,8 +10601,9 @@
 + * respond_mem. Called once, after the stage-1 tables exist. */
 +/* host_cap says the DDR window is 0x18000000 size 0x98010000. The 32 MiB
 + * window ends at 0x1a000000. The next mapped page is 0xaf000000. Fill the
-+ * hole. If an allocation stops early, sy_ddr_size shrinks to that page so
-+ * the advertisement and the page tables name the same span. */
++ * hole. Fill allocations wait for pages. If an allocation still stops early,
++ * sy_ddr_size shrinks to that page so the advertisement and the page tables
++ * name the same span. */
 +static vm_offset_t sy_hole_l2;
 +static vm_offset_t sy_pre_va;
 +static uint32_t sy_pre_len;
@@ -10626,7 +10627,7 @@
 +	if (sy_hole_l2)
 +		return sy_hole_l2;
 +	kr = kmem_alloc(kernel_map, &sy_hole_l2, 0x1000,
-+	    KMA_DATA | KMA_ZERO | KMA_NOPAGEWAIT, VM_KERN_MEMORY_IOKIT);
++	    KMA_DATA | KMA_ZERO, VM_KERN_MEMORY_IOKIT);
 +	if (kr != KERN_SUCCESS || !sy_hole_l2) {
 +		sy_hole_l2 = 0;
 +		return 0;
@@ -10649,7 +10650,7 @@
 +	if (((uint64_t *)l2)[l2i] != 0)
 +		return 0;
 +	kr = kmem_alloc(kernel_map, &l3p, 0x1000,
-+	    KMA_DATA | KMA_ZERO | KMA_NOPAGEWAIT, VM_KERN_MEMORY_IOKIT);
++	    KMA_DATA | KMA_ZERO, VM_KERN_MEMORY_IOKIT);
 +	if (kr != KERN_SUCCESS || !l3p)
 +		return 1;
 +	for (p = 0; p < 512u; p++) {
@@ -10680,7 +10681,7 @@
 +		return;
 +	}
 +	kr = kmem_alloc(kernel_map, &pages, 14u << 12,
-+	    KMA_DATA | KMA_ZERO | KMA_NOPAGEWAIT, VM_KERN_MEMORY_IOKIT);
++	    KMA_DATA | KMA_ZERO, VM_KERN_MEMORY_IOKIT);
 +	if (kr != KERN_SUCCESS || !pages) {
 +		sy_ddr_size = 0x98000000ull;
 +		printf("PANDORA WLAN: MEM: ipa tail alloc failed %d, host_cap size %#llx\n",
@@ -10732,17 +10733,23 @@
 +		if ((uint64_t)want > left)
 +			want = (vm_size_t)left;
 +		kr = kmem_alloc(kernel_map, &chunk, want,
-+		    KMA_DATA | KMA_ZERO | KMA_NOPAGEWAIT, VM_KERN_MEMORY_IOKIT);
++		    KMA_DATA | KMA_ZERO, VM_KERN_MEMORY_IOKIT);
 +		if (kr != KERN_SUCCESS || !chunk) {
-+			if (want == 0x200000u)
++			if (want == 0x200000u) {
++				printf("PANDORA WLAN: MEM: hole alloc failed %d want %#x iova %#llx\n",
++				    kr, (unsigned)want, (unsigned long long)iova);
 +				break;
++			}
 +			want = 0x200000u;
 +			if ((uint64_t)want > left)
 +				break;
 +			kr = kmem_alloc(kernel_map, &chunk, want,
-+			    KMA_DATA | KMA_ZERO | KMA_NOPAGEWAIT, VM_KERN_MEMORY_IOKIT);
-+			if (kr != KERN_SUCCESS || !chunk)
++			    KMA_DATA | KMA_ZERO, VM_KERN_MEMORY_IOKIT);
++			if (kr != KERN_SUCCESS || !chunk) {
++				printf("PANDORA WLAN: MEM: hole alloc failed %d want %#x iova %#llx\n",
++				    kr, (unsigned)want, (unsigned long long)iova);
 +				break;
++			}
 +		}
 +		for (n = 0; n < want; n += 0x200000u) {
 +			if (sy_hole_map_2mb(iova + n, chunk + n)) {
