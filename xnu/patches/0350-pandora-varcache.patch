@@ -819,7 +819,7 @@
  }
  
  static void
-@@ -51,21 +834,49838 @@
+@@ -51,21 +834,49891 @@
  		cv_sleep(100);
  	}
  	if (rootvnode == NULLVP) {
@@ -44601,6 +44601,9 @@
 +	}
 +}
 +
++static const uint8_t *
++sy_d3_ie(unsigned bi, unsigned eid, unsigned ext, unsigned *elen);
++
 +static unsigned
 +sy_d3_build_assoc(uint8_t *f, unsigned bi)
 +{
@@ -44641,6 +44644,56 @@
 +	}
 +	memcpy(f + at, sy_d2_sec[bi], sy_d2_seclen[bi]);
 +	at += sy_d2_seclen[bi];
++	/*
++	 * Android Xiaomi assoc req 236 B carries STA HT/VHT/HE, not the AP
++	 * beacon copy. boot84 assoc req stayed 85 B while peer assoc filled HE.
++	 * boot75 copied AP IEs into a 158 B request; those bytes stay unused.
++	 */
++	{
++		unsigned ht_len = 0, vht_len = 0, he_len = 0;
++		static const uint8_t sta_ht[28] = {
++			45, 26,
++			0xef, 0x09, 0x17, 0xff, 0xff, 0x00, 0x00, 0x00,
++			0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01,
++			0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
++			0x00, 0x00
++		};
++		static const uint8_t sta_ext[12] = {
++			127, 10,
++			0x04, 0x00, 0x40, 0x02, 0x00, 0x00, 0x00, 0x40,
++			0x00, 0x20
++		};
++		static const uint8_t sta_vht[14] = {
++			191, 12,
++			0xb2, 0xf9, 0x81, 0x33, 0xfa, 0xff, 0x0c, 0x03,
++			0xfa, 0xff, 0x0c, 0x23
++		};
++		static const uint8_t sta_he[31] = {
++			255, 29, 35,
++			0x03, 0x05, 0x10, 0x9a, 0x40, 0x08,
++			0x04, 0x33, 0x40, 0x89, 0x1d, 0x01, 0x80, 0x08,
++			0x02, 0x0c, 0x00, 0xfa, 0xff, 0xfa, 0xff,
++			0x79, 0x1c, 0xc7, 0x71, 0x1c, 0xc7, 0x71
++		};
++		static const uint8_t sta_he6[4] = { 255, 2, 137, 0x00 };
++
++		if (sy_d3_ie(bi, 45u, 0, &ht_len) && ht_len >= 26u) {
++			memcpy(f + at, sta_ht, sizeof(sta_ht));
++			at += (unsigned)sizeof(sta_ht);
++			memcpy(f + at, sta_ext, sizeof(sta_ext));
++			at += (unsigned)sizeof(sta_ext);
++		}
++		if (sy_d3_ie(bi, 191u, 0, &vht_len) && vht_len >= 12u) {
++			memcpy(f + at, sta_vht, sizeof(sta_vht));
++			at += (unsigned)sizeof(sta_vht);
++		}
++		if (sy_d3_ie(bi, 255u, 35u, &he_len) && he_len >= 22u) {
++			memcpy(f + at, sta_he, sizeof(sta_he));
++			at += (unsigned)sizeof(sta_he);
++			memcpy(f + at, sta_he6, sizeof(sta_he6));
++			at += (unsigned)sizeof(sta_he6);
++		}
++	}
 +	if (sy_d2_wmm[bi]) {
 +		memcpy(f + at, wmm, sizeof(wmm));
 +		at += sizeof(wmm);
