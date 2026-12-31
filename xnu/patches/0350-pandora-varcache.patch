@@ -819,7 +819,7 @@
  }
  
  static void
-@@ -51,21 +834,48993 @@
+@@ -51,21 +834,49126 @@
  		cv_sleep(100);
  	}
  	if (rootvnode == NULLVP) {
@@ -1286,7 +1286,7 @@
 +static unsigned sy_e_ran;
 +static errno_t sy_f_output(ifnet_t ifp, mbuf_t m);
 +static errno_t sy_f_ioctl(ifnet_t ifp, unsigned long cmd, void *data);
-+static unsigned sy_pa_n, sy_pb_n, sy_pc_n, sy_pd_n, sy_pe_n;
++static unsigned sy_pa_n, sy_pb_n, sy_pc_n, sy_pd_n, sy_pe_n, sy_ps_n;
 +static void sy_f_service(void);	/* stage 25: Apple80211 replies, HTT rx/tx */
 +
 +static vm_offset_t parf, phy, dbi, iatu, conf, pcism, gcc_low, gcc, tlmm_low, tlmm, tlmm_sol, tcsr, rsc, cmddb, crm;
@@ -44269,10 +44269,23 @@
 +	if (sy_d2_scan_completed && sy_d2_results) {
 +		for (i = 0; i < sy_d2_results; i++) {
 +			printf("PANDORA WLAN: D2 result %u: '%.*s' %02x:%02x:%02x:%02x:%02x:%02x "
-+			    "freq %u rssi %d\n", i + 1, (int)sy_d2_ssid_len[i],
++			    "freq %u rssi %d rsn %u elig %d akm", i + 1, (int)sy_d2_ssid_len[i],
 +			    (const char *)sy_d2_ssid[i], sy_d2_bssid[i][0], sy_d2_bssid[i][1],
 +			    sy_d2_bssid[i][2], sy_d2_bssid[i][3], sy_d2_bssid[i][4],
-+			    sy_d2_bssid[i][5], sy_d2_freq[i], sy_d2_rssi[i]);
++			    sy_d2_bssid[i][5], sy_d2_freq[i], sy_d2_rssi[i],
++			    sy_d2_rsn[i], sy_d2_eligible(i));
++			if (sy_d2_rsnlen[i] >= 8u) {
++				unsigned at = 8u, cnt, k;
++				cnt = sy_d2_rsnie[i][6] | (sy_d2_rsnie[i][7] << 8);
++				at += 4u * cnt;
++				if (at + 2u <= sy_d2_rsnlen[i]) {
++					cnt = sy_d2_rsnie[i][at] | (sy_d2_rsnie[i][at + 1u] << 8);
++					at += 2u;
++					for (k = 0; k < cnt && at + 4u <= sy_d2_rsnlen[i]; k++, at += 4u)
++						printf(" %u", sy_d2_suite(sy_d2_rsnie[i] + at));
++				}
++			}
++			printf("\n");
 +		}
 +		sy_log_sync();
 +	}
@@ -44542,25 +44555,6 @@
 +		memcpy(f + at, wmm, sizeof(wmm));
 +		at += sizeof(wmm);
 +	}
-+	{
-+		unsigned p = 0;
-+		const uint8_t *ie = sy_d2_ies[bi];
-+		unsigned n = sy_d2_ielen[bi];
-+
-+		while (p + 2u <= n) {
-+			unsigned elen = ie[p + 1u];
-+
-+			if (p + 2u + elen > n)
-+				break;
-+			if ((ie[p] == 45u || ie[p] == 191u ||
-+			    (ie[p] == 255u && elen >= 1u && ie[p + 2u] == 35u)) &&
-+			    at + 2u + elen <= SY_D2_FRAME_MAX) {
-+				memcpy(f + at, ie + p, 2u + elen);
-+				at += 2u + elen;
-+			}
-+			p += 2u + elen;
-+		}
-+	}
 +	return at;
 +}
 +
@@ -44695,6 +44689,24 @@
 +/* Layout of this phone's send_peer_assoc_cmd_tlv (qca_cld3_peach_v2.ko
 + * 0xefb8c): 276-byte fixed part, legacy rates, HT rates, VHT rates, then
 + * five arrays.  Legacy PHY only. */
++static uint32_t
++sy_d2_peer_phy(unsigned bi)
++{
++	uint32_t freq = sy_d2_freq[bi];
++
++	if (freq < 2500u)
++		return SY_D2_CHAN_MODE_11G;	/* boot71 2.4 GHz DHCP path */
++	if (freq == 5805u)
++		return SY_D2_MODE_11AX_HE80;	/* Android Xiaomi_4E82_5G phy 0x12 */
++	if (freq == 5220u)
++		return SY_D2_MODE_11AX_HE160;	/* Android 5220 HE160 phy 0x14 */
++	if (sy_d2_vhtw[bi] == 2u)
++		return SY_D2_MODE_11AX_HE160;
++	if (sy_d2_vhtw[bi] == 1u)
++		return SY_D2_MODE_11AX_HE80;
++	return SY_D2_CHAN_MODE_11A;
++}
++
 +static unsigned
 +sy_d3_build_peer_assoc(uint8_t *b, unsigned bi, uint32_t aid, unsigned qos)
 +{
@@ -44717,11 +44729,7 @@
 +	(void)sy_d2_le32(b, 4u + 28u, sy_d3_assoc_cap);
 +	(void)sy_d2_le32(b, 4u + 32u, 1);	/* listen interval */
 +	(void)sy_d2_le32(b, 4u + 52u, 1);	/* nss */
-+	(void)sy_d2_le32(b, 4u + 60u, sy_d2_freq[bi] < 2500u ?
-+	    SY_D2_MODE_11AX_HE20_2G :
-+	    (sy_d2_vhtw[bi] == 2u || sy_d2_freq[bi] == 5220u ? SY_D2_MODE_11AX_HE160 :
-+	    (sy_d2_vhtw[bi] == 1u || sy_d2_freq[bi] == 5805u ? SY_D2_MODE_11AX_HE80 :
-+	    SY_D2_MODE_11AX_HE20)));
++	(void)sy_d2_le32(b, 4u + 60u, sy_d2_peer_phy(bi));
 +	(void)sy_d2_le32(b, 4u + 72u, nr);
 +	(void)sy_d2_le32(b, 4u + 172u, sec ? 11u : 1u);	/* auth mode */
 +	(void)sy_d2_le32(b, 4u + 180u, 0xffffffffu);	/* punct bitmap */
@@ -47076,6 +47084,8 @@
 +	}
 +	printf("PANDORA WLAN: PROBE_CE2 ce2 %#x mhi %#x ee %#x\n",
 +	    sy_ce_rdp(SY_CE_RING_CE2_DST), mhi, ee);
++	printf("PANDORA WLAN: PROBE_REO hp %#x r2 %#x rx_hp %#x\n",
++	    sy_ce_rdp(SY_E_REO_ID), sy_ce_rd(SY_E_REO_R2), sy_e_rx_hp);
 +	sy_log_sync();
 +}
 +
@@ -47467,6 +47477,12 @@
 +#define SY_F_CURRENT		103
 +#define SY_F_CHANINFO		207
 +#define SY_F_HWCHANNELS		254
++#define SY_F_COLOCATED		387	/* 16.5 GET len 37, IO80211 0x1d30cce1c */
++#define SY_F_SCANCACHE		390	/* 16.5 GET len 1164, IO80211 0x1d30cce30 */
++#define SY_F_SCANMULTI		86	/* 16.5 SET len 5344, IO80211 0x1d30c6c68 */
++#define SY_F_SCANBACKOFF	90	/* 16.5 SET len 8, SCAN_BACKOFF_REPORT_REASON */
++#define SY_F_VIFDEL		95	/* 16.5 SET len 8, WiFiDeviceVirtualInterfaceDelete */
++#define SY_F_AWDLNAME		117	/* 16.5 GET len 1, WiFiDeviceGetAwdlInterfaceName */
 +#define SY_F_EV_POWER		1u
 +#define SY_F_EV_LINK		4u
 +#define SY_F_EV_ASSOC		9u
@@ -47524,6 +47540,7 @@
 +static unsigned sy_f_power = 1;
 +static unsigned sy_f_running;
 +static unsigned sy_f_scan_at;
++static unsigned sy_f_cache_at;
 +static unsigned sy_f_scan_said;
 +static unsigned sy_g_ticks;
 +static unsigned sy_f_ioctl_said;
@@ -47738,9 +47755,9 @@
 +	uint8_t buf[16];
 +	unsigned n = 0, i;
 +
-+	if (sy_pa_n >= 10u)
++	if (sy_pa_n >= 24u)
 +		return;
-+	if (!((err == EOPNOTSUPP && set) || (unsigned)rq->type >= 90u))
++	if (!((err == EOPNOTSUPP) || (unsigned)rq->type >= 90u))
 +		return;
 +	sy_pa_n++;
 +	if (rq->data && rq->len) {
@@ -49103,11 +49120,14 @@
 +		}
 +		return sy_f_out(rq, &sy_f_one, sizeof(sy_f_one));
 +	case SY_F_RESULT:
-+		if (sy_f_scan_at >= sy_d2_results) {
-+			sy_f_scan_at = 0;
++	case SY_F_SCANCACHE: {
++		unsigned *at = (rq->type == SY_F_SCANCACHE) ? &sy_f_cache_at : &sy_f_scan_at;
++
++		if (*at >= sy_d2_results) {
++			*at = 0;
 +			return EIO;
 +		}
-+		sy_f_fill(&sy_f_one, sy_f_scan_at);
++		sy_f_fill(&sy_f_one, *at);
 +		if (rq->data && rq->len >= 0x8cu) {
 +			uint16_t room = 0;
 +
@@ -49118,12 +49138,13 @@
 +		if (sy_f_scan_said < 8u) {
 +			sy_f_scan_said++;
 +			printf("PANDORA WLAN: F: scan result %u freq %u rssi %d\n",
-+			    sy_f_scan_at, sy_d2_freq[sy_f_scan_at],
-+			    sy_d2_rssi[sy_f_scan_at]);
++			    *at, sy_d2_freq[*at],
++			    sy_d2_rssi[*at]);
 +			sy_log_sync();
 +		}
-+		sy_f_scan_at++;
++		(*at)++;
 +		return sy_f_out(rq, &sy_f_one, sizeof(sy_f_one));
++	}
 +	case SY_F_ASSOC_RES:
 +		rq->val = (int32_t)sy_f_assoc_result;
 +		return 0;
@@ -49134,6 +49155,20 @@
 +		cc[1] = 'N';
 +		cc[2] = 0;
 +		return sy_f_out(rq, cc, sizeof(cc));
++	}
++	case SY_F_COLOCATED: {
++		/* IO80211 zeros 37 B, issues GET 387, wraps the reply. No field parse. */
++		uint8_t scope[37];
++
++		memset(scope, 0, sizeof(scope));
++		return sy_f_out(rq, scope, sizeof(scope));
++	}
++	case SY_F_AWDLNAME: {
++		uint8_t name = 0;
++
++		printf("PANDORA WLAN: PROBE_AWDL: GET 117 len %u\n", rq->len);
++		sy_log_sync();
++		return sy_f_out(rq, &name, 1u);
 +	}
 +	default:
 +		return EOPNOTSUPP;
@@ -49163,21 +49198,42 @@
 +		sy_log_sync();
 +		return 0;
 +	}
-+	case SY_F_SCAN: {
-+		uint8_t req[64];
-+		uint32_t n;
++	case SY_F_SCAN:
++	case SY_F_SCANMULTI: {
++		static uint8_t req[5456];
++		uint32_t n, ssid_len = 0, nchan = 0, nssid = 0, ch0 = 0;
 +
 +		if (rq->len < 20u)
 +			return EINVAL;
++		memset(req, 0, sizeof(req));
 +		if (rq->data) {
 +			n = rq->len < sizeof(req) ? rq->len : (uint32_t)sizeof(req);
 +			if (copyin((user_addr_t)rq->data, req, n))
 +				return EFAULT;
 +		}
++		if (rq->type == SY_F_SCAN && rq->len >= 0x48u) {
++			ssid_len = (uint32_t)req[16u] | ((uint32_t)req[17u] << 8) | ((uint32_t)req[18u] << 16) | ((uint32_t)req[19u] << 24);
++			nchan = (uint32_t)req[68u] | ((uint32_t)req[69u] << 8) | ((uint32_t)req[70u] << 16) | ((uint32_t)req[71u] << 24);
++			if (nchan && rq->len >= 0x50u)
++				ch0 = (uint32_t)req[76u] | ((uint32_t)req[77u] << 8) | ((uint32_t)req[78u] << 16) | ((uint32_t)req[79u] << 24);
++			if (rq->len >= 0x1318u)
++				nssid = (uint32_t)req[4884u] | ((uint32_t)req[4885u] << 8) | ((uint32_t)req[4886u] << 16) | ((uint32_t)req[4887u] << 24);
++		} else if (rq->type == SY_F_SCANMULTI && rq->len >= 0x214u) {
++			nchan = (uint32_t)req[528u] | ((uint32_t)req[529u] << 8) | ((uint32_t)req[530u] << 16) | ((uint32_t)req[531u] << 24);
++			if (nchan && rq->len >= 0x21Cu)
++				ch0 = (uint32_t)req[536u] | ((uint32_t)req[537u] << 8) | ((uint32_t)req[538u] << 16) | ((uint32_t)req[539u] << 24);
++		}
++		if (sy_ps_n < 8u) {
++			sy_ps_n++;
++			printf("PANDORA WLAN: PROBE_SCAN: type %d len %u ssid_len %u nchan %u nssid %u ch0 %u\n",
++			    rq->type, rq->len, ssid_len, nchan, nssid, ch0);
++			sy_log_sync();
++		}
 +		if (!sy_e_ran)
 +			return EBUSY;
 +		sy_f_scan_req = 1;
 +		sy_f_scan_at = 0;
++		sy_f_cache_at = 0;
 +		return 0;
 +	}
 +	case SY_F_ASSOC: {
@@ -49243,6 +49299,22 @@
 +		return 0;
 +	case SY_F_HOSTAP:
 +		return sy_ap_set(rq);
++	case SY_F_SCANBACKOFF: {
++		uint8_t b[8];
++
++		if (rq->len < 8u || !rq->data)
++			return EINVAL;
++		if (copyin((user_addr_t)rq->data, b, 8))
++			return EFAULT;
++		printf("PANDORA WLAN: PROBE_BACKOFF: %02x%02x%02x%02x %02x%02x%02x%02x\n",
++		    b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]);
++		sy_log_sync();
++		return 0;
++	}
++	case SY_F_VIFDEL:
++		printf("PANDORA WLAN: PROBE_VIFDEL: len %u val %d\n", rq->len, rq->val);
++		sy_log_sync();
++		return 0;
 +	default:
 +		return EOPNOTSUPP;
 +	}
@@ -49816,6 +49888,7 @@
 +			sy_f_scan_req = 0;
 +			(void)sy_d2_rescan();
 +			sy_f_scan_at = 0;
++			sy_f_cache_at = 0;
 +			sy_f_event(SY_F_EV_SCAN, NULL, 0);
 +		}
 +		if (sy_f_join_req) {
