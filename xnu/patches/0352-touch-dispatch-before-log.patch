@@ -1,13 +1,11 @@
 diff --git a/iokit/Kernel/arm/hid/SweetHID.cpp b/iokit/Kernel/arm/hid/SweetHID.cpp
 --- a/iokit/Kernel/arm/hid/SweetHID.cpp
 +++ b/iokit/Kernel/arm/hid/SweetHID.cpp
-@@ -548,13 +548,22 @@ SweetHIDTouch::touch(int finger, bool down, int x, int y)
+@@ -548,13 +548,20 @@ SweetHIDTouch::touch(int finger, bool down, int x, int y)
  	collection->setIntegerValue(kIOHIDEventFieldDigitizerButtonMask, any ? 1 : 0);
  	IOLockUnlock(fLock);
  
-+	/* Hand the finger to backboardd before any print. After the first few
-+	 * edges the print is skipped so the polling thread cannot block there.
-+	 */
++	/* Hand the finger to backboardd before any print. */
 +	dispatchEvent(collection);
 +	collection->release();
 +
@@ -15,14 +13,14 @@ diff --git a/iokit/Kernel/arm/hid/SweetHID.cpp b/iokit/Kernel/arm/hid/SweetHID.c
  	if (was != down) {
 -		IOLog("SWEET HID: touch %d %s at %d,%d%s\n", finger, down ? "down" : "up", x, y,
 -		    fEdge[finger] ? " edge" : "");
-+		if (logged < 8u) {
++		if (logged < 256u) {
 +			logged++;
-+			IOLog("SWEET HID: touch %d %s at %d,%d%s\n", finger, down ? "down" : "up", x, y,
++			IOLog("SWEET HID: touch %d %s at %d,%d%s dispatched\n", finger, down ? "down" : "up", x, y,
 +			    fEdge[finger] ? " edge" : "");
 +		}
  	}
 -	if (most) {
-+	if (most && logged < 8u) {
++	if (most && logged < 256u) {
 +		logged++;
  		IOLog("SWEET HID: %u fingers down at once (the most so far)\n", downNow);
  	}

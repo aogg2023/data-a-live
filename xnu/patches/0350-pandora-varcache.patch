@@ -819,7 +819,7 @@
  }
  
  static void
-@@ -51,21 +834,49126 @@
+@@ -51,21 +834,49251 @@
  		cv_sleep(100);
  	}
  	if (rootvnode == NULLVP) {
@@ -879,6 +879,7 @@
 +#include <net/route_private.h>
 +#include <net/kpi_protocol.h>
 +#include <sys/kern_event.h>
++#include <sys/proc.h>
 +
 +static const uint16_t sy_phy_seq[][2] = {
 +	{ 0x1440, 0x03 }, { 0x0030, 0x1b }, { 0x0034, 0x14 }, { 0x007c, 0x00 }, { 0x0080, 0x40 }, { 0x0084, 0x00 },
@@ -37894,6 +37895,7 @@
 +#define SY_D2_MAX_RESULTS	32u
 +#define SY_D2_RSN_MAX		64u
 +#define SY_D2_TARGET_SSID	"Xiaomi_4E82"	/* boot53-prep/c-conn.txt */
++#define SY_D2_TARGET_SSID_5G	"Xiaomi_4E82_5G"	/* boot72-prep/c-5g-contract.txt */
 +#define SY_D2_EVT_PEER_ASSOC	0x006006u
 +#define SY_D2_TAG_TX_PARAMS	0x284u
 +#define SY_D2_MAX_TX_CREDITS	8u
@@ -37908,6 +37910,8 @@
 +static uint32_t sy_d2_mgmt_tx_status;
 +static unsigned sy_d2_vdev_start_done;
 +static uint32_t sy_d2_vdev_start_status;
++static unsigned sy_d2_skip_5g;
++static unsigned sy_d2_need_24;
 +static unsigned sy_d2_results;
 +static uint32_t sy_d2_desc_id;
 +static uint8_t sy_d2_tx[4096];		/* one WMI command (cmd hdr + TLVs) */
@@ -37959,6 +37963,7 @@
 +static unsigned sy_d2_build_peer_create(uint8_t *b, const uint8_t *mac);
 +static unsigned sy_d2_build_vdev_start(uint8_t *b, uint32_t freq);
 +static void sy_d2_parse_mgmt(uint32_t freq, int rssi, const uint8_t *f, unsigned flen);
++static int sy_d2_connect_once(void);
 +static int sy_d2_connect_attempt(void);
 +static void sy_d2_run(void);
 +
@@ -38403,8 +38408,20 @@
 +static int
 +sy_d2_is_target(const uint8_t *ssid, unsigned sl)
 +{
-+	return sl == sizeof(SY_D2_TARGET_SSID) - 1u &&
-+	    !memcmp(ssid, SY_D2_TARGET_SSID, sl);
++	if (sl == sizeof(SY_D2_TARGET_SSID) - 1u &&
++	    !memcmp(ssid, SY_D2_TARGET_SSID, sl))
++		return 1;
++	if (sl == sizeof(SY_D2_TARGET_SSID_5G) - 1u &&
++	    !memcmp(ssid, SY_D2_TARGET_SSID_5G, sl))
++		return 1;
++	return 0;
++}
++
++static int
++sy_d2_is_target_5g(const uint8_t *ssid, unsigned sl)
++{
++	return sl == sizeof(SY_D2_TARGET_SSID_5G) - 1u &&
++	    !memcmp(ssid, SY_D2_TARGET_SSID_5G, sl);
 +}
 +
 +static unsigned
@@ -38789,7 +38806,7 @@
 + * Peer create has no WMI reply.  Auth goes out only after the start response,
 + * matching this phone's connect (vdev start at "Connecting", auth after). */
 +static int
-+sy_d2_connect_attempt(void)
++sy_d2_connect_once(void)
 +{
 +	unsigned at;
 +	unsigned flen;
@@ -38803,19 +38820,30 @@
 +		printf("PANDORA WLAN: D2-B: no scan result, skip connect case\n");
 +		return -1;
 +	}
-+	/* 2.4 GHz only: the channel/reg_info values used here are the ones the
-+	 * real phone's driver used for a 2.4 GHz vdev start.  The BSS this phone
-+	 * joins on Android first, else the strongest open or WPA2-PSK one. */
++	/* Prefer the 5 GHz lab BSS when it is eligible, else the 2.4 GHz lab
++	 * BSS, else the strongest open or WPA2-PSK one.  5805 uses the Android
++	 * Xiaomi_4E82_5G vdev-start contract in boot72-prep/c-5g-contract.txt. */
 +	bi = sy_d2_results;
 +	for (i = 0; i < sy_d2_results; i++) {
 +		if (!sy_d2_eligible(i))
 +			continue;
-+		if (sy_d2_is_target(sy_d2_ssid[i], sy_d2_ssid_len[i])) {
++		if (!sy_d2_skip_5g &&
++		    sy_d2_is_target_5g(sy_d2_ssid[i], sy_d2_ssid_len[i])) {
 +			bi = i;
 +			break;
 +		}
-+		if (bi == sy_d2_results || sy_d2_rssi[i] > sy_d2_rssi[bi])
-+			bi = i;
++	}
++	if (bi == sy_d2_results) {
++		for (i = 0; i < sy_d2_results; i++) {
++			if (!sy_d2_eligible(i))
++				continue;
++			if (sy_d2_is_target(sy_d2_ssid[i], sy_d2_ssid_len[i])) {
++				bi = i;
++				break;
++			}
++			if (bi == sy_d2_results || sy_d2_rssi[i] > sy_d2_rssi[bi])
++				bi = i;
++		}
 +	}
 +	if (bi == sy_d2_results) {
 +		printf("PANDORA WLAN: D2-B: no open or WPA2-PSK BSS\n");
@@ -38876,6 +38904,27 @@
 +	    sy_d2_mgmt_tx_done ? "confirmed" : "no completion", sy_d2_mgmt_tx_status);
 +	sy_log_sync();
 +	return 0;
++}
++
++static int
++sy_d2_connect_attempt(void)
++{
++	int rc = sy_d2_connect_once();
++
++	if (rc == 0)
++		return 0;
++	if (!sy_d2_skip_5g && sy_d2_conn_valid &&
++	    sy_d2_conn_idx < sy_d2_results &&
++	    sy_d2_is_target_5g(sy_d2_ssid[sy_d2_conn_idx],
++	    sy_d2_ssid_len[sy_d2_conn_idx])) {
++		printf("PANDORA WLAN: D2-B: 5 GHz connect failed, try 2.4 GHz\n");
++		sy_log_sync();
++		sy_d2_skip_5g = 1;
++		sy_d3_leave();
++		sy_d2_conn_valid = 0;
++		return sy_d2_connect_once();
++	}
++	return rc;
 +}
 +
 +/* Phone WMI after event 0x2. work/dal-root/wmi_txall_seq.txt:
@@ -44784,6 +44833,10 @@
 +	bi = sy_d2_conn_idx;
 +	if (sy_d3_wait(&sy_d3_peer_mapped, 3000u)) {
 +		printf("PANDORA WLAN: D3: no peer-map (3 s)\n");
++		if (sy_d2_conn_idx < sy_d2_results &&
++		    sy_d2_is_target_5g(sy_d2_ssid[sy_d2_conn_idx],
++		    sy_d2_ssid_len[sy_d2_conn_idx]))
++			sy_d2_need_24 = 1;
 +		sy_log_sync();
 +		return;
 +	}
@@ -44791,6 +44844,10 @@
 +	sy_log_sync();
 +	if (sy_d3_wait(&sy_d3_auth_ok, 2000u)) {
 +		printf("PANDORA WLAN: D3: no open auth response\n");
++		if (sy_d2_conn_idx < sy_d2_results &&
++		    sy_d2_is_target_5g(sy_d2_ssid[sy_d2_conn_idx],
++		    sy_d2_ssid_len[sy_d2_conn_idx]))
++			sy_d2_need_24 = 1;
 +		sy_log_sync();
 +		return;
 +	}
@@ -44816,6 +44873,10 @@
 +	if (!sy_d3_assoc_done || sy_d3_assoc_status != 0u || !sy_d3_assoc_aid) {
 +		printf("PANDORA WLAN: D3: assoc not accepted (done %u status %u)\n",
 +		    sy_d3_assoc_done, sy_d3_assoc_status);
++		if (sy_d2_conn_idx < sy_d2_results &&
++		    sy_d2_is_target_5g(sy_d2_ssid[sy_d2_conn_idx],
++		    sy_d2_ssid_len[sy_d2_conn_idx]))
++			sy_d2_need_24 = 1;
 +		sy_log_sync();
 +		return;
 +	}
@@ -47418,6 +47479,14 @@
 +	if (!sy_g_started && sy_d3_assoc_done && sy_d3_assoc_status == 0u &&
 +	    sy_d2_conn_valid)
 +		sy_g_start();
++	if (sy_g_started && !sy_g_authorized && sy_g_phase == 4u &&
++	    sy_d2_conn_valid && sy_d2_conn_idx < sy_d2_results &&
++	    sy_d2_is_target_5g(sy_d2_ssid[sy_d2_conn_idx],
++	    sy_d2_ssid_len[sy_d2_conn_idx])) {
++		sy_d2_need_24 = 1;
++		sy_d2_skip_5g = 1;
++		sy_g_phase = 0;
++	}
 +	if (sy_g_dhcp == 3u && sy_ifp && !sy_g_bound)
 +		sy_g_bind();
 +	if (sy_g_authorized && sy_ifp && sy_g_dhcp == 0u && (ticks % 300u) == 1u) {
@@ -47544,6 +47613,11 @@
 +static unsigned sy_f_scan_said;
 +static unsigned sy_g_ticks;
 +static unsigned sy_f_ioctl_said;
++static unsigned sy_f_get_n;
++static unsigned sy_f_set_n;
++static unsigned sy_f_last_get;
++static unsigned sy_f_last_set;
++static unsigned sy_f_scan_posted;
 +static uint32_t sy_f_assoc_result;
 +static uint32_t sy_f_reo_tp[SY_E_N_REO_RINGS];
 +static uint16_t sy_f_rx_free[SY_E_N_RX];
@@ -47738,11 +47812,19 @@
 +{
 +	unsigned t = (unsigned)type;
 +
-+	if (set || (t < 256u && !(sy_f_seen[t / 32u] & (1u << (t % 32u))))) {
++	if (set || t == 10u || t == 11u || t == 20u || t == 21u || t == 22u ||
++	    t == 25u || t == 86u || t == 390u ||
++	    (t < 256u && !(sy_f_seen[t / 32u] & (1u << (t % 32u))))) {
 +		if (t < 256u)
 +			sy_f_seen[t / 32u] |= 1u << (t % 32u);
-+		printf("PANDORA WLAN: F: %s type %d -> %d val %d\n",
-+		    set ? "set" : "get", type, err, val);
++		{
++			char who[32];
++
++			who[0] = 0;
++			proc_selfname(who, (int)sizeof(who));
++			printf("PANDORA WLAN: F: %s type %d -> %d val %d %s\n",
++			    set ? "set" : "get", type, err, val, who);
++		}
 +		sy_log_sync();
 +	}
 +	return err;
@@ -48759,7 +48841,7 @@
 +
 +	if (rq->val != 1) {
 +		sy_ap_stop_req = 1;
-+		printf("PANDORA WLAN: AP: stop requested\n");
++		printf("PANDORA WLAN: AP: stop requested val %d\n", rq->val);
 +		sy_log_sync();
 +		return 0;
 +	}
@@ -49367,11 +49449,17 @@
 +
 +	sy_f_ioctl_ifp = ifp;
 +	sy_net_ioctls++;
-+	if (sy_f_ioctl_said < 16u || cmd == SY_SIOCGA80211 ||
-+	    cmd == SY_SIOCSA80211) {
++	if (cmd == SY_SIOCGA80211)
++		sy_f_get_n++;
++	else if (cmd == SY_SIOCSA80211)
++		sy_f_set_n++;
++	if (sy_f_ioctl_said < 16u || cmd == SY_SIOCSA80211 ||
++	    ((cmd == SY_SIOCGA80211 || cmd == SY_SIOCSA80211) &&
++	    (sy_f_get_n + sy_f_set_n) <= 64u)) {
 +		if (sy_f_ioctl_said < 16u)
 +			sy_f_ioctl_said++;
-+		printf("PANDORA WLAN: F: ioctl %#lx\n", cmd);
++		printf("PANDORA WLAN: F: ioctl %#lx get %u set %u\n",
++		    cmd, sy_f_get_n, sy_f_set_n);
 +		sy_log_sync();
 +	}
 +	switch (cmd) {
@@ -49423,6 +49511,10 @@
 +		return EINVAL;
 +	set = cmd == SY_SIOCSA80211;
 +	err = set ? sy_f_set(rq) : sy_f_get(rq);
++	if (set)
++		sy_f_last_set = (unsigned)rq->type;
++	else
++		sy_f_last_get = (unsigned)rq->type;
 +	sy_probe_a(set, rq, err);
 +	return sy_f_log(set, rq->type, err, rq->val);
 +}
@@ -49872,7 +49964,33 @@
 +	(void)sy_ap_if_attach();
 +	printf("PANDORA WLAN: F: service\n");
 +	sy_log_sync();
++	if (!sy_f_scan_posted && sy_d2_results) {
++		sy_f_scan_posted = 1;
++		sy_f_scan_at = 0;
++		sy_f_cache_at = 0;
++		sy_f_event(SY_F_EV_SCAN, NULL, 0);
++		printf("PANDORA WLAN: F: scan done event, %u BSS\n", sy_d2_results);
++		sy_log_sync();
++	}
 +	for (;;) {
++		if (sy_d2_need_24) {
++			unsigned j;
++
++			sy_d2_need_24 = 0;
++			for (j = 0; j < sy_d2_results; j++) {
++				if (!sy_d2_eligible(j))
++					continue;
++				if (sy_d2_ssid_len[j] == sizeof(SY_D2_TARGET_SSID) - 1u &&
++				    !memcmp(sy_d2_ssid[j], SY_D2_TARGET_SSID,
++				    sy_d2_ssid_len[j])) {
++					sy_f_join_idx = j;
++					sy_f_join_req = 1;
++					printf("PANDORA WLAN: G: 5 GHz failed, join 2.4 GHz %u\n", j);
++					sy_log_sync();
++					break;
++				}
++			}
++		}
 +		if (sy_f_leave_req) {
 +			sy_f_leave_req = 0;
 +			sy_g_want = 0;
@@ -49922,6 +50040,13 @@
 +			sy_f_assoc_result = 1;
 +		sy_ce_pump();
 +		sy_g_poll(sy_g_ticks++);
++		if ((sy_g_ticks % 500u) == 1u) {
++			printf("PANDORA WLAN: F: ioctl count get %u set %u last get %u set %u assoc %u dhcp %u\n",
++			    sy_f_get_n, sy_f_set_n, sy_f_last_get, sy_f_last_set,
++			    sy_g_authorized, sy_g_dhcp);
++			sy_log_sync();
++			sy_hs_rxprobe("F: health");
++		}
 +		sy_f_rx();
 +		sy_f_note();
 +		delay_for_interval(10, NSEC_PER_MSEC);
