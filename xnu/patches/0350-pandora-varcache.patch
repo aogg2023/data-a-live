@@ -819,7 +819,7 @@
  }
  
  static void
-@@ -51,21 +834,47601 @@
+@@ -51,21 +834,48986 @@
  		cv_sleep(100);
  	}
  	if (rootvnode == NULLVP) {
@@ -1122,6 +1122,8 @@
 +static uint32_t sy_mhi_dl_hi;		/* next inbound TRE to post on channel 21 */
 +static void sy_mhi_ctx_publish(uint32_t chan, uint32_t ring_off, uint32_t wp_idx);
 +static ifnet_t sy_ifp;		/* en0, M6a/net side */
++static ifnet_t sy_ap_ifp;		/* ap1, 16.5 wifid CreateHostApInterface */
++static uint32_t sy_tx_vdev;		/* TCL INFO3 vdev; STA 0, SoftAP 2 */
 +static volatile uint32_t sy_net_out, sy_net_ioctls;	/* BHIOFF read by the SBL stage, used again by BHIe */
 +static uint64_t sy_sbl_pa;
 +static int sy_sbl_ok;
@@ -1247,6 +1249,8 @@
 +static int sy_d3_htc_connect(void);	/* stage 23: HTT service, before setup complete */
 +static void sy_d3_version(void);
 +static void sy_d3_on_mgmt(const uint8_t *f, unsigned flen);
++static int sy_ap_on_mgmt(const uint8_t *f, unsigned flen);
++static int sy_ap_input(const uint8_t *eth, uint32_t length);
 +static void sy_d3_run(void);
 +static void sy_g_boot(void);
 +static void sy_f_rx(void);
@@ -1282,6 +1286,7 @@
 +static unsigned sy_e_ran;
 +static errno_t sy_f_output(ifnet_t ifp, mbuf_t m);
 +static errno_t sy_f_ioctl(ifnet_t ifp, unsigned long cmd, void *data);
++static unsigned sy_pa_n, sy_pb_n, sy_pc_n, sy_pd_n, sy_pe_n;
 +static void sy_f_service(void);	/* stage 25: Apple80211 replies, HTT rx/tx */
 +
 +static vm_offset_t parf, phy, dbi, iatu, conf, pcism, gcc_low, gcc, tlmm_low, tlmm, tlmm_sol, tcsr, rsc, cmddb, crm;
@@ -37854,6 +37859,8 @@
 +#define SY_D2_PEER_TYPE_DEFAULT	0u
 +#define SY_D2_MODE_11AX_HE20_2G	21u	/* wmi.h:2833 */
 +#define SY_D2_MODE_11AX_HE20	16u	/* wmi.h:2828 */
++#define SY_D2_MODE_11AX_HE80	18u	/* Android 5805 vdev start, boot72-prep/c-5g-contract.txt */
++#define SY_D2_MODE_11AX_HE160	20u	/* Android 5220 vdev start, wmi_txall.txt:551 */
 +#define SY_D2_CHAN_FLAG_ALLOW_HE 0x00020000u	/* WMI_CHAN_INFO_ALLOW_HE BIT(17) */
 +#define SY_D2_CHAN_MODE_11G	1u	/* MODE_11G */
 +#define SY_D2_SCAN_ID		0xA000u	/* ATH12K_SCAN_ID */
@@ -37911,6 +37918,11 @@
 +static uint8_t sy_d2_rsnie[SY_D2_MAX_RESULTS][SY_D2_RSN_MAX];
 +static unsigned sy_d2_rsnlen[SY_D2_MAX_RESULTS];
 +static unsigned sy_d2_wmm[SY_D2_MAX_RESULTS];
++static uint8_t sy_d2_ies[SY_D2_MAX_RESULTS][1024];
++static unsigned sy_d2_ielen[SY_D2_MAX_RESULTS];
++static uint16_t sy_d2_bint[SY_D2_MAX_RESULTS];
++static uint8_t sy_d2_vhtw[SY_D2_MAX_RESULTS];
++static uint8_t sy_d2_vhtc[SY_D2_MAX_RESULTS];
 +static uint8_t sy_d2_sec[SY_D2_MAX_RESULTS][22];	/* RSN IE to offer */
 +static unsigned sy_d2_seclen[SY_D2_MAX_RESULTS];
 +static unsigned sy_d2_peer_assoc_done;
@@ -38325,18 +38337,41 @@
 +	at = sy_d2_le32(b, at, 0);		/* eht ops */
 +	at = sy_d2_le32(b, at, 0xffffffffu);	/* punct bitmap */
 +	if (freq == 5220u) {
-+		/* Android 5 GHz vdev start, wmi_txall.txt:551 */
++		/* Android 5 GHz vdev start, wmi_txall.txt:551. Live iw: 160 MHz center 5250. */
 +		band = 5210u;
 +		center = 5250u;
-+		info = 0x14u;
++		info = SY_D2_MODE_11AX_HE160;
 +		r1 = 0x180000u;
 +		r2 = 0x1800u;
++	} else if (freq == 5805u) {
++		/* Android Xiaomi_4E82_5G vdev start, boot72-prep/c-5g-contract.txt */
++		band = 5775u;
++		center = 0;
++		info = SY_D2_MODE_11AX_HE80;
++		r1 = 0x210000u;
++		r2 = 0x2100u;
 +	} else if (freq >= 2500u) {
++		unsigned bi = sy_d2_conn_idx;
++
 +		for (ci = 0; ci < SY_D2_CHAN_COUNT; ci++) {
 +			if (sy_d2_chan_mhz(ci) == freq) {
 +				r1 = sy_d2_chan_scan_r1(ci);
-+				r2 = sy_d2_chan_scan_r2(ci);
++				r2 = (freq >= 5745u) ? 0x2100u : 0x1800u;
 +				break;
++			}
++		}
++		if (sy_d2_conn_valid && bi < sy_d2_results && sy_d2_freq[bi] == freq &&
++		    sy_d2_vhtc[bi]) {
++			uint32_t mid = 5000u + 5u * sy_d2_vhtc[bi];
++
++			if (sy_d2_vhtw[bi] == 2u) {
++				center = mid;
++				band = (freq < mid) ? mid - 40u : mid + 40u;
++				info = SY_D2_MODE_11AX_HE160;
++			} else if (sy_d2_vhtw[bi] == 1u) {
++				band = mid;
++				center = 0;
++				info = SY_D2_MODE_11AX_HE80;
 +			}
 +		}
 +	}
@@ -38453,6 +38488,9 @@
 +	unsigned rsnlen = 0;
 +	unsigned wmm = 0;
 +	unsigned need = 0;
++	unsigned ielen = 0;
++	uint16_t bint = 0;
++	uint8_t vhtw = 0, vhtc = 0;
 +
 +	if (flen < 36u)
 +		return;
@@ -38461,6 +38499,7 @@
 +		return;			/* only beacons and probe responses */
 +	bssid = f + 16u;		/* addr3 is the BSSID for both */
 +	cap = (uint16_t)(f[34] | (f[35] << 8));	/* capability, after timestamp+interval */
++	bint = (uint16_t)(f[32] | (f[33] << 8));
 +	pos = 36u;
 +	while (pos + 2u <= flen) {
 +		uint8_t id = f[pos];
@@ -38497,6 +38536,10 @@
 +		    f[pos + 2u] == 0x00u && f[pos + 3u] == 0x50u &&
 +		    f[pos + 4u] == 0xf2u && f[pos + 5u] == 0x01u)
 +			wpa = 1;
++		if (id == 192u && elen >= 3u) {
++			vhtw = f[pos + 2u];
++			vhtc = f[pos + 3u];
++		}
 +		pos += 2u + (unsigned)elen;
 +	}
 +	for (i = 0; i < sy_d2_results; i++) {
@@ -38527,6 +38570,15 @@
 +			memcpy(sy_d2_rsnie[i], rsnie, rsnlen);
 +		if (nr)
 +			memcpy(sy_d2_rates[i], rates, nr);
++		sy_d2_bint[i] = bint;
++		sy_d2_vhtw[i] = vhtw;
++		sy_d2_vhtc[i] = vhtc;
++		ielen = flen > 36u ? flen - 36u : 0u;
++		if (ielen > 1024u)
++			ielen = 1024u;
++		sy_d2_ielen[i] = ielen;
++		if (ielen)
++			memcpy(sy_d2_ies[i], f + 36u, ielen);
 +	}
 +	if (!fresh)
 +		return;
@@ -38649,7 +38701,20 @@
 +		if (frame && flen) {
 +			unsigned n = flen < buf_len ? flen : buf_len;
 +
-+			sy_d3_on_mgmt(frame, n);
++			if (n >= 30u && sy_pc_n < 4u) {
++				uint16_t fc = (uint16_t)(frame[0] | (frame[1] << 8));
++				uint16_t alg = (uint16_t)(frame[24] | (frame[25] << 8));
++
++				if ((fc & 0x00fcu) == 0x00b0u && alg == 3u) {
++					sy_pc_n++;
++					printf("PANDORA WLAN: PROBE_SAE: sta auth alg %u seq %u status %u len %u\n",
++					    alg, (unsigned)(frame[26] | (frame[27] << 8)),
++					    (unsigned)(frame[28] | (frame[29] << 8)), n);
++					sy_log_sync();
++				}
++			}
++			if (!sy_ap_on_mgmt(frame, n))
++				sy_d3_on_mgmt(frame, n);
 +			sy_d2_parse_mgmt(freq, rssi, frame, n);
 +		}
 +		return 1;
@@ -44470,6 +44535,25 @@
 +		memcpy(f + at, wmm, sizeof(wmm));
 +		at += sizeof(wmm);
 +	}
++	{
++		unsigned p = 0;
++		const uint8_t *ie = sy_d2_ies[bi];
++		unsigned n = sy_d2_ielen[bi];
++
++		while (p + 2u <= n) {
++			unsigned elen = ie[p + 1u];
++
++			if (p + 2u + elen > n)
++				break;
++			if ((ie[p] == 45u || ie[p] == 191u ||
++			    (ie[p] == 255u && elen >= 1u && ie[p + 2u] == 35u)) &&
++			    at + 2u + elen <= SY_D2_FRAME_MAX) {
++				memcpy(f + at, ie + p, 2u + elen);
++				at += 2u + elen;
++			}
++			p += 2u + elen;
++		}
++	}
 +	return at;
 +}
 +
@@ -44627,7 +44711,10 @@
 +	(void)sy_d2_le32(b, 4u + 32u, 1);	/* listen interval */
 +	(void)sy_d2_le32(b, 4u + 52u, 1);	/* nss */
 +	(void)sy_d2_le32(b, 4u + 60u, sy_d2_freq[bi] < 2500u ?
-+	    SY_D2_CHAN_MODE_11G : SY_D2_CHAN_MODE_11A);
++	    SY_D2_MODE_11AX_HE20_2G :
++	    (sy_d2_vhtw[bi] == 2u || sy_d2_freq[bi] == 5220u ? SY_D2_MODE_11AX_HE160 :
++	    (sy_d2_vhtw[bi] == 1u || sy_d2_freq[bi] == 5805u ? SY_D2_MODE_11AX_HE80 :
++	    SY_D2_MODE_11AX_HE20)));
 +	(void)sy_d2_le32(b, 4u + 72u, nr);
 +	(void)sy_d2_le32(b, 4u + 172u, sec ? 11u : 1u);	/* auth mode */
 +	(void)sy_d2_le32(b, 4u + 180u, 0xffffffffu);	/* punct bitmap */
@@ -44842,10 +44929,12 @@
 +	unsigned at;
 +	unsigned spent;
 +	unsigned keep = 0;
-+	uint8_t bssid[6], ssid[33];
-+	unsigned sl = 0;
++	uint8_t bssid[6], ssid[33], rsnie[SY_D2_RSN_MAX], ies[1024], rates[16];
++	unsigned sl = 0, rsnlen = 0, ielen = 0, nrates = 0, rsn = 0, wpa = 0, wmm = 0;
 +	uint32_t freq = 0;
 +	int rssi = 0;
++	uint16_t cap = 0, bint = 0;
++	uint8_t vhtw = 0, vhtc = 0;
 +
 +	if (!sy_htc_htt_ok || !sy_d2_ran)
 +		return -1;
@@ -44856,6 +44945,22 @@
 +		memcpy(ssid, sy_d2_ssid[sy_d2_conn_idx], sl + 1u);
 +		freq = sy_d2_freq[sy_d2_conn_idx];
 +		rssi = sy_d2_rssi[sy_d2_conn_idx];
++		cap = sy_d2_cap[sy_d2_conn_idx];
++		rsn = sy_d2_rsn[sy_d2_conn_idx];
++		wpa = sy_d2_wpa[sy_d2_conn_idx];
++		wmm = sy_d2_wmm[sy_d2_conn_idx];
++		nrates = sy_d2_nrates[sy_d2_conn_idx];
++		rsnlen = sy_d2_rsnlen[sy_d2_conn_idx];
++		ielen = sy_d2_ielen[sy_d2_conn_idx];
++		bint = sy_d2_bint[sy_d2_conn_idx];
++		vhtw = sy_d2_vhtw[sy_d2_conn_idx];
++		vhtc = sy_d2_vhtc[sy_d2_conn_idx];
++		if (rsnlen)
++			memcpy(rsnie, sy_d2_rsnie[sy_d2_conn_idx], rsnlen);
++		if (ielen)
++			memcpy(ies, sy_d2_ies[sy_d2_conn_idx], ielen);
++		if (nrates)
++			memcpy(rates, sy_d2_rates[sy_d2_conn_idx], nrates);
 +	}
 +	sy_d2_results = 0;
 +	sy_d2_scan_started = 0;
@@ -44879,10 +44984,30 @@
 +			sy_d2_ssid_len[i] = sl;
 +			sy_d2_freq[i] = freq;
 +			sy_d2_rssi[i] = rssi;
++			sy_d2_ielen[i] = 0;
 +			sy_d2_results++;
 +		}
-+		if (i < sy_d2_results)
++		if (i < sy_d2_results) {
 +			sy_d2_conn_idx = i;
++			if (!sy_d2_ielen[i] && ielen) {
++				sy_d2_cap[i] = cap;
++				sy_d2_rsn[i] = rsn;
++				sy_d2_wpa[i] = wpa;
++				sy_d2_wmm[i] = wmm;
++				sy_d2_nrates[i] = nrates;
++				sy_d2_rsnlen[i] = rsnlen;
++				sy_d2_ielen[i] = ielen;
++				sy_d2_bint[i] = bint;
++				sy_d2_vhtw[i] = vhtw;
++				sy_d2_vhtc[i] = vhtc;
++				if (rsnlen)
++					memcpy(sy_d2_rsnie[i], rsnie, rsnlen);
++				if (ielen)
++					memcpy(sy_d2_ies[i], ies, ielen);
++				if (nrates)
++					memcpy(sy_d2_rates[i], rates, nrates);
++			}
++		}
 +	}
 +	printf("PANDORA WLAN: D2: rescan %s, %u BSS\n",
 +	    sy_d2_scan_completed ? "completed" : "no completion", sy_d2_results);
@@ -45429,7 +45554,7 @@
 +	sy_hs_parse_args();
 +	d[2] = (sy_hs_txbank & 0x3fu) << 2;	/* desc type buffer; default bank 6 */
 +	d[4] = len & 0xffffu;			/* INFO2 data length */
-+	d[5] = 0u << 24;			/* INFO3 vdev 0, tid 0 */
++	d[5] = sy_tx_vdev << 24;		/* INFO3 vdev, tid 0 */
 +	flush_dcache64(sy_pa((vm_offset_t)d), SY_E_DESC32, TRUE);
 +	__asm__ volatile("dsb sy" ::: "memory");
 +	sy_e_tcl_hp = next;
@@ -47266,6 +47391,7 @@
 +#define SY_F_ASSOC		20
 +#define SY_F_ASSOC_RES		21
 +#define SY_F_DISASSOC		22
++#define SY_F_DEAUTH		29
 +#define SY_F_POWERSAVE		5
 +#define SY_F_CHANNELS		27
 +#define SY_F_DRIVER		43
@@ -47461,6 +47587,10 @@
 +			r->channel.flags |= 0x100u;
 +	}
 +	r->rssi = (int16_t)sy_d2_rssi[idx];
++	r->noise_known = 1;
++	r->noise = -95;
++	r->snr = (int16_t)(sy_d2_rssi[idx] + 95);
++	r->beacon_interval = sy_d2_bint[idx] ? sy_d2_bint[idx] : 100u;
 +	r->capability = sy_d2_cap[idx];
 +	memcpy(r->bssid, sy_d2_bssid[idx], 6);
 +	n = sy_d2_nrates[idx];
@@ -47475,6 +47605,9 @@
 +	r->ssid_length = (uint8_t)sl;
 +	if (sl)
 +		memcpy(r->ssid, sy_d2_ssid[idx], sl);
++	r->elements_length = (uint16_t)sy_d2_ielen[idx];
++	if (r->elements_length)
++		memcpy(r->elements, sy_d2_ies[idx], r->elements_length);
 +}
 +
 +static uint32_t
@@ -47521,8 +47654,9 @@
 +{
 +	unsigned t = (unsigned)type;
 +
-+	if (t < 256u && !(sy_f_seen[t / 32u] & (1u << (t % 32u)))) {
-+		sy_f_seen[t / 32u] |= 1u << (t % 32u);
++	if (set || (t < 256u && !(sy_f_seen[t / 32u] & (1u << (t % 32u))))) {
++		if (t < 256u)
++			sy_f_seen[t / 32u] |= 1u << (t % 32u);
 +		printf("PANDORA WLAN: F: %s type %d -> %d val %d\n",
 +		    set ? "set" : "get", type, err, val);
 +		sy_log_sync();
@@ -47530,6 +47664,1136 @@
 +	return err;
 +}
 +
++/* boot74 probes: print only. Kill unpinned Aware/AWDL ioctl, SAE/enterprise assoc, AP client join. */
++static void
++sy_probe_a(int set, const struct sy_apple80211req *rq, int err)
++{
++	uint8_t buf[16];
++	unsigned n = 0, i;
++
++	if (sy_pa_n >= 10u)
++		return;
++	if (!((err == EOPNOTSUPP && set) || (unsigned)rq->type >= 90u))
++		return;
++	sy_pa_n++;
++	if (rq->data && rq->len) {
++		n = rq->len < 16u ? rq->len : 16u;
++		if (copyin((user_addr_t)rq->data, buf, n))
++			n = 0;
++	}
++	printf("PANDORA WLAN: PROBE_IOC: %s type %d err %d len %u val %d hex ",
++	    set ? "set" : "get", rq->type, err, rq->len, rq->val);
++	for (i = 0; i < n; i++)
++		printf("%02x", buf[i]);
++	printf("\n");
++	sy_log_sync();
++}
++
++/* boot73: 16.5 GET 7/17/106, HOST_AP 25, SoftAP/P2P GO from Android WMI. */
++#define SY_F_HOSTAP		25
++#define SY_F_RSSI_BOUNDS	106
++#define SY_F_EV_HOSTAP		8u
++#define SY_AP_VDEV		2u
++#define SY_AP_REQ_LEN		1500u
++#define SY_AP_OFF_REO		(SY_D3_OFF_REO + 17u * SY_D3_REO_STRIDE)
++
++static unsigned sy_ap_on;
++static unsigned sy_ap_p2p;
++static unsigned sy_ap_hidden;
++static unsigned sy_ap_secured;
++static unsigned sy_ap_start_req;
++static unsigned sy_ap_stop_req;
++static uint32_t sy_ap_freq;
++static uint8_t sy_ap_mac[6];
++static uint8_t sy_ap_ssid[32];
++static unsigned sy_ap_ssid_len;
++static uint8_t sy_ap_pmk[32];
++static uint8_t sy_ap_gtk[16];
++static uint8_t sy_ap_ptk[48];
++static uint8_t sy_ap_anonce[32];
++static uint8_t sy_ap_snonce[32];
++static uint8_t sy_ap_replay[8];
++static uint8_t sy_ap_client[6];
++static unsigned sy_ap_client_on;
++static unsigned sy_ap_hs_phase;
++static unsigned sy_ap_aid = 1;
++static uint8_t sy_ap_req[1500];
++static ifnet_t sy_f_ioctl_ifp;
++
++static uint32_t
++sy_ap_u32(const uint8_t *p)
++{
++	return (uint32_t)p[0] | ((uint32_t)p[1] << 8) |
++	    ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
++}
++
++static uint16_t
++sy_ap_u16(const uint8_t *p)
++{
++	return (uint16_t)(p[0] | (p[1] << 8));
++}
++
++static void
++sy_ap_mac_make(void)
++{
++	unsigned i;
++
++	for (i = 0; i < 6u; i++)
++		sy_ap_mac[i] = sy_d2_our_mac[i];
++	sy_ap_mac[0] = (uint8_t)((sy_ap_mac[0] | 0x02u) & 0xfeu);
++	sy_ap_mac[5] ^= 0x01u;
++}
++
++static uint32_t
++sy_ap_chan_mhz(uint32_t ch)
++{
++	if (ch == 0u)
++		return 0;
++	if (ch == 14u)
++		return 2484u;
++	if (ch <= 13u)
++		return 2407u + 5u * ch;
++	return 5000u + 5u * ch;
++}
++
++static void
++sy_ap_chan_pick(uint32_t *mhz, uint32_t *band, uint32_t *center,
++    uint32_t *info, uint32_t *r1, uint32_t *r2)
++{
++	uint32_t f = sy_ap_freq;
++
++	if (sy_d2_conn_valid && sy_d2_conn_idx < sy_d2_results)
++		f = sy_d2_freq[sy_d2_conn_idx];
++	if (f == 0u)
++		f = 2412u;
++	sy_ap_freq = f;
++	*mhz = f;
++	*center = 0;
++	if (f < 2500u) {
++		*band = f;
++		*info = 0x0bu;
++		*r1 = 0x1a0000u;
++		*r2 = 0x1a00u;
++	} else if (sy_ap_p2p) {
++		*band = (f == 5220u) ? 5210u : f;
++		*info = 0x12u;
++		*r1 = 0x180000u;
++		*r2 = 0x1800u;
++	} else if (f == 5220u) {
++		*band = 5210u;
++		*info = 0x0au;
++		*r1 = 0x180000u;
++		*r2 = 0x1800u;
++	} else {
++		*band = (f == 5805u) ? 5775u : f;
++		*info = 0x0au;
++		*r1 = (f >= 5745u) ? 0x210000u : 0x180000u;
++		*r2 = (f >= 5745u) ? 0x2100u : 0x1800u;
++	}
++}
++
++static unsigned
++sy_ap_build_create(uint8_t *b)
++{
++	unsigned at = 4;
++	unsigned i;
++	uint32_t streams = 2;
++	uint32_t subtype = sy_ap_p2p ? 3u : 0u;
++
++	at = sy_d2_tlv(b, at, SY_D2_TAG_VDEV_CREATE, 32);
++	at = sy_d2_le32(b, at, SY_AP_VDEV);
++	at = sy_d2_le32(b, at, 1);
++	at = sy_d2_le32(b, at, subtype);
++	for (i = 0; i < 6u; i++)
++		b[at++] = sy_ap_mac[i];
++	b[at++] = 0;
++	b[at++] = 0;
++	at = sy_d2_le32(b, at, streams);
++	at = sy_d2_le32(b, at, SY_D2_PDEV_ID);
++	at = sy_d2_le32(b, at, 0);
++	at = sy_d2_tlv(b, at, SY_D2_TAG_ARRAY_STRUCT, streams * 16u);
++	for (i = 0; i < streams; i++) {
++		at = sy_d2_tlv(b, at, SY_D2_TAG_VDEV_TXRX, 12);
++		at = sy_d2_le32(b, at, i);
++		at = sy_d2_le32(b, at, 2);
++		at = sy_d2_le32(b, at, 2);
++	}
++	if (!sy_ap_p2p) {
++		at = sy_d2_tlv(b, at, SY_D2_TAG_ARRAY_STRUCT, 12);
++		at = sy_d2_tlv(b, at, 0x3d7u, 8);
++		for (i = 0; i < 6u; i++)
++			b[at++] = sy_ap_mac[i];
++		b[at++] = 0;
++		b[at++] = 0;
++	} else {
++		at = sy_d2_tlv(b, at, SY_D2_TAG_ARRAY_STRUCT, 0);
++	}
++	return at;
++}
++
++static unsigned
++sy_ap_build_param(uint8_t *b, uint32_t param, uint32_t value)
++{
++	unsigned at = 4;
++
++	at = sy_d2_tlv(b, at, SY_D2_TAG_VDEV_SET_PARAM, 12);
++	at = sy_d2_le32(b, at, SY_AP_VDEV);
++	at = sy_d2_le32(b, at, param);
++	at = sy_d2_le32(b, at, value);
++	return at;
++}
++
++static unsigned
++sy_ap_build_peer(uint8_t *b, const uint8_t *mac)
++{
++	unsigned at = 4;
++	unsigned i;
++
++	at = sy_d2_tlv(b, at, SY_D2_TAG_PEER_CREATE, 16);
++	at = sy_d2_le32(b, at, SY_AP_VDEV);
++	for (i = 0; i < 6u; i++)
++		b[at++] = mac[i];
++	b[at++] = 0;
++	b[at++] = 0;
++	at = sy_d2_le32(b, at, 0);
++	at = sy_d2_tlv(b, at, SY_D2_TAG_ARRAY_STRUCT, 8);
++	at = sy_d2_tlv(b, at, 0x3d5u, 4);
++	at = sy_d2_le32(b, at, 0);
++	return at;
++}
++
++static unsigned
++sy_ap_build_start(uint8_t *b)
++{
++	unsigned at = 4;
++	unsigned i;
++	uint32_t mhz, band, center, info, r1, r2;
++
++	sy_ap_chan_pick(&mhz, &band, &center, &info, &r1, &r2);
++	at = sy_d2_tlv(b, at, SY_D2_TAG_VDEV_START, 136);
++	at = sy_d2_le32(b, at, SY_AP_VDEV);
++	at = sy_d2_le32(b, at, 0);
++	at = sy_d2_le32(b, at, 100);
++	at = sy_d2_le32(b, at, 2);
++	at = sy_d2_le32(b, at, 8);
++	at = sy_d2_le32(b, at, sy_ap_ssid_len);
++	for (i = 0; i < 32u; i++)
++		b[at++] = (i < sy_ap_ssid_len) ? sy_ap_ssid[i] : 0;
++	at = sy_d2_le32(b, at, 0);
++	at = sy_d2_le32(b, at, 0);
++	at = sy_d2_le32(b, at, 0);
++	at = sy_d2_le32(b, at, 0);
++	at = sy_d2_le32(b, at, 2);
++	at = sy_d2_le32(b, at, 2);
++	at = sy_d2_le32(b, at, 0);
++	at = sy_d2_le32(b, at, 0);
++	at = sy_d2_le32(b, at, SY_D2_REGDOMAIN);
++	at = sy_d2_le32(b, at, 0);
++	at = sy_d2_le32(b, at, 0);
++	at = sy_d2_le32(b, at, 0);
++	at = sy_d2_le32(b, at, 0);
++	at = sy_d2_le32(b, at, 0xffffffffu);
++	for (i = 0; i < 24u; i++)
++		b[at++] = 0;
++	at = sy_d2_chan_ex(b, at, mhz, band, center, info, r1, r2);
++	at = sy_d2_tlv(b, at, SY_D2_TAG_ARRAY_STRUCT, 0);
++	at = sy_d2_tlv(b, at, SY_D2_TAG_ARRAY_STRUCT, 16);
++	at = sy_d2_tlv(b, at, 0x3d6u, 12);
++	at = sy_d2_le32(b, at, 0);
++	at = sy_d2_le32(b, at, 0x0fu);
++	at = sy_d2_le32(b, at, 0);
++	at = sy_d2_tlv(b, at, SY_D2_TAG_ARRAY_STRUCT, 0);
++	return at;
++}
++
++static unsigned
++sy_ap_build_up(uint8_t *b)
++{
++	unsigned at = 4;
++
++	memset(b + 4u, 0, 40u);
++	at = sy_d2_tlv(b, at, 0x5cu, 36);
++	at = sy_d2_le32(b, at, SY_AP_VDEV);
++	at = sy_d2_le32(b, at, 0);
++	(void)sy_d3_mac(b, at, sy_ap_mac);
++	return 44u;
++}
++
++static unsigned
++sy_ap_build_vdev_id(uint8_t *b, uint32_t tag)
++{
++	unsigned at = 4;
++
++	at = sy_d2_tlv(b, at, tag, 4);
++	at = sy_d2_le32(b, at, SY_AP_VDEV);
++	return at;
++}
++
++static unsigned
++sy_ap_rsn(uint8_t *ie)
++{
++	static const uint8_t rsn[] = {
++		48, 20, 1, 0, 0, 15, 172, 4, 1, 0, 0, 15, 172, 4,
++		1, 0, 0, 15, 172, 2, 12, 0
++	};
++
++	if (!sy_ap_secured)
++		return 0;
++	memcpy(ie, rsn, sizeof(rsn));
++	return (unsigned)sizeof(rsn);
++}
++
++static unsigned
++sy_ap_build_beacon(uint8_t *f, unsigned probe, const uint8_t *da, unsigned *tim_off)
++{
++	unsigned at = 24;
++	unsigned rsn;
++	uint32_t ch;
++	static const uint8_t rates24[] = { 1, 4, 0x82, 0x84, 0x8b, 0x96 };
++	static const uint8_t rates5[] = { 1, 8, 0x8c, 0x12, 0x98, 0x24, 0xb0, 0x48, 0x60, 0x6c };
++	static const uint8_t ext[] = { 50, 8, 0x0c, 0x12, 0x18, 0x24, 0x30, 0x48, 0x60, 0x6c };
++	static const uint8_t cc24[] = { 7, 6, 'C', 'N', 4, 1, 13, 0x1a };
++	static const uint8_t cc5[] = { 7, 9, 'C', 'N', 4, 0x24, 8, 0x18, 0x95, 5, 0x21 };
++
++	memset(f, 0, 512u);
++	f[0] = probe ? 0x50u : 0x80u;
++	if (da)
++		memcpy(f + 4u, da, 6u);
++	else
++		memset(f + 4u, 0xff, 6u);
++	memcpy(f + 10u, sy_ap_mac, 6u);
++	memcpy(f + 16u, sy_ap_mac, 6u);
++	at = 24;
++	memset(f + at, 0, 8u);
++	at += 8;
++	f[at++] = 100;
++	f[at++] = 0;
++	f[at++] = sy_ap_secured ? 0x31u : 0x21u;
++	f[at++] = 0x04u;
++	f[at++] = 0;
++	f[at++] = (uint8_t)sy_ap_ssid_len;
++	if (!sy_ap_hidden && sy_ap_ssid_len)
++		memcpy(f + at, sy_ap_ssid, sy_ap_ssid_len);
++	at += sy_ap_ssid_len;
++	if (sy_ap_freq < 2500u) {
++		memcpy(f + at, rates24, sizeof(rates24));
++		at += sizeof(rates24);
++		ch = (sy_ap_freq == 2484u) ? 14u : (sy_ap_freq - 2407u) / 5u;
++		f[at++] = 3;
++		f[at++] = 1;
++		f[at++] = (uint8_t)ch;
++	} else {
++		memcpy(f + at, rates5, sizeof(rates5));
++		at += sizeof(rates5);
++	}
++	if (!probe) {
++		if (tim_off)
++			*tim_off = at;
++		f[at++] = 5;
++		f[at++] = 4;
++		f[at++] = 0;
++		f[at++] = 2;
++		f[at++] = 0;
++		f[at++] = 0;
++	} else if (tim_off) {
++		*tim_off = 0;
++	}
++	if (sy_ap_freq < 2500u) {
++		memcpy(f + at, cc24, sizeof(cc24));
++		at += sizeof(cc24);
++		memcpy(f + at, ext, sizeof(ext));
++		at += sizeof(ext);
++	} else {
++		memcpy(f + at, cc5, sizeof(cc5));
++		at += sizeof(cc5);
++	}
++	rsn = sy_ap_rsn(f + at);
++	at += rsn;
++	if (sy_ap_p2p) {
++		f[at++] = 221;
++		f[at++] = 18;
++		f[at++] = 0x50;
++		f[at++] = 0x6f;
++		f[at++] = 0x9a;
++		f[at++] = 9;
++		f[at++] = 2;
++		f[at++] = 2;
++		f[at++] = 0;
++		f[at++] = 0x25;
++		f[at++] = 0xab;
++		f[at++] = 3;
++		f[at++] = 6;
++		f[at++] = 0;
++		memcpy(f + at, sy_ap_mac, 6u);
++		at += 6;
++	}
++	return at;
++}
++
++static unsigned
++sy_ap_build_mgmt_tx(uint8_t *b, const uint8_t *frame, unsigned flen)
++{
++	unsigned at = 4;
++	unsigned pad = (flen + 3u) & ~3u;
++	unsigned i;
++
++	at = sy_d2_tlv(b, at, 0x68u, 12);
++	at = sy_d2_le32(b, at, SY_AP_VDEV);
++	at = sy_d2_le32(b, at, flen);
++	at = sy_d2_le32(b, at, 0);
++	at = sy_d2_tlv(b, at, 0x69u, 8);
++	at = sy_d2_le32(b, at, 0);
++	at = sy_d2_le32(b, at, 0);
++	at = sy_d2_tlv(b, at, SY_D2_TAG_ARRAY_BYTE, pad);
++	for (i = 0; i < pad; i++)
++		b[at++] = (i < flen) ? frame[i] : 0;
++	return at;
++}
++
++static int
++sy_ap_send_mgmt(const uint8_t *frame, unsigned flen)
++{
++	unsigned at;
++
++	if (flen > 512u)
++		return -1;
++	at = sy_ap_build_mgmt_tx(sy_d2_tx, frame, flen);
++	return sy_d2_send(0x007007u, at);
++}
++
++static int
++sy_ap_send_beacon(void)
++{
++	uint8_t frame[512];
++	unsigned tim = 0;
++	unsigned flen = sy_ap_build_beacon(frame, 0, 0, &tim);
++	unsigned at = 4;
++	unsigned pad = (flen + 3u) & ~3u;
++	unsigned i;
++	uint8_t *b = sy_d2_tx;
++
++	at = sy_d2_tlv(b, at, 0x67u, 52);
++	at = sy_d2_le32(b, at, SY_AP_VDEV);
++	at = sy_d2_le32(b, at, tim);
++	at = sy_d2_le32(b, at, flen);
++	for (i = 0; i < 40u; i++)
++		b[at++] = 0;
++	at = sy_d2_tlv(b, at, 0x69u, 8);
++	at = sy_d2_le32(b, at, 0);
++	at = sy_d2_le32(b, at, 0);
++	at = sy_d2_tlv(b, at, SY_D2_TAG_ARRAY_BYTE, pad);
++	for (i = 0; i < pad; i++)
++		b[at++] = (i < flen) ? frame[i] : 0;
++	at = sy_d2_tlv(b, at, SY_D2_TAG_ARRAY_STRUCT, 0);
++	at = sy_d2_tlv(b, at, SY_D2_TAG_ARRAY_STRUCT, 24);
++	at = sy_d2_tlv(b, at, 0x436u, 20);
++	for (i = 0; i < 20u; i++)
++		b[at++] = 0;
++	return sy_d2_send(0x007003u, at);
++}
++
++static unsigned
++sy_g_wrap(const uint8_t kek[16], const uint8_t *in, unsigned n, uint8_t *out)
++{
++	uint8_t rk[176], a[8], b[16];
++	unsigned cnt, i;
++	int j;
++
++	if (n < 16u || (n & 7u) || n > 512u)
++		return 0;
++	cnt = n / 8u;
++	sy_g_aes_key(kek, rk);
++	memset(a, 0xa6, 8u);
++	memcpy(out + 8u, in, n);
++	for (j = 0; j < 6; j++) {
++		for (i = 1; i <= cnt; i++) {
++			uint64_t t = (uint64_t)cnt * (uint64_t)j + i;
++			unsigned k;
++
++			memcpy(b, a, 8u);
++			memcpy(b + 8u, out + i * 8u, 8u);
++			sy_g_aes_enc(rk, b);
++			memcpy(a, b, 8u);
++			for (k = 0; k < 8u; k++)
++				a[7u - k] ^= (uint8_t)(t >> (8u * k));
++			memcpy(out + i * 8u, b + 8u, 8u);
++		}
++	}
++	memcpy(out, a, 8u);
++	return n + 8u;
++}
++
++static void
++sy_ap_ptk_derive(void)
++{
++	static const char label[] = "Pairwise key expansion";
++	uint8_t data[sizeof(label) + 76u], out[20];
++	const uint8_t *lo_mac, *hi_mac, *lo_n, *hi_n;
++	unsigned i, off = sizeof(label) - 1u;
++
++	lo_mac = memcmp(sy_ap_mac, sy_ap_client, 6) < 0 ? sy_ap_mac : sy_ap_client;
++	hi_mac = lo_mac == sy_ap_mac ? sy_ap_client : sy_ap_mac;
++	lo_n = memcmp(sy_ap_snonce, sy_ap_anonce, 32) < 0 ? sy_ap_snonce : sy_ap_anonce;
++	hi_n = lo_n == sy_ap_snonce ? sy_ap_anonce : sy_ap_snonce;
++	memcpy(data, label, off);
++	data[off++] = 0;
++	memcpy(data + off, lo_mac, 6u);
++	memcpy(data + off + 6u, hi_mac, 6u);
++	off += 12u;
++	memcpy(data + off, lo_n, 32u);
++	memcpy(data + off + 32u, hi_n, 32u);
++	off += 64u;
++	for (i = 0; i < 3u; i++) {
++		data[off] = (uint8_t)i;
++		sy_g_hmac(sy_ap_pmk, 32u, data, off + 1u, out);
++		memcpy(sy_ap_ptk + i * 20u, out, i == 2u ? 8u : 20u);
++	}
++}
++
++static unsigned
++sy_ap_key_frame(uint8_t *e, uint16_t info, const uint8_t *nonce, const uint8_t *data,
++    unsigned dlen)
++{
++	unsigned n = 95u + dlen;
++
++	memset(e, 0, 99u);
++	e[0] = 2;
++	e[1] = 3;
++	e[2] = (uint8_t)(n >> 8);
++	e[3] = (uint8_t)n;
++	e[4] = 2;
++	e[5] = (uint8_t)(info >> 8);
++	e[6] = (uint8_t)info;
++	e[7] = 0;
++	e[8] = 16;
++	memcpy(e + 9u, sy_ap_replay, 8u);
++	memcpy(e + 17u, nonce, 32u);
++	e[97] = (uint8_t)(dlen >> 8);
++	e[98] = (uint8_t)dlen;
++	if (dlen)
++		memcpy(e + 99u, data, dlen);
++	return 4u + n;
++}
++
++static int
++sy_ap_send_eth(const uint8_t *dst, uint16_t type, const uint8_t *body, unsigned n)
++{
++	unsigned i;
++
++	if (14u + n > sizeof(sy_g_frame))
++		return -1;
++	memcpy(sy_g_frame, dst, 6u);
++	memcpy(sy_g_frame + 6u, sy_ap_mac, 6u);
++	sy_g_frame[12] = (uint8_t)(type >> 8);
++	sy_g_frame[13] = (uint8_t)type;
++	memcpy(sy_g_frame + 14u, body, n);
++	sy_tx_vdev = SY_AP_VDEV;
++	if (sy_e_tx(sy_g_frame, 14u + n)) {
++		sy_tx_vdev = 0;
++		return -1;
++	}
++	for (i = 0; i < 50u && sy_ce_rdp(SY_E_TCL_ID) != sy_e_tcl_hp; i++) {
++		sy_ce_pump();
++		sy_usleep(1000);
++	}
++	sy_tx_vdev = 0;
++	return 0;
++}
++
++static int
++sy_ap_install(const uint8_t *mac, unsigned idx, unsigned flags, const uint8_t *key)
++{
++	uint8_t *b = sy_d2_tx;
++	unsigned at = 4;
++
++	memset(b + 4u, 0, 160u);
++	at = sy_d2_tlv(b, at, 0x60u, 100);
++	at = sy_d2_le32(b, at, SY_AP_VDEV);
++	at = sy_d3_mac(b, at, mac);
++	at = sy_d2_le32(b, at, idx);
++	at = sy_d2_le32(b, at, flags);
++	at = sy_d2_le32(b, at, 4);
++	at += 8u * 3u + 32u;
++	at = sy_d2_le32(b, at, 16);
++	at += 16u;
++	at = sy_d2_tlv(b, at, SY_D2_TAG_ARRAY_BYTE, 16);
++	memcpy(b + at, key, 16u);
++	at += 16u;
++	if (sy_d2_send(0x005009u, at))
++		return -1;
++	sy_d2_settle(20u);
++	return 0;
++}
++
++static int
++sy_ap_authorize(const uint8_t *mac)
++{
++	uint8_t *b = sy_d2_tx;
++	unsigned at = 4;
++
++	at = sy_d2_tlv(b, at, 100u, 20);
++	at = sy_d2_le32(b, at, SY_AP_VDEV);
++	at = sy_d3_mac(b, at, mac);
++	at = sy_d2_le32(b, at, 3u);
++	at = sy_d2_le32(b, at, 1u);
++	return sy_d2_send(0x006004u, at);
++}
++
++static int
++sy_ap_reo(const uint8_t *mac)
++{
++	uint8_t *b = sy_d2_tx;
++	unsigned at = 4;
++	unsigned k;
++	uint32_t tid, ac, off;
++	uint32_t *q;
++	static const uint32_t tids[2] = { 16u, 0u };
++
++	at = sy_d2_tlv(b, at, 0x4c5u, 12);
++	at = sy_d2_le32(b, at, SY_AP_VDEV);
++	at = sy_d3_mac(b, at, mac);
++	at = sy_d2_tlv(b, at, SY_D2_TAG_ARRAY_STRUCT, 2u * 28u);
++	for (k = 0; k < 2u; k++) {
++		tid = tids[k];
++		off = (uint32_t)SY_AP_OFF_REO + k * SY_D3_REO_STRIDE;
++		if (off + SY_D3_REO_STRIDE > SY_D2_OFF_FRAME)
++			return -1;
++		q = (uint32_t *)(sy_ce_va + off);
++		memset(q, 0, SY_D3_REO_STRIDE);
++		ac = 0u;
++		q[0] = 0xf0000084u;
++		q[1] = tid;
++		q[2] = 0x08000103u | ac;
++		flush_dcache64(sy_pa(sy_ce_va + off), SY_D3_REO_STRIDE, TRUE);
++		at = sy_d2_tlv(b, at, 0x4c6u, 24);
++		at = sy_d2_le32(b, at, tid);
++		at = sy_d2_le32(b, at, (uint32_t)(SY_CE_IOVA + off));
++		at = sy_d2_le32(b, at, 0);
++		at = sy_d2_le32(b, at, tid);
++		at = sy_d2_le32(b, at, 1);
++		at = sy_d2_le32(b, at, 1);
++	}
++	if (sy_d2_send(0x006026u, at))
++		return -1;
++	sy_d2_settle(20u);
++	return 0;
++}
++
++static int
++sy_ap_peer_assoc(const uint8_t *mac)
++{
++	uint8_t *b = sy_d2_tx;
++	unsigned at;
++	static const uint8_t rates[] = { 0x82, 0x84, 0x8b, 0x96, 0x0c, 0x12, 0x18, 0x24 };
++
++	memset(b + 4u, 0, 280u);
++	(void)sy_d2_tlv(b, 4u, 101u, 276);
++	(void)sy_d3_mac(b, 8u, mac);
++	(void)sy_d2_le32(b, 4u + 12u, SY_AP_VDEV);
++	(void)sy_d2_le32(b, 4u + 16u, 1);
++	(void)sy_d2_le32(b, 4u + 20u, sy_ap_aid);
++	(void)sy_d2_le32(b, 4u + 24u, sy_ap_secured ? 3u : 4u);
++	(void)sy_d2_le32(b, 4u + 28u, sy_ap_secured ? 0x0431u : 0x0421u);
++	(void)sy_d2_le32(b, 4u + 32u, 1);
++	(void)sy_d2_le32(b, 4u + 52u, 1);
++	(void)sy_d2_le32(b, 4u + 60u, sy_ap_freq < 2500u ? 21u : 16u);
++	(void)sy_d2_le32(b, 4u + 72u, 8);
++	(void)sy_d2_le32(b, 4u + 172u, sy_ap_secured ? 11u : 1u);
++	(void)sy_d2_le32(b, 4u + 180u, 0xffffffffu);
++	(void)sy_d2_le32(b, 4u + 252u, 1);
++	at = 284u;
++	at = sy_d2_tlv(b, at, SY_D2_TAG_ARRAY_BYTE, 8);
++	memcpy(b + at, rates, 8u);
++	at += 8u;
++	at = sy_d2_tlv(b, at, SY_D2_TAG_ARRAY_BYTE, 0);
++	at = sy_d2_tlv(b, at, 102u, 20);
++	memset(b + at, 0, 20u);
++	at += 20u;
++	at = sy_d2_tlv(b, at, SY_D2_TAG_ARRAY_STRUCT, 0);
++	at = sy_d2_tlv(b, at, SY_D2_TAG_ARRAY_STRUCT, 0);
++	at = sy_d2_tlv(b, at, SY_D2_TAG_ARRAY_STRUCT, 0);
++	at = sy_d2_tlv(b, at, SY_D2_TAG_ARRAY_STRUCT, 0);
++	at = sy_d2_tlv(b, at, SY_D2_TAG_ARRAY_STRUCT, 0);
++	if (sy_d2_send(0x006005u, at))
++		return -1;
++	sy_d2_settle(20u);
++	return 0;
++}
++
++static void
++sy_ap_send_m1(void)
++{
++	uint8_t e[128];
++	unsigned n, i;
++
++	for (i = 0; i < 32u; i++)
++		sy_ap_anonce[i] = (uint8_t)(sy_g_ticks * 17u + i * 13u + sy_ap_mac[i % 6u]);
++	memset(sy_ap_replay, 0, 8u);
++	sy_ap_replay[7] = 1;
++	n = sy_ap_key_frame(e, 0x008au, sy_ap_anonce, 0, 0);
++	(void)sy_ap_send_eth(sy_ap_client, 0x888eu, e, n);
++	sy_ap_hs_phase = 1;
++	printf("PANDORA WLAN: AP: EAPOL message 1 sent\n");
++	sy_log_sync();
++}
++
++static void
++sy_ap_on_eapol(const uint8_t *f, unsigned len)
++{
++	const uint8_t *e = f + 14u;
++	unsigned n;
++	uint16_t info;
++	uint8_t mic[20], save[16], plain[256], m3[256], gtkkde[26], wrapped[40];
++	unsigned m3len, wlen;
++
++	if (!sy_ap_on || !sy_ap_client_on || len < 14u + 99u)
++		return;
++	if (memcmp(f + 6u, sy_ap_client, 6))
++		return;
++	n = len - 14u;
++	info = (uint16_t)(((unsigned)e[5] << 8) | e[6]);
++	if (sy_ap_hs_phase == 1u && (info & 0x0100u) && !(info & 0x0080u)) {
++		memcpy(sy_ap_snonce, e + 17u, 32u);
++		sy_ap_ptk_derive();
++		memcpy(save, e + 81u, 16u);
++		memcpy(plain, e, n > sizeof(plain) ? sizeof(plain) : n);
++		memset(plain + 81u, 0, 16u);
++		sy_g_hmac(sy_ap_ptk, 16u, plain, n > sizeof(plain) ? sizeof(plain) : n, mic);
++		if (!sy_g_equal(mic, save, 16u)) {
++			printf("PANDORA WLAN: AP: message 2 MIC mismatch\n");
++			sy_log_sync();
++			return;
++		}
++		sy_ap_replay[7] = 2;
++		gtkkde[0] = 0xdd;
++		gtkkde[1] = 22;
++		gtkkde[2] = 0x00;
++		gtkkde[3] = 0x0f;
++		gtkkde[4] = 0xac;
++		gtkkde[5] = 1;
++		gtkkde[6] = 1;
++		gtkkde[7] = 0;
++		memcpy(gtkkde + 8u, sy_ap_gtk, 16u);
++		gtkkde[24] = 0xdd;
++		gtkkde[25] = 0;
++		wlen = sy_g_wrap(sy_ap_ptk + 16u, gtkkde, 26u, wrapped);
++		m3len = sy_ap_key_frame(m3, 0x13cau, sy_ap_anonce, wrapped, wlen);
++		memset(m3 + 81u, 0, 16u);
++		sy_g_hmac(sy_ap_ptk, 16u, m3, m3len, mic);
++		memcpy(m3 + 81u, mic, 16u);
++		(void)sy_ap_send_eth(sy_ap_client, 0x888eu, m3, m3len);
++		sy_ap_hs_phase = 2;
++		printf("PANDORA WLAN: AP: EAPOL message 3 sent\n");
++		sy_log_sync();
++		return;
++	}
++	if (sy_ap_hs_phase == 2u && (info & 0x0100u)) {
++		memcpy(save, e + 81u, 16u);
++		memcpy(plain, e, n > sizeof(plain) ? sizeof(plain) : n);
++		memset(plain + 81u, 0, 16u);
++		sy_g_hmac(sy_ap_ptk, 16u, plain, n > sizeof(plain) ? sizeof(plain) : n, mic);
++		if (!sy_g_equal(mic, save, 16u))
++			return;
++		(void)sy_ap_install(sy_ap_client, 0, 0, sy_ap_ptk + 32u);
++		(void)sy_ap_install(sy_ap_mac, 1, 1, sy_ap_gtk);
++		(void)sy_ap_authorize(sy_ap_client);
++		sy_ap_hs_phase = 3;
++		printf("PANDORA WLAN: AP: client authorized\n");
++		sy_log_sync();
++	}
++}
++
++static int
++sy_ap_on_mgmt(const uint8_t *f, unsigned flen)
++{
++	uint16_t fc;
++	uint8_t rsp[512];
++	unsigned n, at;
++
++	if (!sy_ap_on || flen < 24u)
++		return 0;
++	fc = (uint16_t)(f[0] | (f[1] << 8));
++	if (sy_pd_n < 6u && ((fc & 0x00fcu) == 0x00b0u || (fc & 0x00fcu) == 0x0000u ||
++	    (fc & 0x00fcu) == 0x00c0u || (fc & 0x00fcu) == 0x00a0u)) {
++		sy_pd_n++;
++		printf("PANDORA WLAN: PROBE_APCLI: ap fc %#x len %u sa %02x:%02x:%02x\n",
++		    fc, flen, f[10], f[11], f[12]);
++		sy_log_sync();
++	}
++	if ((fc & 0x00fcu) == 0x0040u) {
++		n = sy_ap_build_beacon(rsp, 1, f + 10u, 0);
++		(void)sy_ap_send_mgmt(rsp, n);
++		return 1;
++	}
++	if (memcmp(f + 4u, sy_ap_mac, 6) && f[4] != 0xffu)
++		return 0;
++	if (memcmp(f + 16u, sy_ap_mac, 6) && f[16] != 0xffu)
++		return 0;
++	if ((fc & 0x00fcu) == 0x00b0u && flen >= 30u) {
++		memset(rsp, 0, 30u);
++		rsp[0] = 0xb0;
++		memcpy(rsp + 4u, f + 10u, 6u);
++		memcpy(rsp + 10u, sy_ap_mac, 6u);
++		memcpy(rsp + 16u, sy_ap_mac, 6u);
++		rsp[24] = 0;
++		rsp[26] = 2;
++		(void)sy_ap_send_mgmt(rsp, 30u);
++		return 1;
++	}
++	if (((fc & 0x00fcu) == 0x00c0u || (fc & 0x00fcu) == 0x00a0u) &&
++	    sy_ap_client_on && !memcmp(f + 10u, sy_ap_client, 6)) {
++		sy_ap_client_on = 0;
++		sy_ap_hs_phase = 0;
++		return 1;
++	}
++	if ((fc & 0x00fcu) == 0x0000u && flen >= 28u) {
++		memcpy(sy_ap_client, f + 10u, 6u);
++		sy_ap_client_on = 1;
++		sy_ap_hs_phase = 0;
++		at = sy_ap_build_peer(sy_d2_tx, sy_ap_client);
++		(void)sy_d2_send(0x006001u, at);
++		sy_d2_settle(20u);
++		(void)sy_ap_peer_assoc(sy_ap_client);
++		(void)sy_ap_reo(sy_ap_client);
++		memset(rsp, 0, 64u);
++		rsp[0] = 0x10;
++		memcpy(rsp + 4u, sy_ap_client, 6u);
++		memcpy(rsp + 10u, sy_ap_mac, 6u);
++		memcpy(rsp + 16u, sy_ap_mac, 6u);
++		rsp[24] = sy_ap_secured ? 0x31u : 0x21u;
++		rsp[25] = 0x04u;
++		rsp[28] = (uint8_t)sy_ap_aid;
++		rsp[29] = 0xc0u;
++		rsp[30] = 1;
++		rsp[31] = 4;
++		rsp[32] = 0x82;
++		rsp[33] = 0x84;
++		rsp[34] = 0x8b;
++		rsp[35] = 0x96;
++		(void)sy_ap_send_mgmt(rsp, 36u);
++		if (sy_ap_secured)
++			sy_ap_send_m1();
++		else
++			(void)sy_ap_authorize(sy_ap_client);
++		printf("PANDORA WLAN: AP: client associated\n");
++		sy_log_sync();
++		return 1;
++	}
++	return 0;
++}
++
++static unsigned
++sy_ap_raw(uint8_t *b, const uint8_t *p, unsigned n)
++{
++	unsigned i;
++
++	for (i = 0; i < n; i++)
++		b[4u + i] = p[i];
++	return 4u + n;
++}
++
++static int
++sy_ap_radio_start(void)
++{
++	unsigned at;
++	uint32_t mhz, band, center, info, r1, r2;
++	unsigned i;
++	static const uint8_t p5021[] = {
++		0x48, 0x00, 0xfb, 0x02, 0x02, 0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00,
++		0x02, 0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00,
++		0x02, 0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00,
++		0x02, 0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00,
++		0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
++		0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00
++	};
++	static const uint8_t p5019a[] = {
++		0x10, 0x00, 0x0e, 0x02, 0x02, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00,
++		0x00, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00
++	};
++	static const uint8_t p5019b[] = {
++		0x10, 0x00, 0x0e, 0x02, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
++		0x00, 0x00, 0x00, 0x00, 0x04, 0x00, 0x00, 0x00
++	};
++	static const uint8_t p500e[] = {
++		0x24, 0x00, 0xdb, 0x00, 0x02, 0x00, 0x00, 0x00, 0x80, 0x80, 0x00, 0x00,
++		0x00, 0x02, 0x08, 0x00, 0x20, 0x00, 0x00, 0x00, 0x03, 0x00, 0x00, 0x00,
++		0x02, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
++		0x0f, 0x00, 0x00, 0x00
++	};
++	uint8_t p502b[36] = {
++		0x10, 0x00, 0xb5, 0x03, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
++		0x1a, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x0c, 0x00, 0x12, 0x00,
++		0x08, 0x00, 0xb6, 0x03, 0x00, 0x00, 0x00, 0x00, 0x1a, 0x00, 0x00, 0x00
++	};
++	uint8_t p2pie[36] = {
++		0x08, 0x00, 0x5a, 0x00, 0x02, 0x00, 0x00, 0x00, 0x14, 0x00, 0x00, 0x00,
++		0x14, 0x00, 0x11, 0x00, 0xdd, 0x12, 0x50, 0x6f, 0x9a, 0x09, 0x02, 0x02,
++		0x00, 0x25, 0xab, 0x03, 0x06, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00
++	};
++
++	if (!sy_e_ran || !sy_htc_htt_ok)
++		return -1;
++	sy_ap_mac_make();
++	sy_ap_chan_pick(&mhz, &band, &center, &info, &r1, &r2);
++	p502b[28] = (uint8_t)mhz;
++	p502b[29] = (uint8_t)(mhz >> 8);
++	for (i = 0; i < 6u; i++)
++		p2pie[30u + i] = sy_ap_mac[i];
++	for (i = 0; i < 16u; i++)
++		sy_ap_gtk[i] = (uint8_t)(0xa5u ^ (i * 19u) ^ sy_ap_mac[i % 6u] ^ (uint8_t)sy_g_ticks);
++	at = sy_ap_build_create(sy_d2_tx);
++	if (sy_d2_send(0x005001u, at))
++		return -1;
++	sy_d2_settle(40u);
++	at = sy_ap_build_param(sy_d2_tx, 0xcbu, 0);
++	(void)sy_d2_send(0x005008u, at);
++	at = sy_ap_build_param(sy_d2_tx, 0xa4u, 1);
++	(void)sy_d2_send(0x005008u, at);
++	at = sy_ap_build_param(sy_d2_tx, 0x2cu, 0x21u);
++	(void)sy_d2_send(0x005008u, at);
++	at = sy_ap_build_param(sy_d2_tx, 0xabu, 9);
++	(void)sy_d2_send(0x005008u, at);
++	if (sy_ap_p2p) {
++		at = sy_ap_build_param(sy_d2_tx, 0x8002u, 0x30u);
++		(void)sy_d2_send(0x005008u, at);
++	}
++	at = sy_ap_build_peer(sy_d2_tx, sy_ap_mac);
++	(void)sy_d2_send(0x006001u, at);
++	sy_d2_settle(20u);
++	(void)sy_d2_send(0x005021u, sy_ap_raw(sy_d2_tx, p5021, sizeof(p5021)));
++	(void)sy_d2_send(0x005019u, sy_ap_raw(sy_d2_tx, p5019a, sizeof(p5019a)));
++	(void)sy_d2_send(0x005019u, sy_ap_raw(sy_d2_tx, p5019b, sizeof(p5019b)));
++	at = sy_ap_build_start(sy_d2_tx);
++	if (sy_d2_send(0x005003u, at))
++		return -1;
++	sy_d2_settle(80u);
++	if (sy_ap_p2p) {
++		at = sy_ap_build_param(sy_d2_tx, 0x8003u, 0x1d000010u);
++		(void)sy_d2_send(0x005008u, at);
++	}
++	(void)sy_d2_send(0x00500eu, sy_ap_raw(sy_d2_tx, p500e, sizeof(p500e)));
++	(void)sy_d2_send(0x00502bu, sy_ap_raw(sy_d2_tx, p502b, sizeof(p502b)));
++	at = sy_d3_build_wmm(sy_d2_tx, 0);
++	(void)sy_d2_le32(sy_d2_tx, 8u, SY_AP_VDEV);
++	(void)sy_d2_send(0x00500du, at);
++	(void)sy_ap_send_beacon();
++	{
++		uint8_t pr[512];
++		unsigned n = sy_ap_build_beacon(pr, 1, 0, 0);
++
++		(void)sy_ap_send_mgmt(pr, n);
++	}
++	if (sy_ap_p2p)
++		(void)sy_d2_send(0x00d003u, sy_ap_raw(sy_d2_tx, p2pie, sizeof(p2pie)));
++	at = sy_ap_build_up(sy_d2_tx);
++	if (sy_d2_send(0x005005u, at))
++		return -1;
++	sy_d2_settle(40u);
++	(void)sy_ap_authorize(sy_ap_mac);
++	if (sy_ap_secured)
++		(void)sy_ap_install(sy_ap_mac, 1, 1, sy_ap_gtk);
++	sy_ap_on = 1;
++	if (sy_ap_ifp)
++		(void)ifnet_set_lladdr(sy_ap_ifp, sy_ap_mac, 6);
++	printf("PANDORA WLAN: AP: started freq %u p2p %u sec %u\n",
++	    sy_ap_freq, sy_ap_p2p, sy_ap_secured);
++	sy_log_sync();
++	sy_f_event(SY_F_EV_HOSTAP, NULL, 0);
++	return 0;
++}
++
++static void
++sy_ap_radio_stop(void)
++{
++	unsigned at;
++
++	if (!sy_ap_on && !sy_ap_start_req)
++		return;
++	if (sy_ap_client_on) {
++		at = sy_d2_tlv(sy_d2_tx, 4u, 98u, 12);
++		at = sy_d2_le32(sy_d2_tx, at, SY_AP_VDEV);
++		memcpy(sy_d2_tx + at, sy_ap_client, 6u);
++		sy_d2_tx[at + 6u] = 0;
++		sy_d2_tx[at + 7u] = 0;
++		(void)sy_d2_send(0x006002u, at + 8u);
++		sy_ap_client_on = 0;
++	}
++	at = sy_ap_build_vdev_id(sy_d2_tx, 93u);
++	(void)sy_d2_send(0x005006u, at);
++	sy_d2_settle(40u);
++	at = sy_d2_tlv(sy_d2_tx, 4u, 98u, 12);
++	at = sy_d2_le32(sy_d2_tx, at, SY_AP_VDEV);
++	memcpy(sy_d2_tx + at, sy_ap_mac, 6u);
++	sy_d2_tx[at + 6u] = 0;
++	sy_d2_tx[at + 7u] = 0;
++	(void)sy_d2_send(0x006002u, at + 8u);
++	at = sy_ap_build_vdev_id(sy_d2_tx, 94u);
++	(void)sy_d2_send(0x005007u, at);
++	sy_d2_settle(40u);
++	at = sy_ap_build_vdev_id(sy_d2_tx, 87u);
++	(void)sy_d2_send(0x005002u, at);
++	sy_d2_settle(40u);
++	sy_ap_on = 0;
++	sy_ap_hs_phase = 0;
++	printf("PANDORA WLAN: AP: stopped\n");
++	sy_log_sync();
++	sy_f_event(SY_F_EV_HOSTAP, NULL, 0);
++}
++
++static int
++sy_ap_input(const uint8_t *eth, uint32_t length)
++{
++	if (!sy_ap_on || !sy_ap_ifp || length < 14u)
++		return 0;
++	if (sy_ap_client_on && !memcmp(eth + 6u, sy_ap_client, 6)) {
++		unsigned etype = ((unsigned)eth[12] << 8) | eth[13];
++
++		if (etype == 0x888eu) {
++			sy_ap_on_eapol(eth, length);
++			return 1;
++		}
++		if (sy_ap_hs_phase == 3u || !sy_ap_secured) {
++			mbuf_t m = NULL;
++
++			if (!mbuf_allocpacket(MBUF_DONTWAIT, (size_t)length + 2u, NULL, &m) && m) {
++				(void)mbuf_copyback(m, 0, (size_t)length, eth, MBUF_DONTWAIT);
++				mbuf_pkthdr_setlen(m, length);
++				(void)mbuf_pkthdr_setrcvif(m, sy_ap_ifp);
++				ifnet_input(sy_ap_ifp, m, NULL);
++			}
++			return 1;
++		}
++	}
++	return 0;
++}
++
++static int
++sy_ap_set(struct sy_apple80211req *rq)
++{
++	uint32_t n, ssid_len, key_len, cipher, channel, auth_upper, mode;
++	char pass[64];
++
++	if (rq->val != 1) {
++		sy_ap_stop_req = 1;
++		printf("PANDORA WLAN: AP: stop requested\n");
++		sy_log_sync();
++		return 0;
++	}
++	if (!sy_e_ran)
++		return EBUSY;
++	if (!rq->data || rq->len < 0x50u)
++		return EINVAL;
++	memset(sy_ap_req, 0, sizeof(sy_ap_req));
++	n = rq->len < sizeof(sy_ap_req) ? rq->len : (uint32_t)sizeof(sy_ap_req);
++	if (copyin((user_addr_t)rq->data, sy_ap_req, n))
++		return EFAULT;
++	mode = sy_ap_u16(sy_ap_req + 4u);
++	auth_upper = sy_ap_u16(sy_ap_req + 8u);
++	channel = sy_ap_u32(sy_ap_req + 0x10u);
++	ssid_len = sy_ap_u32(sy_ap_req + 0x18u);
++	key_len = sy_ap_u32(sy_ap_req + 0x40u);
++	cipher = sy_ap_u32(sy_ap_req + 0x44u);
++	if (sy_pe_n < 4u) {
++		sy_pe_n++;
++		printf("PANDORA WLAN: PROBE_HOSTAP: hostap mode %u auth %u ch %u ssid_len %u key_len %u cipher %u\n",
++		    mode, auth_upper, channel, ssid_len, key_len, cipher);
++		sy_log_sync();
++	}
++	if ((mode & 0xffu) != 2u || ssid_len == 0u || ssid_len > 32u) {
++		memset(sy_ap_req, 0, sizeof(sy_ap_req));
++		return EINVAL;
++	}
++	if ((auth_upper & 0x1000u) && !(auth_upper & 0x8u)) {
++		memset(sy_ap_req, 0, sizeof(sy_ap_req));
++		return EOPNOTSUPP;
++	}
++	if (auth_upper && key_len == 0u) {
++		memset(sy_ap_req, 0, sizeof(sy_ap_req));
++		return EINVAL;
++	}
++	memset(sy_ap_ssid, 0, sizeof(sy_ap_ssid));
++	memcpy(sy_ap_ssid, sy_ap_req + 0x1cu, ssid_len);
++	sy_ap_ssid_len = ssid_len;
++	sy_ap_hidden = (mode & 0x200u) ? 1u : 0u;
++	sy_ap_p2p = (ssid_len >= 7u && !memcmp(sy_ap_ssid, "DIRECT-", 7)) ? 1u : 0u;
++	sy_ap_freq = sy_ap_chan_mhz(channel);
++	sy_ap_secured = key_len != 0u;
++	memset(sy_ap_pmk, 0, sizeof(sy_ap_pmk));
++	if (sy_ap_secured) {
++		if (cipher == 6u && key_len == 32u) {
++			memcpy(sy_ap_pmk, sy_ap_req + 0x4cu, 32u);
++		} else if (cipher == 10u && key_len >= 8u && key_len < 64u) {
++			memset(pass, 0, sizeof(pass));
++			memcpy(pass, sy_ap_req + 0x4cu, key_len);
++			sy_g_pbkdf2(pass, sy_ap_ssid, sy_ap_ssid_len, sy_ap_pmk);
++			memset(pass, 0, sizeof(pass));
++		} else {
++			memset(sy_ap_req, 0, sizeof(sy_ap_req));
++			return EINVAL;
++		}
++	}
++	memset(sy_ap_req, 0, sizeof(sy_ap_req));
++	sy_ap_start_req = 1;
++	printf("PANDORA WLAN: AP: start requested ssid_len %u sec %u p2p %u\n",
++	    sy_ap_ssid_len, sy_ap_secured, sy_ap_p2p);
++	sy_log_sync();
++	return 0;
++}
++
++static int
++sy_ap_if_attach(void)
++{
++	uint8_t mac[6] = { 0x02, 0x00, 0x00, 0x00, 0x01, 0x01 };
++	static const uint8_t bcast[6] = { 0xff, 0xff, 0xff, 0xff, 0xff, 0xff };
++	struct ifnet_init_eparams p;
++	errno_t e;
++
++	if (sy_ap_ifp)
++		return 0;
++	memset(&p, 0, sizeof(p));
++	p.ver = IFNET_INIT_CURRENT_VERSION;
++	p.len = sizeof(p);
++	p.flags = IFNET_INIT_LEGACY | IFNET_INIT_NX_NOAUTO;
++	p.name = "ap";
++	p.unit = 1;
++	p.family = IFNET_FAMILY_ETHERNET;
++	p.subfamily = IFNET_SUBFAMILY_WIFI;
++	p.type = IFT_ETHER;
++	p.output = sy_net_output;
++	p.demux = ether_demux;
++	p.add_proto = ether_add_proto;
++	p.del_proto = ether_del_proto;
++	p.check_multi = ether_check_multi;
++	p.framer = ether_frameout;
++	p.ioctl = sy_net_ioctl;
++	p.event = sy_net_event;
++	p.broadcast_addr = bcast;
++	p.broadcast_len = 6;
++	e = ifnet_allocate_extended(&p, &sy_ap_ifp);
++	if (e || !sy_ap_ifp) {
++		printf("PANDORA WLAN: net: ap1 allocate %d\n", e);
++		return -1;
++	}
++	ifnet_set_mtu(sy_ap_ifp, 1500);
++	ifnet_set_flags(sy_ap_ifp, IFF_BROADCAST | IFF_SIMPLEX | IFF_MULTICAST, 0xffff);
++	ifnet_set_baudrate(sy_ap_ifp, 54000000ULL);
++	ifnet_set_hdrlen(sy_ap_ifp, 14);
++	ifnet_set_addrlen(sy_ap_ifp, 6);
++	ifnet_set_eflags(sy_ap_ifp, IFEF_ENQUEUE_MULTI, IFEF_ENQUEUE_MULTI);
++	e = ifnet_attach(sy_ap_ifp, NULL);
++	if (e) {
++		printf("PANDORA WLAN: net: ap1 attach %d\n", e);
++		ifnet_release(sy_ap_ifp);
++		sy_ap_ifp = NULL;
++		return -1;
++	}
++	ifnet_set_lladdr(sy_ap_ifp, mac, 6);
++	(void)bpf_attach(sy_ap_ifp, DLT_EN10MB, 14, NULL, NULL);
++	ifnet_set_flags(sy_ap_ifp, IFF_UP, IFF_UP);
++	printf("PANDORA WLAN: net: ap1 attached\n");
++	sy_log_sync();
++	return 0;
++}
 +static int
 +sy_f_get(struct sy_apple80211req *rq)
 +{
@@ -47549,7 +48813,10 @@
 +		rq->val = sy_f_phase();
 +		return 0;
 +	case SY_F_OPMODE:
-+		rq->val = 1;
++		if (sy_f_ioctl_ifp && sy_f_ioctl_ifp == sy_ap_ifp)
++			rq->val = sy_ap_on ? 8 : 0;
++		else
++			rq->val = 1;
 +		return 0;
 +	case SY_F_AUTH: {
 +		uint32_t w[4];
@@ -47566,7 +48833,7 @@
 +		/* redwood_apple80211.c:301-314.  wifid will not build a WPA2
 +		 * join unless these bits are set.  The key record is pmk_len 32. */
 +		uint8_t bits[13];
-+		static const uint8_t has[] = { 2, 3, 6, 9, 10, 14, 17, 19 };
++		static const uint8_t has[] = { 2, 3, 6, 9, 10, 14, 17, 19, 39, 61 };
 +		unsigned i;
 +
 +		memset(bits, 0, sizeof(bits));
@@ -47578,16 +48845,24 @@
 +		uint32_t w[3];
 +
 +		w[0] = 1;
-+		w[1] = 0x2u | 0x4u | 0x8u;	/* 11a, 11b, 11g.  D3 left HT/VHT/HE at 0 */
++		w[1] = 0x2u | 0x4u | 0x8u | 0x10u | 0x80u | 0x100u;	/* a/b/g/n/ac/ax */
 +		w[2] = 0;
 +		if (j >= 0)
-+			w[2] = sy_d2_freq[j] < 2500u ? 0x8u : 0x2u;
++			w[2] = 0x100u;
 +		return sy_f_out(rq, w, sizeof(w));
 +	}
 +	case SY_F_SSID: {
 +		unsigned sl;
 +		int e;
 +
++		if (sy_f_ioctl_ifp && sy_f_ioctl_ifp == sy_ap_ifp) {
++			if (!sy_ap_on)
++				return ENXIO;
++			e = sy_f_out(rq, sy_ap_ssid, sy_ap_ssid_len);
++			if (!e)
++				rq->len = sy_ap_ssid_len;
++			return e;
++		}
 +		if (j < 0)
 +			return ENXIO;
 +		sl = sy_d2_ssid_len[j];
@@ -47599,6 +48874,11 @@
 +		return e;
 +	}
 +	case SY_F_BSSID:
++		if (sy_f_ioctl_ifp && sy_f_ioctl_ifp == sy_ap_ifp) {
++			if (!sy_ap_on)
++				return ENXIO;
++			return sy_f_out(rq, sy_ap_mac, 6);
++		}
 +		if (j < 0)
 +			return ENXIO;
 +		return sy_f_out(rq, sy_d2_bssid[j], 6);
@@ -47608,6 +48888,22 @@
 +			struct sy_f_channel channel;
 +		} a;
 +
++		if (sy_f_ioctl_ifp && sy_f_ioctl_ifp == sy_ap_ifp) {
++			if (!sy_ap_on)
++				return ENXIO;
++			memset(&a, 0, sizeof(a));
++			a.version = 1;
++			a.channel.version = 1;
++			if (sy_ap_freq == 2484u)
++				a.channel.channel = 14;
++			else if (sy_ap_freq < 4000u)
++				a.channel.channel = (sy_ap_freq - 2407u) / 5u;
++			else
++				a.channel.channel = (sy_ap_freq - 5000u) / 5u;
++			a.channel.flags = 0x2u | 0x80u |
++			    (sy_ap_freq < 4000u ? 0x8u : 0x10u);
++			return sy_f_out(rq, &a, sizeof(a));
++		}
 +		if (j < 0)
 +			return ENXIO;
 +		memset(&a, 0, sizeof(a));
@@ -47626,16 +48922,38 @@
 +		memset(w, 0, sizeof(w));
 +		w[0] = 1;
 +		w[1] = 1;
++		w[2] = (uint32_t)rssi;	/* 16.5 IO80211 0x1d30cc724 reads offset 8 */
 +		w[3] = (uint32_t)rssi;
-+		w[7] = (uint32_t)rssi;
-+		w[8] = (uint32_t)rssi;
-+		w[12] = (uint32_t)rssi;
 +		return sy_f_out(rq, w, sizeof(w));
 +	}
-+	case SY_F_NOISE:
-+	case SY_F_TXPOWER:
-+		/* No noise floor and no tx-power measurement on this phone. */
-+		return ENXIO;
++	case SY_F_NOISE: {
++		uint32_t w[13];
++
++		memset(w, 0, sizeof(w));
++		w[0] = 1;
++		w[1] = 1;
++		w[2] = (uint32_t)(int32_t)-95;
++		w[3] = (uint32_t)(int32_t)-95;
++		return sy_f_out(rq, w, sizeof(w));
++	}
++	case SY_F_TXPOWER: {
++		int32_t w[3];
++		int32_t dbm = (sy_f_ioctl_ifp && sy_f_ioctl_ifp == sy_ap_ifp) ? 26 : 23;
++
++		w[0] = 1;
++		w[1] = dbm;
++		w[2] = dbm;
++		return sy_f_out(rq, w, sizeof(w));
++	}
++	case SY_F_RSSI_BOUNDS: {
++		int32_t w[4];
++
++		w[0] = 1;
++		w[1] = -19;
++		w[2] = 65;
++		w[3] = -80;
++		return sy_f_out(rq, w, sizeof(w));
++	}
 +	case SY_F_RATE:
 +		if (j < 0)
 +			return ENXIO;
@@ -47709,6 +49027,13 @@
 +		if (j < 0)
 +			return ENXIO;
 +		sy_f_fill(&sy_f_one, (unsigned)j);
++		if (rq->data && rq->len >= 0x8cu) {
++			uint16_t room = 0;
++
++			if (!copyin((user_addr_t)rq->data + 0x8au, &room, 2) &&
++			    room < sy_f_one.elements_length)
++				sy_f_one.elements_length = room;
++		}
 +		return sy_f_out(rq, &sy_f_one, sizeof(sy_f_one));
 +	case SY_F_RESULT:
 +		if (sy_f_scan_at >= sy_d2_results) {
@@ -47716,6 +49041,13 @@
 +			return EIO;
 +		}
 +		sy_f_fill(&sy_f_one, sy_f_scan_at);
++		if (rq->data && rq->len >= 0x8cu) {
++			uint16_t room = 0;
++
++			if (!copyin((user_addr_t)rq->data + 0x8au, &room, 2) &&
++			    room < sy_f_one.elements_length)
++				sy_f_one.elements_length = room;
++		}
 +		if (sy_f_scan_said < 8u) {
 +			sy_f_scan_said++;
 +			printf("PANDORA WLAN: F: scan result %u freq %u rssi %d\n",
@@ -47728,6 +49060,14 @@
 +	case SY_F_ASSOC_RES:
 +		rq->val = (int32_t)sy_f_assoc_result;
 +		return 0;
++	case SY_F_COUNTRY: {
++		char cc[3];
++
++		cc[0] = 'C';
++		cc[1] = 'N';
++		cc[2] = 0;
++		return sy_f_out(rq, cc, sizeof(cc));
++	}
 +	default:
 +		return EOPNOTSUPP;
 +	}
@@ -47748,20 +49088,31 @@
 +		if (copyin((user_addr_t)rq->data, in, n))
 +			return EFAULT;
 +		sy_f_power = in[2] != 0;
++		if (!sy_f_power)
++			sy_f_leave_req = 1;
 +		sy_f_note();
 +		sy_f_event(SY_F_EV_POWER, NULL, 0);
 +		printf("PANDORA WLAN: F: power %u\n", sy_f_power);
 +		sy_log_sync();
 +		return 0;
 +	}
-+	case SY_F_SCAN:
++	case SY_F_SCAN: {
++		uint8_t req[64];
++		uint32_t n;
++
 +		if (rq->len < 20u)
 +			return EINVAL;
++		if (rq->data) {
++			n = rq->len < sizeof(req) ? rq->len : (uint32_t)sizeof(req);
++			if (copyin((user_addr_t)rq->data, req, n))
++				return EFAULT;
++		}
 +		if (!sy_e_ran)
 +			return EBUSY;
 +		sy_f_scan_req = 1;
 +		sy_f_scan_at = 0;
 +		return 0;
++	}
 +	case SY_F_ASSOC: {
 +		struct sy_f_assoc a;
 +		uint32_t klen, kcipher;
@@ -47772,6 +49123,13 @@
 +		memset(&a, 0, sizeof(a));
 +		if (copyin((user_addr_t)rq->data, &a, sizeof(a)))
 +			return EFAULT;
++		if (sy_pb_n < 4u) {
++			sy_pb_n++;
++			printf("PANDORA WLAN: PROBE_ASSOC: assoc mode %u lower %u upper %u ssid_len %u key_len %u cipher %u\n",
++			    a.mode, a.auth_lower, a.auth_upper, a.ssid_length,
++			    a.key_length, a.key_cipher);
++			sy_log_sync();
++		}
 +		klen = a.key_length;
 +		kcipher = a.key_cipher;
 +		if (a.ssid_length == 0 || a.ssid_length > 32u) {
@@ -47810,11 +49168,14 @@
 +		return 0;
 +	}
 +	case SY_F_DISASSOC:
++	case SY_F_DEAUTH:
 +		sy_f_leave_req = 1;
 +		sy_f_assoc_result = 0;
 +		printf("PANDORA WLAN: F: disassociate\n");
 +		sy_log_sync();
 +		return 0;
++	case SY_F_HOSTAP:
++		return sy_ap_set(rq);
 +	default:
 +		return EOPNOTSUPP;
 +	}
@@ -47838,12 +49199,21 @@
 +		if (mbuf_copydata(m, 0, len, dst) == 0) {
 +			etype = ((unsigned)((uint8_t *)dst)[12] << 8) |
 +			    ((uint8_t *)dst)[13];
-+			if (etype != 0x888eu && !sy_g_authorized && sy_d2_conn_valid) {
++			if (ifp && ifp == sy_ap_ifp) {
++				if (!sy_ap_on || (sy_ap_secured && sy_ap_hs_phase != 3u)) {
++					mbuf_freem(m);
++					return 0;
++				}
++				sy_tx_vdev = 2u;
++			} else if (etype != 0x888eu && !sy_g_authorized && sy_d2_conn_valid) {
 +				mbuf_freem(m);
 +				return 0;
 +			}
-+			if (sy_e_tx(dst, (uint32_t)len) == 0)
++			if (sy_e_tx(dst, (uint32_t)len) == 0) {
++				sy_tx_vdev = 0;
 +				(void)ifnet_stat_increment_out(ifp, 1, (uint32_t)len, 0);
++			} else
++				sy_tx_vdev = 0;
 +		}
 +	}
 +	mbuf_freem(m);
@@ -47856,7 +49226,7 @@
 +	struct sy_apple80211req *rq;
 +	int set, err;
 +
-+	(void)ifp;
++	sy_f_ioctl_ifp = ifp;
 +	sy_net_ioctls++;
 +	if (sy_f_ioctl_said < 16u || cmd == SY_SIOCGA80211 ||
 +	    cmd == SY_SIOCSA80211) {
@@ -47914,6 +49284,7 @@
 +		return EINVAL;
 +	set = cmd == SY_SIOCSA80211;
 +	err = set ? sy_f_set(rq) : sy_f_get(rq);
++	sy_probe_a(set, rq, err);
 +	return sy_f_log(set, rq->type, err, rq->val);
 +}
 +
@@ -48311,7 +49682,8 @@
 +							    len, decap, cookie, pad, etype);
 +							sy_log_sync();
 +						}
-+						if (!sy_g_on_eth(buf + off, len))
++						if (!sy_ap_input(buf + off, len) &&
++						    !sy_g_on_eth(buf + off, len))
 +							sy_f_input(buf + off, len);
 +					} else if (sy_f_rx_skip_said < 8u) {
 +						sy_f_rx_skip_said++;
@@ -48358,6 +49730,7 @@
 +			any = 1;
 +	if (any)
 +		(void)ifnet_set_lladdr(sy_ifp, sy_d2_our_mac, 6);
++	(void)sy_ap_if_attach();
 +	printf("PANDORA WLAN: F: service\n");
 +	sy_log_sync();
 +	for (;;) {
@@ -48390,8 +49763,20 @@
 +			sy_g_unbind();
 +			if (sy_d3_join(bi) == 0)
 +				sy_f_assoc_result = 0;
-+			else
++			else {
 +				sy_f_assoc_result = 2;
++				sy_f_event(SY_F_EV_ASSOC, NULL, 0);
++			}
++		}
++		if (sy_ap_stop_req) {
++			sy_ap_stop_req = 0;
++			sy_ap_radio_stop();
++		}
++		if (sy_ap_start_req) {
++			sy_ap_start_req = 0;
++			if (sy_ap_on)
++				sy_ap_radio_stop();
++			(void)sy_ap_radio_start();
 +		}
 +		if (sy_g_authorized && sy_d2_conn_valid)
 +			sy_f_assoc_result = 1;
