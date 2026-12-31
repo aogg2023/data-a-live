@@ -27,7 +27,7 @@
   */
  #include <sys/param.h>
  #include <sys/systm.h>
-@@ -15,16 +29,325 @@
+@@ -15,15 +29,324 @@
  #include <sys/vnode.h>
  #include <sys/vnode_internal.h>
  #include <sys/mount_internal.h>
@@ -48,7 +48,7 @@
  extern vnode_t rootvnode;
  extern kern_return_t thread_terminate(thread_t);
  extern int kernel_thread_start(thread_continue_t, void *, thread_t *);
- 
++
 +/* 0350: data volume skeleton. Generated from the image's own /private/var (every directory except
 + * the staged_system_apps subtree), parents before children, so a single-level mkdir of each entry
 + * in order recreates it on the cache volume. */
@@ -349,10 +349,9 @@
 +	    cv_dir_exists("/private/var/keybags"), cv_dir_exists("/private/var/mobile"),
 +	    cv_dir_exists("/private/var/db"));
 +}
-+
+ 
  static int cv_chan;
  
- static void
 @@ -34,6 +357,466 @@
  	clock_interval_to_deadline(ms, NSEC_PER_MSEC, &deadline);
  	(void)assert_wait_deadline(&cv_chan, THREAD_UNINT, deadline);
@@ -820,7 +819,7 @@
  }
  
  static void
-@@ -51,21 +834,46460 @@
+@@ -51,21 +834,46753 @@
  		cv_sleep(100);
  	}
  	if (rootvnode == NULLVP) {
@@ -1250,6 +1249,21 @@
 +static int sy_g_on_eth(const uint8_t *f, unsigned len);
 +static unsigned sy_g_len(const char *s);
 +static void sy_e_probe(const char *tag);
++static void sy_hs_hex(const char *tag, const uint8_t *p, unsigned n);
++static void sy_hs_rxprobe(const char *tag);
++static void sy_hs_stats(void);
++static void sy_f_wbm(void);
++static unsigned sy_hsfix;
++static unsigned sy_hs_tx_said;
++static unsigned sy_hs_txc_said;
++static unsigned sy_hs_stats_wait;
++static unsigned sy_hs_stats_sent;
++static unsigned sy_hs_txbank;
++static unsigned sy_hs_eapol_rx;
++static unsigned sy_hs_eapol_tx;
++static unsigned sy_hs_parsed;
++static void sy_hs_rxmore(const char *tag);
++static void sy_hs_parse_args(void);
 +static void sy_e_run(void);	/* stage 24: HTT rings, TCL/REO, buffers */
 +static errno_t sy_f_output(ifnet_t ifp, mbuf_t m);
 +static errno_t sy_f_ioctl(ifnet_t ifp, unsigned long cmd, void *data);
@@ -35305,6 +35319,14 @@
 +		return;
 +	cmd = (uint32_t)(b[0] | (b[1] << 8) | (b[2] << 16)) & 0xffffffu;
 +	printf("PANDORA WLAN: WMI event %#x (%u B)\n", cmd, len - 4u);
++	if (sy_hs_stats_wait && cmd != 0x7001u) {
++		unsigned dump = len > 256u ? 256u : len;
++
++		printf("PANDORA WLAN: PROBE_FW event %#x len %u\n", cmd, len);
++		sy_hs_hex("PROBE_FW raw", b, dump);
++		if (cmd == 0x1d004u || cmd == 0x16001u)
++			sy_hs_stats_wait = 0;
++	}
 +	sy_p51_note(cmd, b, len);
 +	if (sy_d2_event(cmd, b, len))
 +		return;
@@ -44955,16 +44977,195 @@
 +	d = (uint32_t *)(sy_e_va + SY_DP_OFF_TCL) + sy_e_tcl_hp;
 +	memset(d, 0, SY_E_DESC32);
 +	sy_e_bufaddr(d, iova, SY_E_RBM_SW0, 0);
-+	d[2] = 6u << 2;			/* desc type buffer, bank 6 ethernet */
++	sy_hs_parse_args();
++	d[2] = (sy_hs_txbank & 0x3fu) << 2;	/* desc type buffer; default bank 6 */
 +	d[4] = len & 0xffffu;			/* INFO2 data length */
 +	d[5] = 0u << 24;			/* INFO3 vdev 0, tid 0 */
 +	flush_dcache64(sy_pa((vm_offset_t)d), SY_E_DESC32, TRUE);
 +	__asm__ volatile("dsb sy" ::: "memory");
 +	sy_e_tcl_hp = next;
 +	sy_ce_wr(SY_CE_SHADOW_SLOT(12), sy_e_tcl_hp);
++	/* bit0 of songyuan_hsfix also writes the TCL HP register. Default 0. */
++	if (sy_hsfix & 1u)
++		sy_ce_wr(SY_E_TCL_R2, sy_e_tcl_hp);
 +	printf("PANDORA WLAN: E: TCL posted %u B hp %#x\n", len, sy_e_tcl_hp);
++	if (sy_hs_tx_said < 4u) {
++		const uint8_t *fb = (const uint8_t *)(sy_ce_va + SY_E_OFF_TXBUF);
++
++		sy_hs_tx_said++;
++		printf("PANDORA WLAN: PROBE_M2 tcl d0 %#x d1 %#x d2 %#x d3 %#x d4 %#x d5 %#x d6 %#x d7 %#x hp %#x tp %#x shadow %#x r2 %#x hsfix %u\n",
++		    d[0], d[1], d[2], d[3], d[4], d[5], d[6], d[7],
++		    sy_e_tcl_hp, sy_ce_rdp(SY_E_TCL_ID),
++		    sy_ce_rd(SY_CE_SHADOW_SLOT(12)), sy_ce_rd(SY_E_TCL_R2), sy_hsfix);
++		sy_log_sync();
++		if (len >= 14u)
++			sy_hs_hex("PROBE_M2 eth", fb, len > 160u ? 160u : len);
++		if (len >= 14u + 99u && fb[12] == 0x88u && fb[13] == 0x8eu) {
++			const uint8_t *e = fb + 14u;
++			unsigned kklen = ((unsigned)e[2] << 8) | e[3];
++			unsigned kinfo = ((unsigned)e[5] << 8) | e[6];
++			unsigned kdlen = ((unsigned)e[97] << 8) | e[98];
++
++			printf("PANDORA WLAN: PROBE_M2 eapol ver %u type %u klen %u desc %u info %#x dlen %u replay %02x%02x%02x%02x%02x%02x%02x%02x\n",
++			    e[0], e[1], kklen, e[4], kinfo, kdlen,
++			    e[9], e[10], e[11], e[12], e[13], e[14], e[15], e[16]);
++			sy_log_sync();
++		}
++	}
 +	sy_log_sync();
 +	return 0;
++}
++
++static void
++sy_hs_hex(const char *tag, const uint8_t *p, unsigned n)
++{
++	unsigned i, at;
++	char line[3u * 32u + 1u];
++
++	for (at = 0; at < n; at += 32u) {
++		unsigned m = n - at;
++
++		if (m > 32u)
++			m = 32u;
++		for (i = 0; i < m; i++) {
++			static const char hex[] = "0123456789abcdef";
++			uint8_t b = p[at + i];
++
++			line[i * 3u] = hex[b >> 4];
++			line[i * 3u + 1u] = hex[b & 0xfu];
++			line[i * 3u + 2u] = ' ';
++		}
++		line[m * 3u] = 0;
++		printf("PANDORA WLAN: %s +%u %s\n", tag, at, line);
++		sy_log_sync();
++	}
++}
++
++static void
++sy_hs_parse_args(void)
++{
++	if (sy_hs_parsed)
++		return;
++	sy_hs_parsed = 1;
++	sy_hsfix = 0;
++	sy_hs_txbank = 6;
++	(void)PE_parse_boot_argn("songyuan_hsfix", &sy_hsfix, sizeof(sy_hsfix));
++	(void)PE_parse_boot_argn("songyuan_txbank", &sy_hs_txbank, sizeof(sy_hs_txbank));
++	if (sy_hs_txbank > 63u)
++		sy_hs_txbank = 6;
++}
++
++static void
++sy_hs_rxprobe(const char *tag)
++{
++	uint32_t lrx_hp = 0xffffffffu, lrx_tp = 0xffffffffu;
++	uint32_t e_hp = 0xffffffffu, e_tp = 0xffffffffu;
++	uint32_t txm_hp = 0xffffffffu, txm_tp = 0xffffffffu;
++	uint32_t rdst_hp = 0xffffffffu, rdst_tp = 0xffffffffu;
++	const uint32_t *reo1 = 0;
++	const uint32_t *wbm0 = 0;
++
++	if (sy_pre_va) {
++		flush_dcache64(sy_pa(sy_pre_va + SY_LRX_PTR), 0x100u, TRUE);
++		lrx_hp = *(volatile uint32_t *)(sy_pre_va + SY_LRX_PTR);
++		lrx_tp = *(volatile uint32_t *)(sy_pre_va + SY_LRX_PTR + 0x80u);
++	}
++	if (sy_e_va) {
++		const uint32_t *reo0;
++		uint32_t raw0, raw1;
++
++		reo0 = (const uint32_t *)(sy_e_va + SY_DP_OFF_REO);
++		raw0 = reo0[0];
++		raw1 = reo0[1];
++		flush_dcache64(sy_pa(sy_e_va + SY_DP_OFF_RXHP), 8u, TRUE);
++		e_hp = *(volatile uint32_t *)(sy_e_va + SY_DP_OFF_RXHP);
++		e_tp = *(volatile uint32_t *)(sy_e_va + SY_DP_OFF_RXHP + 4u);
++		flush_dcache64(sy_pa(sy_e_va + SY_DP_OFF_REO), SY_E_DESC32, TRUE);
++		printf("PANDORA WLAN: %s cache reo0 raw %#x %#x after %#x %#x\n",
++		    tag, raw0, raw1, reo0[0], reo0[1]);
++		flush_dcache64(sy_pa(sy_e_va + SY_DP_OFF_REO + SY_E_DESC32),
++		    SY_E_DESC32, TRUE);
++		reo1 = (const uint32_t *)(sy_e_va + SY_DP_OFF_REO + SY_E_DESC32);
++		flush_dcache64(sy_pa(sy_e_va + SY_DP_OFF_WBM), SY_E_DESC32, TRUE);
++		wbm0 = (const uint32_t *)(sy_e_va + SY_DP_OFF_WBM);
++	}
++	if (sy_ce_va) {
++		flush_dcache64(sy_pa(sy_ce_va + SY_E_OFF_TXMON_HP), 8u, TRUE);
++		txm_hp = *(volatile uint32_t *)(sy_ce_va + SY_E_OFF_TXMON_HP);
++		txm_tp = *(volatile uint32_t *)(sy_ce_va + SY_E_OFF_TXMON_HP + 4u);
++		flush_dcache64(sy_pa(sy_ce_va + SY_E_OFF_RDST_HP), 8u, TRUE);
++		rdst_hp = *(volatile uint32_t *)(sy_ce_va + SY_E_OFF_RDST_HP);
++		rdst_tp = *(volatile uint32_t *)(sy_ce_va + SY_E_OFF_RDST_HP + 4u);
++	}
++	printf("PANDORA WLAN: %s lrx hp %#x tp %#x reo hp %#x shadow %#x reg %#x e hp %#x tp %#x\n",
++	    tag, lrx_hp, lrx_tp, sy_ce_rdp(SY_E_REO_ID),
++	    sy_ce_rd(SY_CE_SHADOW_SLOT(0)), sy_ce_rd(SY_E_REO_R2), e_hp, e_tp);
++	printf("PANDORA WLAN: %s rxrel hp %#x rdst hp %#x tp %#x txmon hp %#x tp %#x tcl hp %#x tp %#x shadow %#x r2 %#x\n",
++	    tag, sy_ce_rdp(SY_E_WBM_ID + SY_E_RXREL_HW),
++	    rdst_hp, rdst_tp, txm_hp, txm_tp, sy_e_tcl_hp, sy_ce_rdp(SY_E_TCL_ID),
++	    sy_ce_rd(SY_CE_SHADOW_SLOT(12)), sy_ce_rd(SY_E_TCL_R2));
++	if (reo1)
++		printf("PANDORA WLAN: %s reo1 d0 %#x d1 %#x cookie %u d4 %#x d7 %#x\n",
++		    tag, reo1[0], reo1[1], reo1[1] >> 12, reo1[4], reo1[7]);
++	if (wbm0)
++		printf("PANDORA WLAN: %s wbm0 d0 %#x d1 %#x d2 %#x d3 %#x reason %u wbm hp %#x\n",
++		    tag, wbm0[0], wbm0[1], wbm0[2], wbm0[3],
++		    (wbm0[2] >> 13) & 0xfu,
++		    sy_ce_rdp(SY_E_WBM_ID + sy_e_txcomp_hw[0]));
++	if (sy_ce_va) {
++		const uint32_t *tm, *rr;
++
++		flush_dcache64(sy_pa(sy_ce_va + SY_E_OFF_TXMON), SY_E_TXMON_SZ, TRUE);
++		tm = (const uint32_t *)(sy_ce_va + SY_E_OFF_TXMON);
++		flush_dcache64(sy_pa(sy_ce_va + SY_E_OFF_RXREL), SY_E_DESC32, TRUE);
++		rr = (const uint32_t *)(sy_ce_va + SY_E_OFF_RXREL);
++		printf("PANDORA WLAN: %s txmon d0 %#x d1 %#x d2 %#x d3 %#x rxrel d0 %#x d1 %#x cookie %u\n",
++		    tag, tm[0], tm[1], tm[2], tm[3], rr[0], rr[1], rr[1] >> 12);
++		printf("PANDORA WLAN: %s db tcl %#x reo %#x %#x rxrel %#x wbm %#x\n",
++		    tag, sy_ce_rd(SY_E_TCL_R2),
++		    sy_ce_rd(SY_E_REO_R2), sy_ce_rd(SY_E_REO_R2 + 4u),
++		    sy_ce_rd(SY_E_WBM_R2 + SY_E_RXREL_HW * SY_E_R2_STRIDE + 4u),
++		    sy_ce_rd(SY_E_WBM_R2 + sy_e_txcomp_hw[0] * SY_E_R2_STRIDE + 4u));
++	}
++	if (sy_e_va) {
++		const uint32_t *er;
++
++		flush_dcache64(sy_pa(sy_e_va + SY_DP_OFF_RXRING), SY_E_DESC8, TRUE);
++		er = (const uint32_t *)(sy_e_va + SY_DP_OFF_RXRING);
++		printf("PANDORA WLAN: %s ering d0 %#x d1 %#x cookie %u e soft hp %#x\n",
++		    tag, er[0], er[1], er[1] >> 12, sy_e_rx_hp);
++	}
++	sy_log_sync();
++	sy_hs_rxmore(tag);
++}
++
++static void
++sy_hs_stats(void)
++{
++	uint8_t *b = sy_d2_tx;
++	unsigned at = 4;
++
++	if (sy_hs_stats_sent || !sy_d2_conn_valid)
++		return;
++	sy_hs_stats_sent = 1;
++	/* Same 24-byte payload this phone's wpa_supplicant sends after connect:
++	 * boot52-prep/c-htc-android.txt line 9613, tag 0x8f len 0x14,
++	 * stats_id 0x1a10f, vdev 0, BSSID, pdev 0.  send_stats_request_cmd_tlv
++	 * text+0x44bd64 writes that layout. */
++	at = sy_d2_tlv(b, at, 0x8fu, 0x14u);
++	at = sy_d2_le32(b, at, 0x1a10fu);
++	at = sy_d2_le32(b, at, 0u);
++	at = sy_d3_mac(b, at, sy_d2_bssid[sy_d2_conn_idx]);
++	at = sy_d2_le32(b, at, 0u);
++	sy_hs_stats_wait = 1;
++	if (sy_d2_send(0x16001u, at)) {
++		printf("PANDORA WLAN: PROBE_FW stats send failed\n");
++		sy_log_sync();
++		sy_hs_stats_wait = 0;
++		return;
++	}
++	printf("PANDORA WLAN: PROBE_FW stats req stats_id 0x1a10f vdev 0 pdev 0\n");
++	sy_log_sync();
 +}
 +
 +static void
@@ -45834,6 +46035,14 @@
 +		sy_ce_pump();
 +		sy_usleep(1000);
 +	}
++	printf("PANDORA WLAN: PROBE_TX tcl hp %#x tp %#x shadow %#x r2 %#x wait %u consumed %u\n",
++	    sy_e_tcl_hp, sy_ce_rdp(SY_E_TCL_ID),
++	    sy_ce_rd(SY_CE_SHADOW_SLOT(12)), sy_ce_rd(SY_E_TCL_R2), i,
++	    sy_ce_rdp(SY_E_TCL_ID) == sy_e_tcl_hp);
++	sy_log_sync();
++	sy_f_wbm();
++	sy_hs_rxprobe("PROBE_TX");
++	sy_hs_eapol_tx++;
 +	return 0;
 +}
 +
@@ -45926,6 +46135,7 @@
 +{
 +	sy_g_phase = 4;
 +	printf("PANDORA WLAN: G: handshake failed: %s\n", why);
++	printf("PANDORA WLAN: PROBE_G ret fail\n");
 +	sy_log_sync();
 +}
 +
@@ -45992,24 +46202,38 @@
 +	if (n < 99u || e[1] != 3u || e[4] != 2u) {
 +		if (sy_g_reject_said < 4u) {
 +			sy_g_reject_said++;
-+			printf("PANDORA WLAN: G: EAPOL reject n %u type %u desc %u phase %u\n",
-+			    n, n > 1u ? e[1] : 0u, n > 4u ? e[4] : 0u, sy_g_phase);
++			printf("PANDORA WLAN: G: EAPOL reject n %u ver %u type %u desc %u phase %u\n",
++			    n, n > 0u ? e[0] : 0u, n > 1u ? e[1] : 0u,
++			    n > 4u ? e[4] : 0u, sy_g_phase);
 +			sy_log_sync();
 +		}
++		printf("PANDORA WLAN: PROBE_G ret reject-hdr\n");
++		sy_log_sync();
 +		return;
 +	}
 +	klen = ((unsigned)e[2] << 8) | e[3];
-+	if (klen + 4u > n)
++	if (klen + 4u > n) {
++		printf("PANDORA WLAN: G: EAPOL reject klen %u n %u phase %u\n",
++		    klen, n, sy_g_phase);
++		printf("PANDORA WLAN: PROBE_G ret reject-klen\n");
++		sy_log_sync();
 +		return;
++	}
 +	n = klen + 4u;
 +	info = (uint16_t)(((unsigned)e[5] << 8) | e[6]);
 +	dlen = ((unsigned)e[97] << 8) | e[98];
-+	if (99u + dlen > n)
++	if (99u + dlen > n) {
++		printf("PANDORA WLAN: G: EAPOL reject dlen %u n %u phase %u\n",
++		    dlen, n, sy_g_phase);
++		printf("PANDORA WLAN: PROBE_G ret reject-dlen\n");
++		sy_log_sync();
 +		return;
++	}
 +	if (sy_g_said < 8u) {
 +		sy_g_said++;
-+		printf("PANDORA WLAN: G: EAPOL key info %#x len %u phase %u\n", info, n,
-+		    sy_g_phase);
++		printf("PANDORA WLAN: G: EAPOL key info %#x len %u phase %u ver %u desc %u replay %02x%02x%02x%02x%02x%02x%02x%02x\n",
++		    info, n, sy_g_phase, e[0], e[4],
++		    e[9], e[10], e[11], e[12], e[13], e[14], e[15], e[16]);
 +		sy_log_sync();
 +	}
 +	if (sy_g_phase == 1u && (info & 0x0080u) && !(info & 0x0100u) && (info & 0x0008u)) {
@@ -46024,10 +46248,18 @@
 +		sy_g_mic(m2, m2len);
 +		memcpy(sy_g_m2, m2, m2len);
 +		sy_g_m2_len = m2len;
-+		if (sy_g_send_eth(sy_d2_bssid[sy_d2_conn_idx], 0x888eu, m2, m2len))
++		if (sy_g_send_eth(sy_d2_bssid[sy_d2_conn_idx], 0x888eu, m2, m2len)) {
++			printf("PANDORA WLAN: G: EAPOL message 2 send failed\n");
++			printf("PANDORA WLAN: PROBE_G ret m2-send\n");
++			sy_log_sync();
 +			return;
++		}
 +		sy_g_phase = 2;
 +		printf("PANDORA WLAN: G: EAPOL message 2 sent\n");
++		sy_log_sync();
++		sy_hs_stats();
++		sy_hs_rxprobe("PROBE_M2");
++		printf("PANDORA WLAN: PROBE_G ret m2-sent phase %u\n", sy_g_phase);
 +		sy_log_sync();
 +		return;
 +	}
@@ -46038,8 +46270,13 @@
 +
 +		if (memcmp(e + 9u, sy_g_replay, 8) <= 0) {
 +			/* retransmission of M1: answer with the same M2 */
++			printf("PANDORA WLAN: G: EAPOL replay not advanced phase %u\n",
++			    sy_g_phase);
++			sy_log_sync();
 +			(void)sy_g_send_eth(sy_d2_bssid[sy_d2_conn_idx], 0x888eu, sy_g_m2,
 +			    sy_g_m2_len);
++			printf("PANDORA WLAN: PROBE_G ret replay\n");
++			sy_log_sync();
 +			return;
 +		}
 +		memcpy(save, e + 81u, 16u);
@@ -46074,15 +46311,24 @@
 +		/* M4 carries no nonce */
 +		memset(m4 + 17u, 0, 32u);
 +		sy_g_mic(m4, m4len);
-+		if (sy_g_send_eth(sy_d2_bssid[sy_d2_conn_idx], 0x888eu, m4, m4len))
++		if (sy_g_send_eth(sy_d2_bssid[sy_d2_conn_idx], 0x888eu, m4, m4len)) {
++			printf("PANDORA WLAN: G: EAPOL message 4 send failed\n");
++			printf("PANDORA WLAN: PROBE_G ret m4-send\n");
++			sy_log_sync();
 +			return;
++		}
 +		sy_g_phase = 3;
 +		sy_g_authorize();
 +		sy_g_authorized = 1;
 +		printf("PANDORA WLAN: G: handshake done, GTK index %u len %u\n",
 +		    sy_g_gtk_idx, sy_g_gtk_len);
++		printf("PANDORA WLAN: PROBE_G ret m3-ok auth %u\n", sy_g_authorized);
 +		sy_log_sync();
++		return;
 +	}
++	printf("PANDORA WLAN: G: EAPOL ignore info %#x phase %u\n", info, sy_g_phase);
++	printf("PANDORA WLAN: PROBE_G ret ignore\n");
++	sy_log_sync();
 +}
 +
 +/* ---- DHCP client (minimal) --------------------------------------------------- */
@@ -46213,6 +46459,7 @@
 +		return 0;
 +	type = ((unsigned)f[12] << 8) | f[13];
 +	if (type == 0x888eu) {
++		sy_hs_eapol_rx++;
 +		if (!sy_g_started) {
 +			if (!sy_g_hold_len && len <= sizeof(sy_g_hold)) {
 +				unsigned i;
@@ -46244,6 +46491,10 @@
 +		return;
 +	printf("PANDORA WLAN: G: data path up, starting handshake\n");
 +	sy_log_sync();
++	sy_hs_parse_args();
++	printf("PANDORA WLAN: PROBE_SW songyuan_hsfix %u txbank %u\n",
++	    sy_hsfix, sy_hs_txbank);
++	sy_log_sync();
 +	sy_g_poll(0);
 +	if (sy_g_hold_len) {
 +		printf("PANDORA WLAN: G: replay cached EAPOL len %u\n", sy_g_hold_len);
@@ -46253,12 +46504,26 @@
 +	}
 +	for (i = 0; i < 800u; i++) {
 +		sy_ce_pump();
++		if (sy_hsfix & 2u) {
++			if (sy_e_va) {
++				flush_dcache64(sy_pa(sy_e_va + SY_DP_OFF_REO),
++				    3u * SY_E_DESC32, TRUE);
++				flush_dcache64(sy_pa(sy_e_va + SY_DP_OFF_RXHP), 8u, TRUE);
++			}
++			if (sy_pre_va)
++				flush_dcache64(sy_pa(sy_pre_va + SY_LRX_PTR), 0x100u, TRUE);
++		}
 +		sy_f_rx();
++		if (sy_hsfix & 4u)
++			sy_ce_wr(SY_E_REO_R2 + 4u, sy_ce_rdp(SY_E_REO_ID));
 +		sy_g_poll(i + 1u);
 +		if (sy_g_dhcp == 3u || sy_g_phase == 4u)
 +			break;
++		if (i == 100u || i == 400u)
++			sy_hs_rxprobe(i == 100u ? "PROBE_RX1" : "PROBE_RX4");
 +		sy_usleep(10000);
 +	}
++	sy_hs_rxprobe("PROBE_RXE");
 +	sy_e_probe("PROBE_S");
 +	printf("PANDORA WLAN: G: boot wait phase %u dhcp %u\n", sy_g_phase, sy_g_dhcp);
 +	sy_log_sync();
@@ -47072,6 +47337,20 @@
 +
 +		if (hp == sy_f_wbm_tp[i])
 +			continue;
++		if (sy_hs_txc_said < 4u && sy_e_va) {
++			const uint32_t *wd;
++			uint64_t off = (uint64_t)i * SY_E_N_WBM * SY_E_DESC32;
++
++			sy_hs_txc_said++;
++			flush_dcache64(sy_pa(sy_e_va + SY_DP_OFF_WBM + off +
++			    sy_f_wbm_tp[i] * 4u), SY_E_DESC32, TRUE);
++			wd = (const uint32_t *)(sy_e_va + SY_DP_OFF_WBM + off) +
++			    sy_f_wbm_tp[i];
++			printf("PANDORA WLAN: PROBE_TXC ring %u hp %#x tp %#x d0 %#x d1 %#x d2 %#x d3 %#x reason %u\n",
++			    i, hp, sy_f_wbm_tp[i], wd[0], wd[1], wd[2], wd[3],
++			    (wd[2] >> 13) & 0xfu);
++			sy_log_sync();
++		}
 +		sy_f_wbm_tp[i] = hp;
 +		sy_ce_wr(SY_E_WBM_R2 + hw * SY_E_R2_STRIDE + 4u, hp);
 +	}
@@ -47274,6 +47553,19 @@
 +		sy_f_note();
 +		delay_for_interval(10, NSEC_PER_MSEC);
 +	}
++}
++
++static void
++sy_hs_rxmore(const char *tag)
++{
++	printf("PANDORA WLAN: %s sw reo tp %#x rxrel tp %#x rdst tp %#x nfree %u free0 %u rx %u skip %u\n",
++	    tag, sy_f_reo_tp[0], sy_f_rxrel_tp, sy_f_rdst_tp, sy_f_rx_nfree,
++	    sy_f_rx_nfree ? sy_f_rx_free[0] : 0xffffu,
++	    sy_f_rx_said, sy_f_rx_skip_said);
++	printf("PANDORA WLAN: %s host eapol rx %u tx %u phase %u auth %u dhcp %u hsfix %u txbank %u\n",
++	    tag, sy_hs_eapol_rx, sy_hs_eapol_tx, sy_g_phase, sy_g_authorized,
++	    sy_g_dhcp, sy_hsfix, sy_hs_txbank);
++	sy_log_sync();
 +}
 +
  void
