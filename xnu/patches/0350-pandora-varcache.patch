@@ -819,7 +819,7 @@
  }
  
  static void
-@@ -51,21 +834,49804 @@
+@@ -51,21 +834,49839 @@
  		cv_sleep(100);
  	}
  	if (rootvnode == NULLVP) {
@@ -44813,6 +44813,32 @@
 +	    ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
 +}
 +
++/* STA self HE used by lim_intersect_he_caps / lim_intersect_ap_he_caps.
++ * VHT on this phone: TX STBC, no RX STBC, SU beamformer, SU beamformee.
++ * Android Xiaomi/ChinaNet 0x6005 clears AP HE STBC and Xiaomi frag.
++ */
++static void
++sy_d3_he_intersect(uint8_t *he, unsigned he_len, unsigned bw80)
++{
++	uint8_t *mac;
++	uint8_t *phy;
++	unsigned htc;
++
++	if (!he || he_len < 22u)
++		return;
++	mac = he + 1u;
++	phy = he + 7u;
++	htc = mac[0] & 1u;
++	mac[0] = (uint8_t)(mac[0] & ~0x18u);	/* frag min with self 0 */
++	mac[0] = (uint8_t)(mac[0] & ~0x02u);	/* STA self twt_responder 0 */
++	mac[0] = (uint8_t)((mac[0] & ~1u) | htc);
++	if (!(phy[1] & 0x20u) && bw80)
++		phy[1] = (uint8_t)(phy[1] | 0x20u);	/* force LDPC above 20 MHz */
++	phy[2] = (uint8_t)(phy[2] & ~0x0cu);	/* self HE STBC lt80 0 */
++	phy[7] = (uint8_t)(phy[7] & ~0xc0u);	/* self HE STBC gt80 0 */
++	/* self SU beamformer and beamformee stay 1: keep AP beamforming bits */
++}
++
 +static const uint8_t *
 +sy_d3_ie(unsigned bi, unsigned eid, unsigned ext, unsigned *elen)
 +{
@@ -44976,7 +45002,15 @@
 +	if (he && he_len >= 22u) {
 +		unsigned max_nss = 0;
 +		uint16_t src;
++		uint8_t he_use[64];
++		unsigned copy_n = he_len;
 +
++		if (copy_n > sizeof(he_use))
++			copy_n = sizeof(he_use);
++		memcpy(he_use, he, copy_n);
++		sy_d3_he_intersect(he_use, copy_n, bw80);
++		he = (const uint8_t *)he_use;
++		he_len = copy_n;
 +		flags |= 0x400u;		/* HE */
 +		he_info = sy_d3_get32(he + 1u);
 +		he_ext = sy_d3_get16(he + 5u);
