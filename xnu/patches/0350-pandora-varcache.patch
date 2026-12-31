@@ -819,7 +819,7 @@
  }
  
  static void
-@@ -51,21 +834,47001 @@
+@@ -51,21 +834,47097 @@
  		cv_sleep(100);
  	}
  	if (rootvnode == NULLVP) {
@@ -874,6 +874,10 @@
 +#include <sys/mbuf.h>
 +#include <sys/sockio.h>
 +#include <sys/socket.h>
++#include <net/if_private.h>
++#include <net/route.h>
++#include <net/route_private.h>
++#include <net/kpi_protocol.h>
 +#include <sys/kern_event.h>
 +
 +static const uint16_t sy_phy_seq[][2] = {
@@ -1250,6 +1254,7 @@
 +static int sy_g_on_eth(const uint8_t *f, unsigned len);
 +static void sy_g_on_deauth(void);
 +static void sy_g_bind(void);
++static void sy_g_unbind(void);
 +static void sy_d3_rejoin(void);
 +static unsigned sy_g_len(const char *s);
 +static void sy_e_probe(const char *tag);
@@ -1269,6 +1274,7 @@
 +static void sy_hs_rxmore(const char *tag);
 +static void sy_hs_parse_args(void);
 +static void sy_e_run(void);	/* stage 24: HTT rings, TCL/REO, buffers */
++static unsigned sy_e_ran;
 +static errno_t sy_f_output(ifnet_t ifp, mbuf_t m);
 +static errno_t sy_f_ioctl(ifnet_t ifp, unsigned long cmd, void *data);
 +static void sy_f_service(void);	/* stage 25: Apple80211 replies, HTT rx/tx */
@@ -44230,8 +44236,13 @@
 +	if (typ == SY_D3_PEER_MAP || typ == SY_D3_PEER_MAP2 || typ == SY_D3_PEER_MAP3)
 +		sy_d3_note_peer(w0, w1, w2, typ == SY_D3_PEER_MAP ? "map" :
 +		    (typ == SY_D3_PEER_MAP2 ? "map2" : "map3"));
-+	else if (typ == SY_D3_PEER_UNMAP || typ == SY_D3_PEER_UNMAP2)
-+		printf("PANDORA WLAN: D3: HTT unmap peer %u\n", (w0 >> 16) & 0xffffu);
++	else if (typ == SY_D3_PEER_UNMAP || typ == SY_D3_PEER_UNMAP2) {
++		unsigned pid = (w0 >> 16) & 0xffffu;
++
++		printf("PANDORA WLAN: D3: HTT unmap peer %u\n", pid);
++		if (pid == sy_d3_peer_id)
++			sy_d3_peer_mapped = 0;
++	}
 +	else
 +		printf("PANDORA WLAN: D3: HTT msg %#x (%u B)\n", typ, len);
 +}
@@ -44686,6 +44697,13 @@
 +		sy_log_sync();
 +		return;
 +	}
++	if (!sy_d3_peer_mapped && sy_d3_wait(&sy_d3_peer_mapped, 3000u)) {
++		printf("PANDORA WLAN: D3: rejoin no peer-map\n");
++		sy_log_sync();
++		return;
++	}
++	if (sy_d3_reo(bi, 16u, 1u) || sy_d3_reo(bi, 0u, 1u))
++		return;
 +	flen = sy_d3_build_assoc(sy_d2_frame, bi);
 +	memcpy((void *)(sy_ce_va + SY_D2_OFF_FRAME), sy_d2_frame, flen);
 +	flush_dcache64(sy_pa(sy_ce_va + SY_D2_OFF_FRAME), SY_D2_FRAME_MAX, TRUE);
@@ -44706,6 +44724,8 @@
 +		return;
 +	}
 +	wmm = sy_d2_wmm[bi] ? sy_d3_rsp_wmm() : 0;
++	if (wmm && sy_d3_reo(bi, 1u, 7u))
++		return;
 +	at = sy_d3_build_peer_assoc(sy_d2_tx, bi, sy_d3_assoc_aid, wmm ? 1u : 0u);
 +	if (sy_d2_send(SY_D3_PEER_ASSOC_CMD, at))
 +		return;
@@ -44946,7 +44966,6 @@
 +#define SY_E_RBM_IDLE_DESC	1u	/* hal.c ath12k_hal_set_link_desc_addr */
 +#define SY_E_RBM_SW0		5u	/* hal.h:789-795, SW0 is value 5 */
 +
-+static unsigned sy_e_ran;
 +static uint32_t sy_e_rx_swdesc[SY_E_N_SWDESC];
 +static uint32_t sy_e_rx_mode = SY_E_RX_MODE;
 +static uint32_t sy_e_fisa = SY_E_FISA;
@@ -45793,6 +45812,8 @@
 +static uint8_t sy_g_dns[4];
 +static unsigned sy_g_rejoin;
 +static unsigned sy_g_rejoin_at;
++static unsigned sy_g_bound;
++static unsigned sy_g_routed;
 +
 +static uint32_t
 +sy_g_rol(uint32_t v, unsigned n)
@@ -46206,7 +46227,7 @@
 +}
 +/* Android after key install: WMI 0x6004 tag 100, param 3 value 1.
 + * wmi.h WMI_PEER_SET_PARAM_CMDID, WMI_PEER_AUTHORIZE. */
-+static void
++static int
 +sy_g_authorize(void)
 +{
 +	uint8_t *b = sy_d2_tx;
@@ -46220,11 +46241,12 @@
 +	if (sy_d2_send(0x006004u, at)) {
 +		printf("PANDORA WLAN: G: peer authorize send failed\n");
 +		sy_log_sync();
-+		return;
++		return -1;
 +	}
 +	sy_d2_settle(20u);
 +	printf("PANDORA WLAN: G: peer authorized\n");
 +	sy_log_sync();
++	return 0;
 +}
 +
 +static void
@@ -46352,7 +46374,7 @@
 +		memcpy(sy_g_anonce, e + 17u, 32u);
 +		memcpy(sy_g_replay, e + 9u, 8u);
 +		sy_g_keyver = (uint16_t)(info & 7u);
-+		if (sy_g_keyver != 1u && sy_g_keyver != 2u) {
++		if (sy_g_keyver != 2u) {
 +			sy_g_fail("message 1 key descriptor version");
 +			return;
 +		}
@@ -46437,8 +46459,11 @@
 +			sy_log_sync();
 +			return;
 +		}
++		if (sy_g_authorize()) {
++			sy_g_fail("peer authorize");
++			return;
++		}
 +		sy_g_phase = 3;
-+		sy_g_authorize();
 +		sy_g_authorized = 1;
 +		printf("PANDORA WLAN: G: handshake done, GTK index %u len %u\n",
 +		    sy_g_gtk_idx, sy_g_gtk_len);
@@ -46632,8 +46657,9 @@
 +	errno_t e;
 +	unsigned i;
 +
-+	if (!sy_ifp)
++	if (!sy_ifp || sy_g_bound)
 +		return;
++	(void)proto_plumb(PF_INET, sy_ifp);
 +	memset(&ifra, 0, sizeof(ifra));
 +	memcpy(ifra.ifra_name, "en0", 3);
 +	sin = (struct sockaddr_in *)&ifra.ifra_addr;
@@ -46658,6 +46684,74 @@
 +	printf("PANDORA WLAN: G: bind en0 %u.%u.%u.%u ioctl %d\n",
 +	    sy_g_ip[0], sy_g_ip[1], sy_g_ip[2], sy_g_ip[3], (int)e);
 +	sy_log_sync();
++	if (e)
++		return;
++	sy_g_bound = 1;
++	if ((sy_g_router[0] | sy_g_router[1] | sy_g_router[2] | sy_g_router[3]) &&
++	    !sy_g_routed) {
++		struct sockaddr_in dst, gw, mask;
++		int rerr;
++
++		memset(&dst, 0, sizeof(dst));
++		memset(&gw, 0, sizeof(gw));
++		memset(&mask, 0, sizeof(mask));
++		dst.sin_len = sizeof(dst);
++		dst.sin_family = AF_INET;
++		gw.sin_len = sizeof(gw);
++		gw.sin_family = AF_INET;
++		memcpy(&gw.sin_addr, sy_g_router, 4u);
++		mask.sin_len = sizeof(mask);
++		mask.sin_family = AF_INET;
++		rerr = rtrequest_scoped(RTM_ADD, (struct sockaddr *)&dst,
++		    (struct sockaddr *)&gw, (struct sockaddr *)&mask,
++		    RTF_UP | RTF_GATEWAY | RTF_STATIC, 0, ifnet_index(sy_ifp));
++		printf("PANDORA WLAN: G: default route %u.%u.%u.%u rtrequest %d\n",
++		    sy_g_router[0], sy_g_router[1], sy_g_router[2], sy_g_router[3], rerr);
++		sy_log_sync();
++		if (!rerr)
++			sy_g_routed = 1;
++	}
++	printf("PANDORA WLAN: G: DNS %u.%u.%u.%u left to configd DHCP\n",
++	    sy_g_dns[0], sy_g_dns[1], sy_g_dns[2], sy_g_dns[3]);
++	sy_log_sync();
++}
++
++static void
++sy_g_unbind(void)
++{
++	struct ifreq ifr;
++	struct sockaddr_in * sin;
++
++	if (sy_g_routed) {
++		struct sockaddr_in dst, gw, mask;
++
++		memset(&dst, 0, sizeof(dst));
++		memset(&gw, 0, sizeof(gw));
++		memset(&mask, 0, sizeof(mask));
++		dst.sin_len = sizeof(dst);
++		dst.sin_family = AF_INET;
++		gw.sin_len = sizeof(gw);
++		gw.sin_family = AF_INET;
++		memcpy(&gw.sin_addr, sy_g_router, 4u);
++		mask.sin_len = sizeof(mask);
++		mask.sin_family = AF_INET;
++		(void)rtrequest_scoped(RTM_DELETE, (struct sockaddr *)&dst,
++		    (struct sockaddr *)&gw, (struct sockaddr *)&mask, 0, 0,
++		    sy_ifp ? ifnet_index(sy_ifp) : 0u);
++		sy_g_routed = 0;
++	}
++	if (!sy_ifp || !sy_g_bound)
++		return;
++	memset(&ifr, 0, sizeof(ifr));
++	memcpy(ifr.ifr_name, "en0", 3);
++	sin = (struct sockaddr_in *)&ifr.ifr_addr;
++	sin->sin_len = sizeof(*sin);
++	sin->sin_family = AF_INET;
++	memcpy(&sin->sin_addr, sy_g_ip, 4u);
++	(void)ifnet_ioctl(sy_ifp, AF_INET, SIOCDIFADDR, &ifr);
++	sy_g_bound = 0;
++	printf("PANDORA WLAN: G: unbind en0\n");
++	sy_log_sync();
 +}
 +
 +static void
@@ -46670,6 +46764,7 @@
 +	sy_g_authorized = 0;
 +	sy_g_dhcp = 0;
 +	sy_g_hold_len = 0;
++	sy_g_unbind();
 +	sy_g_rejoin = 1;
 +	sy_g_rejoin_at = 0;
 +	printf("PANDORA WLAN: G: deauth reset, rejoin scheduled\n");
@@ -46774,7 +46869,9 @@
 +	if (!sy_g_started && sy_d3_assoc_done && sy_d3_assoc_status == 0u &&
 +	    sy_d2_conn_valid)
 +		sy_g_start();
-+	if (sy_g_authorized && sy_g_dhcp == 0u && (ticks % 300u) == 1u) {
++	if (sy_g_dhcp == 3u && sy_ifp && !sy_g_bound)
++		sy_g_bind();
++	if (sy_g_authorized && sy_ifp && sy_g_dhcp == 0u && (ticks % 300u) == 1u) {
 +		sy_g_xid = 0x53470000u ^ (uint32_t)ticks ^ (uint32_t)mach_absolute_time();
 +		sy_g_dhcp = 1;
 +		sy_g_dhcp_send(1u);
@@ -47255,10 +47352,10 @@
 +		idx = sy_f_match(a.ssid, a.ssid_length, a.bssid);
 +		memset(&a, 0, sizeof(a));
 +		if (klen != 0) {
-+			sy_f_assoc_result = 2;
-+			printf("PANDORA WLAN: F: associate key %u bytes cipher %u not installed\n",
++			printf("PANDORA WLAN: F: associate key %u bytes cipher %u, handshake stays in kernel\n",
 +			    klen, kcipher);
-+		} else if (idx >= 0 && (unsigned)idx == sy_d2_conn_idx &&
++		}
++		if (idx >= 0 && (unsigned)idx == sy_d2_conn_idx &&
 +		    sy_d2_conn_valid && sy_d3_assoc_done &&
 +		    sy_d3_assoc_status == 0u) {
 +			sy_f_assoc_result = 1;
@@ -47303,8 +47400,7 @@
 +		if (mbuf_copydata(m, 0, len, dst) == 0) {
 +			etype = ((unsigned)((uint8_t *)dst)[12] << 8) |
 +			    ((uint8_t *)dst)[13];
-+			if (etype != 0x888eu && !sy_g_authorized &&
-+			    sy_d2_conn_valid && sy_d2_seclen[sy_d2_conn_idx]) {
++			if (etype != 0x888eu && !sy_g_authorized && sy_d2_conn_valid) {
 +				mbuf_freem(m);
 +				return 0;
 +			}
