@@ -819,7 +819,7 @@
  }
  
  static void
-@@ -51,21 +834,49891 @@
+@@ -51,21 +834,49908 @@
  		cv_sleep(100);
  	}
  	if (rootvnode == NULLVP) {
@@ -37909,6 +37909,10 @@
 +#define SY_D2_MODE_11AX_HE20	16u	/* wmi.h:2828 */
 +#define SY_D2_MODE_11AX_HE80	18u	/* Android 5805 vdev start, boot72-prep/c-5g-contract.txt */
 +#define SY_D2_MODE_11AX_HE160	20u	/* Android 5220 vdev start, wmi_txall.txt:551 */
++#define SY_D2_MODE_11NA_HT20	4u	/* wmi.h:2816 */
++#define SY_D2_MODE_11NG_HT20	5u	/* wmi.h:2817 */
++#define SY_D2_MODE_11AC_VHT80	10u	/* wmi.h:2822 */
++#define SY_D2_MODE_11AC_VHT160	15u	/* wmi.h:2827 */
 +#define SY_D2_CHAN_FLAG_ALLOW_HE 0x00020000u	/* WMI_CHAN_INFO_ALLOW_HE BIT(17) */
 +#define SY_D2_CHAN_MODE_11G	1u	/* MODE_11G */
 +#define SY_D2_SCAN_ID		0xA000u	/* ATH12K_SCAN_ID */
@@ -44990,6 +44994,19 @@
 +	vht = sy_d3_ie(bi, 191u, 0, &vht_len);
 +	he = sy_d3_ie(bi, 255u, 35u, &he_len);
 +	heop = sy_d3_ie(bi, 255u, 36u, &heop_len);
++	if (!(he && he_len >= 22u) && phy >= SY_D2_MODE_11AX_HE20) {
++		/* boot88 OpenWrt: phy 0x14 with he_info 0, ExIPC 181977c */
++		if (sy_d2_freq[bi] < 2500u)
++			phy = (ht && ht_len >= 26u) ? SY_D2_MODE_11NG_HT20 : SY_D2_CHAN_MODE_11G;
++		else if (vht && vht_len >= 12u)
++			phy = (sy_d2_vhtw[bi] == 2u) ? SY_D2_MODE_11AC_VHT160 : SY_D2_MODE_11AC_VHT80;
++		else if (ht && ht_len >= 26u)
++			phy = SY_D2_MODE_11NA_HT20;
++		else
++			phy = SY_D2_CHAN_MODE_11A;
++		bw160 = (phy == SY_D2_MODE_11AC_VHT160);
++		bw80 = (phy == SY_D2_MODE_11AC_VHT80 || bw160);
++	}
 +
 +	if (ht && ht_len >= 26u) {
 +		unsigned max_nss = 0;
