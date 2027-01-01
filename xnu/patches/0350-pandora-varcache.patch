@@ -819,7 +819,7 @@
  }
  
  static void
-@@ -51,21 +834,49908 @@
+@@ -51,21 +834,49836 @@
  		cv_sleep(100);
  	}
  	if (rootvnode == NULLVP) {
@@ -45706,95 +45706,23 @@
 +sy_d3_rejoin(void)
 +{
 +	unsigned bi;
-+	unsigned at;
-+	unsigned flen;
-+	unsigned tries;
-+	uint8_t * f = sy_d2_frame;
-+	const uint8_t * wmm;
 +
-+	if (!sy_htc_htt_ok || !sy_d2_conn_valid || !sy_d2_vdev_start_done ||
-+	    sy_d2_vdev_start_status != 0u || !sy_e_ran)
++	if (!sy_htc_htt_ok || !sy_d2_conn_valid || !sy_e_ran)
 +		return;
 +	bi = sy_d2_conn_idx;
-+	sy_d3_auth_ok = 0;
-+	sy_d3_assoc_done = 0;
-+	sy_d3_assoc_status = 0;
-+	sy_d3_assoc_aid = 0;
-+	sy_d2_peer_assoc_done = 0;
-+	sy_d3_left = 0;
++	if (bi >= sy_d2_results)
++		return;
 +	printf("PANDORA WLAN: D3: rejoin %u '%.*s'\n",
 +	    bi + 1u, (int)sy_d2_ssid_len[bi], (const char *)sy_d2_ssid[bi]);
 +	sy_log_sync();
-+	flen = 30u;
-+	memset(f, 0, 64u);
-+	f[0] = 0xb0u;
-+	f[1] = 0x00u;
-+	memcpy(f + 4u, sy_d2_bssid[bi], 6);
-+	memcpy(f + 10u, sy_d2_our_mac, 6);
-+	memcpy(f + 16u, sy_d2_bssid[bi], 6);
-+	f[24] = 0; f[25] = 0;
-+	f[26] = 1; f[27] = 0;
-+	f[28] = 0; f[29] = 0;
-+	memcpy((void *)(sy_ce_va + SY_D2_OFF_FRAME), f, flen);
-+	flush_dcache64(sy_pa(sy_ce_va + SY_D2_OFF_FRAME), (unsigned)SY_D2_FRAME_MAX,
-+	    TRUE);
-+	__asm__ volatile("dsb sy" ::: "memory");
-+	sy_d2_mgmt_tx_done = 0;
-+	sy_d2_desc_id++;
-+	at = sy_d2_build_mgmt_tx(sy_d2_tx, flen, flen);
-+	if (sy_d2_send(SY_D2_MGMT_TX_SEND_CMD, at))
-+		return;
-+	(void)sy_d3_wait(&sy_d2_mgmt_tx_done, 1000u);
-+	if (sy_d3_wait(&sy_d3_auth_ok, 2000u)) {
-+		printf("PANDORA WLAN: D3: rejoin no open auth response\n");
++	sy_d3_leave();
++	if (sy_d3_join(bi) != 0) {
++		sy_d2_conn_idx = bi;
++		sy_d2_conn_valid = 1;
++		printf("PANDORA WLAN: D3: rejoin failed\n");
 +		sy_log_sync();
 +		return;
 +	}
-+	if (!sy_d3_peer_mapped && sy_d3_wait(&sy_d3_peer_mapped, 3000u)) {
-+		printf("PANDORA WLAN: D3: rejoin no peer-map\n");
-+		sy_log_sync();
-+		return;
-+	}
-+	if (sy_d3_reo(bi, 16u, 1u) || sy_d3_reo(bi, 0u, 1u))
-+		return;
-+	flen = sy_d3_build_assoc(sy_d2_frame, bi);
-+	memcpy((void *)(sy_ce_va + SY_D2_OFF_FRAME), sy_d2_frame, flen);
-+	flush_dcache64(sy_pa(sy_ce_va + SY_D2_OFF_FRAME), SY_D2_FRAME_MAX, TRUE);
-+	__asm__ volatile("dsb sy" ::: "memory");
-+	for (tries = 0; tries < 2u && !sy_d3_assoc_done && !sy_d3_left; tries++) {
-+		sy_d2_mgmt_tx_done = 0;
-+		sy_d2_desc_id++;
-+		at = sy_d2_build_mgmt_tx(sy_d2_tx, flen, flen);
-+		if (sy_d2_send(SY_D2_MGMT_TX_SEND_CMD, at))
-+			return;
-+		(void)sy_d3_wait(&sy_d2_mgmt_tx_done, 1000u);
-+		(void)sy_d3_wait(&sy_d3_assoc_done, 1500u);
-+	}
-+	if (!sy_d3_assoc_done || sy_d3_assoc_status != 0u || !sy_d3_assoc_aid) {
-+		printf("PANDORA WLAN: D3: rejoin assoc not accepted (done %u status %u)\n",
-+		    sy_d3_assoc_done, sy_d3_assoc_status);
-+		sy_log_sync();
-+		return;
-+	}
-+	wmm = sy_d2_wmm[bi] ? sy_d3_rsp_wmm() : 0;
-+	if (wmm && sy_d3_reo(bi, 1u, 7u))
-+		return;
-+	at = sy_d3_build_peer_assoc(sy_d2_tx, bi, sy_d3_assoc_aid, wmm ? 1u : 0u);
-+	if (sy_d2_send(SY_D3_PEER_ASSOC_CMD, at))
-+		return;
-+	if (sy_d3_wait(&sy_d2_peer_assoc_done, 2000u)) {
-+		printf("PANDORA WLAN: D3: rejoin peer assoc no confirm\n");
-+		sy_log_sync();
-+		return;
-+	}
-+	at = sy_d3_build_wmm(sy_d2_tx, wmm);
-+	if (sy_d2_send(0x00500du, at))
-+		return;
-+	sy_d2_settle(20u);
-+	at = sy_d3_build_vdev_up(sy_d2_tx, bi, sy_d3_assoc_aid);
-+	if (sy_d2_send(SY_D3_VDEV_UP_CMD, at))
-+		return;
-+	sy_d3_up = 1;
 +	printf("PANDORA WLAN: D3: rejoin DONE peer %u aid %u\n",
 +	    sy_d3_peer_id, sy_d3_assoc_aid);
 +	sy_log_sync();
