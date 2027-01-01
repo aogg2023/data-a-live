@@ -50565,7 +50565,7 @@
 +			sy_g_unbind();
 +			sy_d3_leave();
 +		}
-+		if (sy_f_scan_req) {
++		if (sy_f_scan_req && sy_g_phase != 1u && sy_g_phase != 2u) {
 +			sy_f_scan_req = 0;
 +			(void)sy_d2_rescan();
 +			sy_f_scan_at = 0;
