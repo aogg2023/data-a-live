@@ -44838,7 +44838,7 @@
 +	uint32_t freq = sy_d2_freq[bi];
 +
 +	if (freq < 2500u)
-+		return SY_D2_CHAN_MODE_11G;	/* boot71 2.4 GHz DHCP path */
++		return SY_D2_MODE_11AX_HE20_2G;	/* Android Xiaomi 2412 peer phy 0x15 */
 +	if (freq == 5805u)
 +		return SY_D2_MODE_11AX_HE80;	/* Android Xiaomi_4E82_5G phy 0x12 */
 +	if (freq == 5220u)
