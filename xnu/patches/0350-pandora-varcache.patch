@@ -819,7 +819,7 @@
  }
  
  static void
-@@ -51,21 +834,49836 @@
+@@ -51,21 +834,49861 @@
  		cv_sleep(100);
  	}
  	if (rootvnode == NULLVP) {
@@ -45214,6 +45214,27 @@
 +}
 +
 +static int
++sy_d3_keepalive(void)
++{
++	unsigned at = 4;
++
++	memset(sy_d2_tx + 4u, 0, 40u);
++	at = sy_d2_tlv(sy_d2_tx, at, 0x7fu, 16);
++	at = sy_d2_le32(sy_d2_tx, at, SY_D2_VDEV_ID);
++	at = sy_d2_le32(sy_d2_tx, at, 1u);
++	at = sy_d2_le32(sy_d2_tx, at, 1u);
++	at = sy_d2_le32(sy_d2_tx, at, 30u);
++	at = sy_d2_tlv(sy_d2_tx, at, 0x80u, 16);
++	(void)at;
++	if (sy_d2_send(0x01c005u, 44u))
++		return -1;
++	sy_d2_settle(20u);
++	printf("PANDORA WLAN: D3: keepalive 30s null\n");
++	sy_log_sync();
++	return 0;
++}
++
++static int
 +sy_d3_wait(unsigned *flag, unsigned ms)
 +{
 +	unsigned spent;
@@ -45316,6 +45337,8 @@
 +	if (sy_d2_send(SY_D3_VDEV_UP_CMD, at))
 +		return;
 +	sy_d3_up = 1;
++	if (sy_d3_keepalive())
++		return;
 +	printf("PANDORA WLAN: D3 DONE peer %u aid %u\n",
 +	    sy_d3_peer_id, sy_d3_assoc_aid);
 +	sy_log_sync();
@@ -45697,6 +45720,8 @@
 +	if (sy_d2_send(SY_D3_VDEV_UP_CMD, at))
 +		return -1;
 +	sy_d3_up = 1;
++	if (sy_d3_keepalive())
++		return -1;
 +	printf("PANDORA WLAN: D3: join DONE aid %u\n", sy_d3_assoc_aid);
 +	sy_log_sync();
 +	return 0;
