@@ -819,7 +819,7 @@
  }
  
  static void
-@@ -51,21 +834,50119 @@
+@@ -51,21 +834,50163 @@
  		cv_sleep(100);
  	}
  	if (rootvnode == NULLVP) {
@@ -48226,6 +48226,9 @@
 +static unsigned sy_f_rx_nfree;
 +static unsigned sy_f_rx_said;
 +static unsigned sy_f_rx_skip_said;
++static unsigned sy_p_rx_said;
++static unsigned sy_p_skip_said;
++static unsigned sy_p_arp1_said;
 +static uint32_t sy_f_seen[8];
 +static struct sy_f_scan sy_f_one;
 +static char sy_f_cc[3] = { 'C', 'N', 0 };
@@ -50727,6 +50730,38 @@
 +							    len, decap, cookie, pad, etype);
 +							sy_log_sync();
 +						}
++						if (sy_g_bound && sy_p_rx_said < 32u) {
++							unsigned op = 0, spa0 = 0, spa1 = 0, spa2 = 0, spa3 = 0;
++							unsigned tpa0 = 0, tpa1 = 0, tpa2 = 0, tpa3 = 0;
++							sy_p_rx_said++;
++							if (etype == 0x806u && len >= 42u) {
++								op = ((unsigned)buf[off + 20u] << 8) | buf[off + 21u];
++								spa0 = buf[off + 28u]; spa1 = buf[off + 29u];
++								spa2 = buf[off + 30u]; spa3 = buf[off + 31u];
++								tpa0 = buf[off + 38u]; tpa1 = buf[off + 39u];
++								tpa2 = buf[off + 40u]; tpa3 = buf[off + 41u];
++							}
++							printf("PANDORA WLAN: P: rx da %02x:%02x:%02x:%02x:%02x:%02x sa %02x:%02x:%02x:%02x:%02x:%02x type %#x len %u mc %u op %u spa %u.%u.%u.%u tpa %u.%u.%u.%u\n",
++							    buf[off], buf[off + 1u], buf[off + 2u], buf[off + 3u], buf[off + 4u], buf[off + 5u],
++							    buf[off + 6u], buf[off + 7u], buf[off + 8u], buf[off + 9u], buf[off + 10u], buf[off + 11u],
++							    etype, len, buf[off] & 1u, op,
++							    spa0, spa1, spa2, spa3, tpa0, tpa1, tpa2, tpa3);
++							sy_log_sync();
++						}
++						if (sy_g_bound && etype == 0x806u && len >= 42u &&
++						    sy_p_arp1_said < 64u) {
++							unsigned aop = ((unsigned)buf[off + 20u] << 8) |
++							    buf[off + 21u];
++							if (aop == 1u) {
++								sy_p_arp1_said++;
++								printf("PANDORA WLAN: P: arp1 da %02x:%02x:%02x:%02x:%02x:%02x sa %02x:%02x:%02x:%02x:%02x:%02x spa %u.%u.%u.%u tpa %u.%u.%u.%u\n",
++								    buf[off], buf[off + 1u], buf[off + 2u], buf[off + 3u], buf[off + 4u], buf[off + 5u],
++								    buf[off + 6u], buf[off + 7u], buf[off + 8u], buf[off + 9u], buf[off + 10u], buf[off + 11u],
++								    buf[off + 28u], buf[off + 29u], buf[off + 30u], buf[off + 31u],
++								    buf[off + 38u], buf[off + 39u], buf[off + 40u], buf[off + 41u]);
++								sy_log_sync();
++							}
++						}
 +						sy_arp_say("rx", buf + off, len);
 +						sy_arp_reply(buf + off, len);
 +						sy_icmp_reply(buf + off, len);
@@ -50737,6 +50772,11 @@
 +						sy_f_rx_skip_said++;
 +						printf("PANDORA WLAN: F: rx skip len %u decap %u pad %u\n",
 +						    len, decap, pad);
++						sy_log_sync();
++					} else if (sy_g_bound && sy_p_skip_said < 8u) {
++						sy_p_skip_said++;
++						printf("PANDORA WLAN: P: rx skip len %u decap %u pad %u info %#x msdu %#x\n",
++						    len, decap, pad, info, msdu);
 +						sy_log_sync();
 +					}
 +					}
