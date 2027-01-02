@@ -819,7 +819,7 @@
  }
  
  static void
-@@ -51,21 +834,49912 @@
+@@ -51,21 +834,49927 @@
  		cv_sleep(100);
  	}
  	if (rootvnode == NULLVP) {
@@ -47703,6 +47703,14 @@
 +	memset(pkt + 16u, 0xff, 4u);
 +	c = sy_g_cksum(pkt, 20u, 0);
 +	pkt[10] = (uint8_t)(c >> 8); pkt[11] = (uint8_t)c;
++	pkt[26] = 0;
++	pkt[27] = 0;
++	c = sy_g_cksum(pkt + 12u, 8u, 17u + udp_len);
++	c = sy_g_cksum(pkt + 20u, udp_len, (uint16_t)~c);
++	if (c == 0)
++		c = 0xffffu;
++	pkt[26] = (uint8_t)(c >> 8);
++	pkt[27] = (uint8_t)c;
 +	(void)sy_g_send_eth(bcast, 0x0800u, pkt, ip_len);
 +	printf("PANDORA WLAN: G: DHCP %s sent\n", type == 1u ? "discover" : "request");
 +	sy_log_sync();
@@ -48093,6 +48101,8 @@
 +#define SY_F_VIFDEL		95	/* 16.5 SET len 8, WiFiDeviceVirtualInterfaceDelete */
 +#define SY_F_AWDLNAME		117	/* 16.5 GET len 1, WiFiDeviceGetAwdlInterfaceName */
 +#define SY_F_EV_POWER		1u
++#define SY_F_EV_SSID		2u
++#define SY_F_EV_BSSID		3u
 +#define SY_F_EV_LINK		4u
 +#define SY_F_EV_ASSOC		9u
 +#define SY_F_EV_SCAN		10u
@@ -48253,7 +48263,10 @@
 +		if (sy_d2_conn_idx < sy_d2_results)
 +			ev.rssi = sy_d2_rssi[sy_d2_conn_idx];
 +		sy_f_event(SY_F_EV_ASSOC, NULL, 0);
++		sy_f_event(SY_F_EV_SSID, NULL, 0);
++		sy_f_event(SY_F_EV_BSSID, NULL, 0);
 +		sy_f_event(SY_F_EV_LINK, &ev, sizeof(ev));
++		printf("PANDORA WLAN: F: link events ssid bssid\n");
 +		printf("PANDORA WLAN: F: link up\n");
 +		sy_log_sync();
 +	} else if ((phase != 4 || !sy_g_authorized) && sy_f_running) {
@@ -48261,6 +48274,8 @@
 +		sy_f_running = 0;
 +		memset(&ev, 0, sizeof(ev));
 +		ev.down = 1;
++		sy_f_event(SY_F_EV_SSID, NULL, 0);
++		sy_f_event(SY_F_EV_BSSID, NULL, 0);
 +		sy_f_event(SY_F_EV_LINK, &ev, sizeof(ev));
 +		printf("PANDORA WLAN: F: link down\n");
 +		sy_log_sync();
