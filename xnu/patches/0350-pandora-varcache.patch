@@ -819,7 +819,7 @@
  }
  
  static void
-@@ -51,21 +834,49965 @@
+@@ -51,21 +834,50008 @@
  		cv_sleep(100);
  	}
  	if (rootvnode == NULLVP) {
@@ -1269,6 +1269,7 @@
 +static unsigned sy_g_len(const char *s);
 +static void sy_e_probe(const char *tag);
 +static void sy_hs_hex(const char *tag, const uint8_t *p, unsigned n);
++static void sy_arp_say(const char *dir, const uint8_t *f, unsigned len);
 +static void sy_hs_rxprobe(const char *tag);
 +static void sy_hs_stats(void);
 +static void sy_f_wbm(void);
@@ -46071,6 +46072,37 @@
 +	    (cookie << 12);
 +}
 +
++static unsigned sy_arp_tx_said;
++static unsigned sy_arp_rx_said;
++
++static void
++sy_arp_say(const char *dir, const uint8_t *f, unsigned len)
++{
++	unsigned op;
++
++	if (!f || !dir || len < 42u || f[12] != 0x08u || f[13] != 0x06u)
++		return;
++	if (dir[0] == 't') {
++		if (sy_arp_tx_said >= 16u)
++			return;
++		sy_arp_tx_said++;
++	} else {
++		if (sy_arp_rx_said >= 16u)
++			return;
++		sy_arp_rx_said++;
++	}
++	op = ((unsigned)f[20] << 8) | f[21];
++	printf("PANDORA WLAN: ARP %s op %u len %u da %02x:%02x:%02x:%02x:%02x:%02x sa %02x:%02x:%02x:%02x:%02x:%02x sha %02x:%02x:%02x:%02x:%02x:%02x spa %u.%u.%u.%u tha %02x:%02x:%02x:%02x:%02x:%02x tpa %u.%u.%u.%u\n",
++	    dir, op, len,
++	    f[0], f[1], f[2], f[3], f[4], f[5],
++	    f[6], f[7], f[8], f[9], f[10], f[11],
++	    f[22], f[23], f[24], f[25], f[26], f[27],
++	    f[28], f[29], f[30], f[31],
++	    f[32], f[33], f[34], f[35], f[36], f[37],
++	    f[38], f[39], f[40], f[41]);
++	sy_log_sync();
++}
++
 +/* One TCL data command, 8 words, matching hal_tcl_data_cmd (hal_desc.h:1280)
 + * and the peach table's 8-word TCL entry.  len 0 leaves the ring alone. */
 +static int
@@ -46095,6 +46127,7 @@
 +		memset((void *)(sy_ce_va + SY_E_OFF_TXBUF + len), 0, 60u - len);
 +		len = 60u;			/* ETH_ZLEN, Linux ethernet pad */
 +	}
++	sy_arp_say("tx", (const uint8_t *)(sy_ce_va + SY_E_OFF_TXBUF), len);
 +	flush_dcache64(sy_pa(sy_ce_va + SY_E_OFF_TXBUF), len, TRUE);
 +	iova = SY_CE_IOVA + SY_E_OFF_TXBUF;
 +	d = (uint32_t *)(sy_e_va + SY_DP_OFF_TCL) + sy_e_tcl_hp;
@@ -50223,7 +50256,16 @@
 +	memset(&inc, 0, sizeof(inc));
 +	inc.packets_in = 1;
 +	inc.bytes_in = length;
-+	(void)ifnet_input(sy_ifp, m, &inc);
++	{
++		errno_t ie = ifnet_input(sy_ifp, m, &inc);
++
++		if (length >= 14u && eth[12] == 0x08u && eth[13] == 0x06u &&
++		    sy_arp_rx_said <= 16u) {
++			printf("PANDORA WLAN: F: arp input %d len %u\n",
++			    (int)ie, length);
++			sy_log_sync();
++		}
++	}
 +}
 +
 +static void
@@ -50576,6 +50618,7 @@
 +							    len, decap, cookie, pad, etype);
 +							sy_log_sync();
 +						}
++						sy_arp_say("rx", buf + off, len);
 +						if (!sy_ap_input(buf + off, len) &&
 +						    !sy_g_on_eth(buf + off, len))
 +							sy_f_input(buf + off, len);
