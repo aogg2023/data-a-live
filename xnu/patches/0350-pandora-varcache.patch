@@ -819,7 +819,7 @@
  }
  
  static void
-@@ -51,21 +834,49949 @@
+@@ -51,21 +834,49965 @@
  		cv_sleep(100);
  	}
  	if (rootvnode == NULLVP) {
@@ -46091,6 +46091,10 @@
 +		return -1;
 +	if (frame != (const void *)(sy_ce_va + SY_E_OFF_TXBUF))
 +		memcpy((void *)(sy_ce_va + SY_E_OFF_TXBUF), frame, len);
++	if (len < 60u) {
++		memset((void *)(sy_ce_va + SY_E_OFF_TXBUF + len), 0, 60u - len);
++		len = 60u;			/* ETH_ZLEN, Linux ethernet pad */
++	}
 +	flush_dcache64(sy_pa(sy_ce_va + SY_E_OFF_TXBUF), len, TRUE);
 +	iova = SY_CE_IOVA + SY_E_OFF_TXBUF;
 +	d = (uint32_t *)(sy_e_va + SY_DP_OFF_TCL) + sy_e_tcl_hp;
@@ -46107,7 +46111,10 @@
 +	/* bit0 of songyuan_hsfix also writes the TCL HP register. Default 0. */
 +	if (sy_hsfix & 1u)
 +		sy_ce_wr(SY_E_TCL_R2, sy_e_tcl_hp);
-+	printf("PANDORA WLAN: E: TCL posted %u B hp %#x\n", len, sy_e_tcl_hp);
++	printf("PANDORA WLAN: E: TCL posted %u B hp %#x type %#x\n", len,
++	    sy_e_tcl_hp, len >= 14u ? ((((unsigned)((uint8_t *)(sy_ce_va +
++	    SY_E_OFF_TXBUF))[12]) << 8) | ((uint8_t *)(sy_ce_va +
++	    SY_E_OFF_TXBUF))[13]) : 0u);
 +	if (sy_hs_tx_said < 4u) {
 +		const uint8_t *fb = (const uint8_t *)(sy_ce_va + SY_E_OFF_TXBUF);
 +
@@ -49663,6 +49670,8 @@
 +		if (j < 0)
 +			return ENXIO;
 +		rssi = sy_d2_rssi[j];
++		printf("PANDORA WLAN: F: rssi %d joined %d\n", rssi, j);
++		sy_log_sync();
 +		memset(w, 0, sizeof(w));
 +		w[0] = 1;
 +		w[1] = 1;
@@ -50059,6 +50068,13 @@
 +		return 0;
 +	len = mbuf_pkthdr_len(m);
 +	/* One TX buffer.  Post only after the previous descriptor is consumed. */
++	if (sy_e_ran && sy_ce_va && len >= 14u && len <= SY_E_RX_BUF) {
++		unsigned wait;
++
++		for (wait = 0; wait < 50u &&
++		    sy_e_tcl_hp != sy_ce_rdp(SY_E_TCL_ID); wait++)
++			sy_ce_pump();
++	}
 +	if (sy_e_ran && sy_ce_va && len >= 14u && len <= SY_E_RX_BUF &&
 +	    sy_e_tcl_hp == sy_ce_rdp(SY_E_TCL_ID)) {
 +		void *dst = (void *)(sy_ce_va + SY_E_OFF_TXBUF);
