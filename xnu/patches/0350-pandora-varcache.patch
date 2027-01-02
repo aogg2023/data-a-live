@@ -819,7 +819,7 @@
  }
  
  static void
-@@ -51,21 +834,50163 @@
+@@ -51,21 +834,50159 @@
  		cv_sleep(100);
  	}
  	if (rootvnode == NULLVP) {
