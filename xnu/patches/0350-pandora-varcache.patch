@@ -819,7 +819,7 @@
  }
  
  static void
-@@ -51,21 +834,49861 @@
+@@ -51,21 +834,49880 @@
  		cv_sleep(100);
  	}
  	if (rootvnode == NULLVP) {
@@ -48158,6 +48158,7 @@
 +static unsigned sy_f_rx_skip_said;
 +static uint32_t sy_f_seen[8];
 +static struct sy_f_scan sy_f_one;
++static char sy_f_cc[3] = { 'C', 'N', 0 };
 +
 +static int
 +sy_f_phase(void)
@@ -48345,7 +48346,7 @@
 +	unsigned t = (unsigned)type;
 +
 +	if (set || t == 10u || t == 11u || t == 20u || t == 21u || t == 22u ||
-+	    t == 25u || t == 86u || t == 390u ||
++	    t == 16u || t == 25u || t == 51u || t == 86u || t == 390u || t == 423u ||
 +	    (t < 256u && !(sy_f_seen[t / 32u] & (1u << (t % 32u))))) {
 +		if (t < 256u)
 +			sy_f_seen[t / 32u] |= 1u << (t % 32u);
@@ -49768,12 +49769,18 @@
 +			rq->val = (int32_t)sy_f_assoc_result;
 +		return 0;
 +	case SY_F_COUNTRY: {
-+		char cc[3];
++		char cc[8];
 +
-+		cc[0] = 'C';
-+		cc[1] = 'N';
++		memset(cc, 0, sizeof(cc));
++		cc[0] = sy_f_cc[0];
++		cc[1] = sy_f_cc[1];
 +		cc[2] = 0;
 +		return sy_f_out(rq, cc, sizeof(cc));
++	}
++	case 423: {
++		uint32_t band = 0;
++
++		return sy_f_out(rq, &band, sizeof(band));
 +	}
 +	case SY_F_COLOCATED: {
 +		/* IO80211 zeros 37 B, issues GET 387, wraps the reply. No field parse. */
@@ -49956,6 +49963,34 @@
 +	case SY_F_VIFDEL:
 +		printf("PANDORA WLAN: PROBE_VIFDEL: len %u val %d\n", rq->len, rq->val);
 +		sy_log_sync();
++		return 0;
++	case SY_F_COUNTRY: {
++		uint8_t b[8];
++		uint32_t n;
++
++		if (!rq->data || rq->len < 2u)
++			return EINVAL;
++		memset(b, 0, sizeof(b));
++		n = rq->len < 8u ? rq->len : 8u;
++		if (copyin((user_addr_t)rq->data, b, n))
++			return EFAULT;
++		printf("PANDORA WLAN: F: set country len %u %02x%02x%02x%02x %02x%02x%02x%02x\n",
++		    rq->len, b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]);
++		if (b[0] >= 'A' && b[0] <= 'Z' && b[1] >= 'A' && b[1] <= 'Z') {
++			sy_f_cc[0] = (char)b[0];
++			sy_f_cc[1] = (char)b[1];
++			sy_f_cc[2] = 0;
++		} else if (b[4] >= 'A' && b[4] <= 'Z' && b[5] >= 'A' && b[5] <= 'Z') {
++			sy_f_cc[0] = (char)b[4];
++			sy_f_cc[1] = (char)b[5];
++			sy_f_cc[2] = 0;
++		}
++		sy_log_sync();
++		return 0;
++	}
++	case 383:
++	case 419:
++	case 422:
 +		return 0;
 +	default:
 +		return EOPNOTSUPP;
@@ -50589,6 +50624,7 @@
 +			sy_g_dhcp = 0;
 +			sy_g_unbind();
 +			sy_d3_leave();
++			sy_f_note();
 +		}
 +		if (sy_f_scan_req && sy_g_phase != 1u && sy_g_phase != 2u) {
 +			sy_f_scan_req = 0;
