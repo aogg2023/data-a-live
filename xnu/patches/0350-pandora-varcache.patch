@@ -819,7 +819,7 @@
  }
  
  static void
-@@ -51,21 +834,49897 @@
+@@ -51,21 +834,49912 @@
  		cv_sleep(100);
  	}
  	if (rootvnode == NULLVP) {
@@ -47453,6 +47453,14 @@
 +		sy_log_sync();
 +		return;
 +	}
++	if (sy_g_phase == 2u && (info & 0x0080u) && !(info & 0x0100u) &&
++	    (info & 0x0008u) && sy_g_m2_len) {
++		printf("PANDORA WLAN: G: EAPOL message 1 retry phase 2\n");
++		sy_log_sync();
++		(void)sy_g_send_eth(sy_d2_bssid[sy_d2_conn_idx], 0x888eu, sy_g_m2,
++		    sy_g_m2_len);
++		return;
++	}
 +	if (sy_g_phase == 2u && (info & 0x0080u) && (info & 0x0100u) && (info & 0x0008u)) {
 +		unsigned plen;
 +		uint8_t m4[128];
@@ -49761,7 +49769,10 @@
 +		return sy_f_out(rq, &sy_f_one, sizeof(sy_f_one));
 +	}
 +	case SY_F_ASSOC_RES:
-+		if (sy_f_join_req || sy_f_pend_join ||
++		if (sy_g_authorized && sy_d2_conn_valid &&
++		    sy_d3_assoc_done && sy_d3_assoc_status == 0u)
++			rq->val = 1;
++		else if (sy_f_join_req || sy_f_pend_join ||
 +		    (sy_d3_assoc_done && sy_d3_assoc_status == 0u &&
 +		    !sy_g_authorized && sy_f_assoc_result != 2u))
 +			rq->val = 0;
@@ -49778,9 +49789,13 @@
 +		return sy_f_out(rq, cc, sizeof(cc));
 +	}
 +	case 423: {
-+		uint32_t band = 0;
++		/* IO80211 0x1d30cc068 zeros len/data, reads rq->val. CN 2.4+5. */
++		uint32_t band = 3;
 +
-+		return sy_f_out(rq, &band, sizeof(band));
++		rq->val = (int32_t)band;
++		if (rq->data && rq->len)
++			return sy_f_out(rq, &band, sizeof(band));
++		return 0;
 +	}
 +	case SY_F_COLOCATED: {
 +		/* IO80211 zeros 37 B, issues GET 387, wraps the reply. No field parse. */
