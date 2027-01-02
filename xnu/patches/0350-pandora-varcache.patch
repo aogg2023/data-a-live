@@ -819,7 +819,7 @@
  }
  
  static void
-@@ -51,21 +834,49933 @@
+@@ -51,21 +834,49949 @@
  		cv_sleep(100);
  	}
  	if (rootvnode == NULLVP) {
@@ -47679,7 +47679,7 @@
 +	bp[0] = 1; bp[1] = 1; bp[2] = 6;
 +	bp[4] = (uint8_t)(sy_g_xid >> 24); bp[5] = (uint8_t)(sy_g_xid >> 16);
 +	bp[6] = (uint8_t)(sy_g_xid >> 8); bp[7] = (uint8_t)sy_g_xid;
-+	bp[10] = 0x80;				/* broadcast reply */
++	bp[10] = 0;				/* same-phone Android Xiaomi flags 0000 */
 +	memcpy(bp + 28u, sy_d2_our_mac, 6u);
 +	bp[236] = 99; bp[237] = 130; bp[238] = 83; bp[239] = 99;
 +	at = 240u;
@@ -47691,20 +47691,26 @@
 +		bp[at++] = 54; bp[at++] = 4; memcpy(bp + at, sy_g_server, 4u); at += 4u;
 +	}
 +	bp[at++] = 57; bp[at++] = 2; bp[at++] = 0x05; bp[at++] = 0xdc;
++	bp[at++] = 60; bp[at++] = 15;
++	memcpy(bp + at, "android-dhcp-17", 15u); at += 15u;
++	bp[at++] = 12; bp[at++] = 18;
++	memcpy(bp + at, "REDMI-K100-Pro-Max", 18u); at += 18u;
 +	bp[at++] = 55; bp[at++] = 12;
 +	bp[at++] = 1; bp[at++] = 3; bp[at++] = 6; bp[at++] = 15;
 +	bp[at++] = 26; bp[at++] = 28; bp[at++] = 51; bp[at++] = 58;
 +	bp[at++] = 59; bp[at++] = 43; bp[at++] = 114; bp[at++] = 108;
 +	bp[at++] = 255;
-+	if (at < 300u)
-+		at = 300u;			/* BOOTP minimum */
++	if (at < 314u)
++		at = 314u;			/* same-phone Android Xiaomi bootp_len */
 +	if (28u + at > sizeof(pkt))
 +		return;
 +	udp_len = 8u + at;
 +	ip_len = 20u + udp_len;
 +	pkt[20] = 0; pkt[21] = 68; pkt[22] = 0; pkt[23] = 67;
 +	pkt[24] = (uint8_t)(udp_len >> 8); pkt[25] = (uint8_t)udp_len;
-+	pkt[0] = 0x45; pkt[2] = (uint8_t)(ip_len >> 8); pkt[3] = (uint8_t)ip_len;
++	pkt[0] = 0x45; pkt[1] = 0x10;
++	pkt[2] = (uint8_t)(ip_len >> 8); pkt[3] = (uint8_t)ip_len;
++	pkt[6] = 0x40;			/* DF, same-phone Android Xiaomi */
 +	pkt[8] = 64; pkt[9] = 17;
 +	memset(pkt + 16u, 0xff, 4u);
 +	c = sy_g_cksum(pkt, 20u, 0);
@@ -47783,8 +47789,18 @@
 +		    bp[16], bp[17], bp[18], bp[19]);
 +		sy_log_sync();
 +	}
-+	if (!xid_match)
++	if (!xid_match) {
++		if (type == 5u && sy_g_dhcp != 3u &&
++		    bp[28] == sy_d2_our_mac[0] && bp[29] == sy_d2_our_mac[1] &&
++		    bp[30] == sy_d2_our_mac[2] && bp[31] == sy_d2_our_mac[3] &&
++		    bp[32] == sy_d2_our_mac[4] && bp[33] == sy_d2_our_mac[5]) {
++			sy_g_dhcp = 3;
++			printf("PANDORA WLAN: G: DHCP userspace ack "
++			    "%u.%u.%u.%u\n", bp[16], bp[17], bp[18], bp[19]);
++			sy_log_sync();
++		}
 +		return;
++	}
 +	memcpy(sy_g_mask, mask, 4u);
 +	memcpy(sy_g_router, router, 4u);
 +	memcpy(sy_g_server, server, 4u);
