@@ -47279,7 +47279,15 @@
 +		memcpy(b + at, rsc, 8u);	/* key_rsc; the rest stay 0 */
 +	at += 8u * 3u + 32u;			/* rsc, global rsc, tsc, wpi */
 +	at = sy_d2_le32(b, at, klen);
-+	at += 16u;				/* mic lengths and two zero words */
++	/* TKIP GTK is 32 bytes: 16 cipher + 8 tx MIC + 8 rx MIC.
++	 * ath12k mac.c WLAN_CIPHER_SUITE_TKIP sets both mic lengths to 8.
++	 * Xiaomi group cipher is TKIP; CCMP pairwise stays 0/0. */
++	if (cipher == 2u) {
++		at = sy_d2_le32(b, at, 8u);
++		at = sy_d2_le32(b, at, 8u);
++		at += 8u;			/* is_group_key_id_valid, group_key_id */
++	} else
++		at += 16u;			/* mic lengths and two zero words */
 +	at = sy_d2_tlv(b, at, SY_D2_TAG_ARRAY_BYTE, (klen + 3u) & ~3u);
 +	memset(b + at, 0, (klen + 3u) & ~3u);
 +	memcpy(b + at, key, klen);
