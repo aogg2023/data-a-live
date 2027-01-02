@@ -819,7 +819,7 @@
  }
  
  static void
-@@ -51,21 +834,49927 @@
+@@ -51,21 +834,49933 @@
  		cv_sleep(100);
  	}
  	if (rootvnode == NULLVP) {
@@ -47684,11 +47684,17 @@
 +	bp[236] = 99; bp[237] = 130; bp[238] = 83; bp[239] = 99;
 +	at = 240u;
 +	bp[at++] = 53; bp[at++] = 1; bp[at++] = (uint8_t)type;
++	bp[at++] = 61; bp[at++] = 7; bp[at++] = 1;
++	memcpy(bp + at, sy_d2_our_mac, 6u); at += 6u;
 +	if (type == 3u) {
 +		bp[at++] = 50; bp[at++] = 4; memcpy(bp + at, sy_g_ip, 4u); at += 4u;
 +		bp[at++] = 54; bp[at++] = 4; memcpy(bp + at, sy_g_server, 4u); at += 4u;
 +	}
-+	bp[at++] = 55; bp[at++] = 3; bp[at++] = 1; bp[at++] = 3; bp[at++] = 6;
++	bp[at++] = 57; bp[at++] = 2; bp[at++] = 0x05; bp[at++] = 0xdc;
++	bp[at++] = 55; bp[at++] = 12;
++	bp[at++] = 1; bp[at++] = 3; bp[at++] = 6; bp[at++] = 15;
++	bp[at++] = 26; bp[at++] = 28; bp[at++] = 51; bp[at++] = 58;
++	bp[at++] = 59; bp[at++] = 43; bp[at++] = 114; bp[at++] = 108;
 +	bp[at++] = 255;
 +	if (at < 300u)
 +		at = 300u;			/* BOOTP minimum */
