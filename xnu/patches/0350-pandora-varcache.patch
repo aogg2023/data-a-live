@@ -819,7 +819,7 @@
  }
  
  static void
-@@ -51,21 +834,50159 @@
+@@ -51,21 +834,50169 @@
  		cv_sleep(100);
  	}
  	if (rootvnode == NULLVP) {
@@ -47420,6 +47420,16 @@
 +			if (sy_g_gtk_len > sizeof(sy_g_gtk))
 +				return 0;
 +			memcpy(sy_g_gtk, p + at + 8u, sy_g_gtk_len);
++			/* TKIP GTK KDE is AP order: cipher, AP tx MIC, AP rx MIC.
++			 * Firmware wants STA order: cipher, tx MIC, rx MIC.
++			 * peachref lx_wpa.c swaps the two 8-byte MIC halves. */
++			if (sy_g_gtk_len == 32u) {
++				uint8_t mic[8];
++
++				memcpy(mic, sy_g_gtk + 16u, 8u);
++				memcpy(sy_g_gtk + 16u, sy_g_gtk + 24u, 8u);
++				memcpy(sy_g_gtk + 24u, mic, 8u);
++			}
 +			gtk = 1;
 +		}
 +		at += 2u + len;
