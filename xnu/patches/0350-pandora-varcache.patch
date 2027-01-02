@@ -819,7 +819,7 @@
  }
  
  static void
-@@ -51,21 +834,50008 @@
+@@ -51,21 +834,50111 @@
  		cv_sleep(100);
  	}
  	if (rootvnode == NULLVP) {
@@ -1270,6 +1270,9 @@
 +static void sy_e_probe(const char *tag);
 +static void sy_hs_hex(const char *tag, const uint8_t *p, unsigned n);
 +static void sy_arp_say(const char *dir, const uint8_t *f, unsigned len);
++static void sy_g_route(void);
++static void sy_arp_reply(const uint8_t *f, unsigned len);
++static void sy_icmp_reply(const uint8_t *f, unsigned len);
 +static void sy_hs_rxprobe(const char *tag);
 +static void sy_hs_stats(void);
 +static void sy_f_wbm(void);
@@ -47877,6 +47880,8 @@
 +
 +	if (!sy_ifp || sy_g_bound)
 +		return;
++	if (sy_g_authorized)
++		ifnet_set_flags(sy_ifp, IFF_RUNNING, IFF_RUNNING);
 +	(void)proto_plumb(PF_INET, sy_ifp);
 +	memset(&ifra, 0, sizeof(ifra));
 +	memcpy(ifra.ifra_name, "en0", 3);
@@ -47905,30 +47910,7 @@
 +	if (e)
 +		return;
 +	sy_g_bound = 1;
-+	if ((sy_g_router[0] | sy_g_router[1] | sy_g_router[2] | sy_g_router[3]) &&
-+	    !sy_g_routed) {
-+		struct sockaddr_in dst, gw, mask;
-+		int rerr;
-+
-+		memset(&dst, 0, sizeof(dst));
-+		memset(&gw, 0, sizeof(gw));
-+		memset(&mask, 0, sizeof(mask));
-+		dst.sin_len = sizeof(dst);
-+		dst.sin_family = AF_INET;
-+		gw.sin_len = sizeof(gw);
-+		gw.sin_family = AF_INET;
-+		memcpy(&gw.sin_addr, sy_g_router, 4u);
-+		mask.sin_len = sizeof(mask);
-+		mask.sin_family = AF_INET;
-+		rerr = rtrequest_scoped(RTM_ADD, (struct sockaddr *)&dst,
-+		    (struct sockaddr *)&gw, (struct sockaddr *)&mask,
-+		    RTF_UP | RTF_GATEWAY | RTF_STATIC, 0, ifnet_index(sy_ifp));
-+		printf("PANDORA WLAN: G: default route %u.%u.%u.%u rtrequest %d\n",
-+		    sy_g_router[0], sy_g_router[1], sy_g_router[2], sy_g_router[3], rerr);
-+		sy_log_sync();
-+		if (!rerr)
-+			sy_g_routed = 1;
-+	}
++	sy_g_route();
 +	printf("PANDORA WLAN: G: DNS %u.%u.%u.%u left to configd DHCP\n",
 +	    sy_g_dns[0], sy_g_dns[1], sy_g_dns[2], sy_g_dns[3]);
 +	sy_log_sync();
@@ -48331,6 +48313,7 @@
 +		printf("PANDORA WLAN: F: link events ssid bssid\n");
 +		printf("PANDORA WLAN: F: link up\n");
 +		sy_log_sync();
++		sy_g_route();
 +	} else if ((phase != 4 || !sy_g_authorized) && sy_f_running) {
 +		ifnet_set_flags(sy_ifp, 0, IFF_RUNNING);
 +		sy_f_running = 0;
@@ -50216,6 +50199,123 @@
 +}
 +
 +static void
++sy_g_route(void)
++{
++	struct sockaddr_in dst, gw, mask;
++	int rerr;
++
++	if (!sy_ifp || !sy_g_bound || sy_g_routed)
++		return;
++	if (!(sy_g_router[0] | sy_g_router[1] | sy_g_router[2] | sy_g_router[3]))
++		return;
++	memset(&dst, 0, sizeof(dst));
++	memset(&gw, 0, sizeof(gw));
++	memset(&mask, 0, sizeof(mask));
++	dst.sin_len = sizeof(dst);
++	dst.sin_family = AF_INET;
++	gw.sin_len = sizeof(gw);
++	gw.sin_family = AF_INET;
++	memcpy(&gw.sin_addr, sy_g_router, 4u);
++	mask.sin_len = sizeof(mask);
++	mask.sin_family = AF_INET;
++	rerr = rtrequest_scoped(RTM_ADD, (struct sockaddr *)&dst,
++	    (struct sockaddr *)&gw, (struct sockaddr *)&mask,
++	    RTF_UP | RTF_GATEWAY | RTF_STATIC, 0, ifnet_index(sy_ifp));
++	printf("PANDORA WLAN: G: default route %u.%u.%u.%u rtrequest %d\n",
++	    sy_g_router[0], sy_g_router[1], sy_g_router[2], sy_g_router[3], rerr);
++	sy_log_sync();
++	if (!rerr)
++		sy_g_routed = 1;
++}
++
++static void
++sy_arp_reply(const uint8_t *f, unsigned len)
++{
++	uint8_t out[42];
++	unsigned op;
++
++	if (!sy_g_bound || len < 42u || f[12] != 0x08u || f[13] != 0x06u)
++		return;
++	op = ((unsigned)f[20] << 8) | f[21];
++	if (op != 1u)
++		return;
++	if (f[38] != sy_g_ip[0] || f[39] != sy_g_ip[1] ||
++	    f[40] != sy_g_ip[2] || f[41] != sy_g_ip[3])
++		return;
++	memset(out, 0, sizeof(out));
++	memcpy(out + 0, f + 22, 6);
++	memcpy(out + 6, sy_d2_our_mac, 6);
++	out[12] = 0x08;
++	out[13] = 0x06;
++	out[14] = 0x00;
++	out[15] = 0x01;
++	out[16] = 0x08;
++	out[17] = 0x00;
++	out[18] = 6;
++	out[19] = 4;
++	out[20] = 0x00;
++	out[21] = 0x02;
++	memcpy(out + 22, sy_d2_our_mac, 6);
++	memcpy(out + 28, sy_g_ip, 4);
++	memcpy(out + 32, f + 22, 6);
++	memcpy(out + 38, f + 28, 4);
++	printf("PANDORA WLAN: ARP reply tpa %u.%u.%u.%u\n",
++	    f[28], f[29], f[30], f[31]);
++	sy_log_sync();
++	(void)sy_e_tx(out, 42u);
++}
++
++static void
++sy_icmp_reply(const uint8_t *f, unsigned len)
++{
++	uint8_t out[128];
++	unsigned ihl, tot, n;
++	uint16_t c;
++	const uint8_t *ip, *icmp;
++
++	if (!sy_g_bound || len < 42u || f[12] != 0x08u || f[13] != 0x00u)
++		return;
++	ip = f + 14;
++	if ((ip[0] >> 4) != 4u)
++		return;
++	ihl = (unsigned)(ip[0] & 0x0fu) * 4u;
++	if (ihl < 20u || 14u + ihl + 8u > len)
++		return;
++	if (ip[9] != 1u)
++		return;
++	if (ip[16] != sy_g_ip[0] || ip[17] != sy_g_ip[1] ||
++	    ip[18] != sy_g_ip[2] || ip[19] != sy_g_ip[3])
++		return;
++	icmp = ip + ihl;
++	if (icmp[0] != 8u)
++		return;
++	tot = ((unsigned)ip[2] << 8) | ip[3];
++	if (tot < ihl + 8u || 14u + tot > len || 14u + tot > sizeof(out))
++		return;
++	n = 14u + tot;
++	memcpy(out, f, n);
++	memcpy(out + 0, f + 6, 6);
++	memcpy(out + 6, sy_d2_our_mac, 6);
++	memcpy(out + 26, ip + 16, 4);
++	memcpy(out + 30, ip + 12, 4);
++	out[22] = 64;
++	out[24] = 0;
++	out[25] = 0;
++	c = sy_g_cksum(out + 14, ihl, 0);
++	out[24] = (uint8_t)(c >> 8);
++	out[25] = (uint8_t)c;
++	out[14 + ihl] = 0;
++	out[14 + ihl + 2] = 0;
++	out[14 + ihl + 3] = 0;
++	c = sy_g_cksum(out + 14 + ihl, tot - ihl, 0);
++	out[14 + ihl + 2] = (uint8_t)(c >> 8);
++	out[14 + ihl + 3] = (uint8_t)c;
++	printf("PANDORA WLAN: ICMP echo reply len %u\n", n);
++	sy_log_sync();
++	(void)sy_e_tx(out, n);
++}
++
++static void
 +sy_f_input(const uint8_t *eth, uint32_t length)
 +{
 +	mbuf_t m = NULL;
@@ -50252,7 +50352,8 @@
 +	mbuf_pkthdr_setlen(m, length);
 +	(void)mbuf_pkthdr_setrcvif(m, sy_ifp);
 +	mbuf_pkthdr_setheader(m, mbuf_data(m));
-+	mbuf_adj(m, 14);
++	mbuf_pkthdr_adjustlen(m, -14);
++	mbuf_setdata(m, (uint8_t *)mbuf_data(m) + 14u, length - 14u);
 +	memset(&inc, 0, sizeof(inc));
 +	inc.packets_in = 1;
 +	inc.bytes_in = length;
@@ -50619,6 +50720,8 @@
 +							sy_log_sync();
 +						}
 +						sy_arp_say("rx", buf + off, len);
++						sy_arp_reply(buf + off, len);
++						sy_icmp_reply(buf + off, len);
 +						if (!sy_ap_input(buf + off, len) &&
 +						    !sy_g_on_eth(buf + off, len))
 +							sy_f_input(buf + off, len);
